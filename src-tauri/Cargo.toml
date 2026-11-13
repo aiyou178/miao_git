@@ -1,0 +1,49 @@
+[package]
+name = "miaogit"
+version = "0.1.0"
+description = "Standalone GitLab browser and local Git review"
+authors = ["MiaoGit contributors"]
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/aiyou178/miao_git"
+edition = "2021"
+rust-version = "1.95"
+
+[lib]
+name = "miaogit_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.5.6", features = [] }
+
+[dependencies]
+which = "8.0.0"
+rusqlite = { version = "0.39.0", features = ["bundled"] }
+base64 = "0.22.1"
+chrono = { version = "0.4.39", features = ["serde"] }
+futures-util = "0.3.31"
+keyring = { version = "4.1.5", features = ["apple-native-keyring-store", "windows-native-keyring-store", "linux-keyutils-keyring-store"] }
+parking_lot = "0.12.3"
+reqwest = { version = "0.12.12", default-features = false, features = ["json", "multipart", "rustls-tls-native-roots", "stream"] }
+regex = "1.13.1"
+serde = { version = "1.0.217", features = ["derive"] }
+serde_json = "1.0.135"
+sha1 = "0.10.6"
+sha2 = "0.10.8"
+tempfile = "3.15.0"
+tauri = { version = "2.11.5", features = ["unstable"] }
+tauri-plugin-dialog = "2.7.1"
+tauri-plugin-notification = "2.3.3"
+tauri-plugin-opener = "2.5.3"
+thiserror = "2.0.11"
+tokio = { version = "1.43.0", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7.13", features = ["io"] }
+url = "2.5.4"
+uuid = { version = "1.11.0", features = ["serde", "v4", "v5", "v7"] }
+zeroize = "1.8.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.4"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSButton", "NSControl", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSHTTPCookie", "NSString"] }
+objc2-web-kit = { version = "0.3.2", features = ["block2", "WKHTTPCookieStore", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore"] }

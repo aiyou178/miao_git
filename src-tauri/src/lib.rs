@@ -1,0 +1,181 @@
+mod commands;
+mod crypto;
+mod db;
+mod error;
+mod gitlab;
+#[cfg(target_os = "macos")]
+mod macos_titlebar;
+mod models;
+use commands::AppState;
+use std::sync::Arc;
+use tauri::{Emitter, Manager};
+use tauri_plugin_notification::NotificationExt;
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .setup(|app| {
+            let data = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&data)?;
+            let db = db::Database::open(&data.join("miaogit.sqlite"))?;
+            let secrets: Arc<dyn crypto::SecretStore> = Arc::new(crypto::KeyringSecretStore);
+            let gitlab = gitlab::GitLabService::new(db.clone(), secrets, &data)?
+                .with_app(app.handle().clone());
+            let state = Arc::new(AppState { db, gitlab });
+            app.manage(state.clone());
+            #[cfg(target_os = "macos")]
+            if let Some(window) = app.get_webview_window("main") {
+                macos_titlebar::install(&window)?;
+            }
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(run_gitlab_poll(state, handle));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::gitlab_connection_list,
+            commands::gitlab_connection_save,
+            commands::gitlab_web_login_start,
+            commands::gitlab_web_panel_show,
+            commands::gitlab_web_panel_hide,
+            commands::gitlab_web_panel_resize,
+            commands::gitlab_web_panel_navigate,
+            commands::gitlab_web_panel_reload,
+            commands::gitlab_web_panel_history,
+            commands::gitlab_web_panel_close,
+            commands::gitlab_connection_test,
+            commands::gitlab_connection_delete,
+            commands::gitlab_merge_request_list,
+            commands::gitlab_merge_request_page,
+            commands::gitlab_merge_request_cached_list,
+            commands::gitlab_merge_request_get,
+            commands::gitlab_merge_request_resolve,
+            commands::gitlab_reference_search,
+            commands::gitlab_todo_state,
+            commands::gitlab_todo_action,
+            commands::gitlab_diff_get,
+            commands::gitlab_commit_diff_get,
+            commands::gitlab_commit_file_patch,
+            commands::gitlab_commit_file_blob,
+            commands::gitlab_diff_file_patch,
+            commands::gitlab_diff_file_blob,
+            commands::gitlab_commit_list,
+            commands::gitlab_context_commit_list,
+            commands::gitlab_context_commit_update,
+            commands::gitlab_diff_version_list,
+            commands::gitlab_project_list,
+            commands::gitlab_branch_list,
+            commands::gitlab_pipeline_list,
+            commands::gitlab_pipeline_job_list,
+            commands::gitlab_pipeline_action,
+            commands::gitlab_pipeline_report,
+            commands::gitlab_pipeline_create,
+            commands::gitlab_job_action,
+            commands::gitlab_job_artifacts_download,
+            commands::gitlab_attachment_upload,
+            commands::gitlab_merge_request_create,
+            commands::gitlab_merge_request_relationships,
+            commands::gitlab_deployment_summary,
+            commands::gitlab_merge_request_time_stats,
+            commands::gitlab_merge_request_time_track,
+            commands::gitlab_commit_revert,
+            commands::gitlab_branch_delete,
+            commands::gitlab_merge_train_list,
+            commands::gitlab_discussion_list,
+            commands::gitlab_note_update,
+            commands::gitlab_note_delete,
+            commands::gitlab_award_emoji_list,
+            commands::gitlab_award_emoji_add,
+            commands::gitlab_award_emoji_delete,
+            commands::gitlab_draft_notes_publish,
+            commands::gitlab_outbox_list,
+            commands::gitlab_viewed_file_list,
+            commands::gitlab_viewed_file_set,
+            commands::gitlab_suggestion_apply,
+            commands::gitlab_merge_request_approval_get,
+            commands::gitlab_merge_request_approval_rule_create,
+            commands::gitlab_merge_request_approval_rule_update,
+            commands::gitlab_merge_request_approval_rule_delete,
+            commands::gitlab_project_user_list,
+            commands::gitlab_project_label_list,
+            commands::gitlab_project_milestone_list,
+            commands::gitlab_user_avatar_get,
+            commands::gitlab_merge_request_assign,
+            commands::gitlab_merge_request_update,
+            commands::gitlab_discussion_resolve,
+            commands::gitlab_comment_create,
+            commands::gitlab_merge_request_operate,
+            commands::gitlab_merge_request_delete,
+            commands::gitlab_watch_rule_list,
+            commands::gitlab_project_watch_set,
+            commands::gitlab_notification_preferences_get,
+            commands::gitlab_notification_preferences_set,
+            commands::gitlab_unread_count,
+            commands::gitlab_notifications_mark_read,
+            commands::gitlab_open_external
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to run MiaoGit");
+}
+
+async fn run_gitlab_poll(state: Arc<AppState>, app: tauri::AppHandle) {
+    loop {
+        let preferences = state.gitlab.notification_preferences().ok();
+        let interval = preferences
+            .as_ref()
+            .map_or(120, |value| value.poll_interval_seconds.clamp(60, 3600));
+        tokio::time::sleep(std::time::Duration::from_secs(interval as u64)).await;
+        let poll_result = match state.gitlab.poll().await {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        if poll_result.events.is_empty() && poll_result.updated_merge_requests.is_empty() {
+            continue;
+        }
+        let discovered = poll_result.events;
+        let updated_merge_requests = poll_result.updated_merge_requests;
+        let unread_count = state.gitlab.unread_count().unwrap_or_default();
+        let _ = app.emit(
+            "gitlab://new-merge-request",
+            serde_json::json!({
+                "unreadCount": unread_count,
+                "items": &updated_merge_requests,
+                "events": &discovered,
+            }),
+        );
+        if discovered.is_empty() {
+            continue;
+        }
+        let Some(preferences) = preferences.filter(|value| value.native_enabled) else {
+            continue;
+        };
+        let focused = app
+            .get_webview_window("main")
+            .and_then(|window| window.is_focused().ok())
+            .unwrap_or(false);
+        if preferences.suppress_while_focused && focused {
+            continue;
+        }
+        let body = if preferences.show_private_details && discovered.len() == 1 {
+            let mr = &discovered[0].merge_request;
+            format!("{} !{} · {}", mr.project_path, mr.iid, mr.title)
+        } else {
+            format!(
+                "{} GitLab update{}",
+                discovered.len(),
+                if discovered.len() == 1 { "" } else { "s" }
+            )
+        };
+        let title = if discovered.len() == 1 {
+            match discovered[0].event_kind.as_str() {
+                "merge_request_created" => "New GitLab merge request",
+                "discussion_created" => "New GitLab discussion",
+                _ => "GitLab merge request updated",
+            }
+        } else {
+            "GitLab updates"
+        };
+        let _ = app.notification().builder().title(title).body(body).show();
+    }
+}
