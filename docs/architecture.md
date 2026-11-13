@@ -1,30 +1,50 @@
-# MiaoGit architecture
+# MiaoGit (喵叽) architecture
 
-Date: 2026-11-13.
+MiaoGit is a Tauri desktop app. React renders the application shell and native review views; Rust owns GitLab requests, embedded WebViews, Git processes, SQLite and the OS credential store.
 
-MiaoGit is an independent desktop application with a fresh application identity and profile. It does not import or migrate another application's data. See `NOTICE.md` for source provenance.
+## Source layout
 
-## Boundaries
+```text
+src/
+  app/                    App entry, shell, appearance and their tests
+  features/gitlab/        GitLab UI, typed Tauri client, models and tests
+  styles/                 Theme tokens, base rules, controls and review styles
+  test/                   In-memory GitLab fixtures and shared test setup
+src-tauri/
+  src/gitlab/             GitLab service and embedded-browser scripts
+  src/                    Commands, database, credentials and native window setup
+  capabilities/           Tauri permissions
+  icons/                  Generated desktop icons
+assets/branding/          Original approved artwork
+public/branding/          Generated browser and header assets
+scripts/                  Local app builds and icon generation
+.github/workflows/        PR and main-branch checks
+```
 
-Retained: GitLab service/API, native embedded browser and discovery/navigation/find hooks, MR and commit review, comment outbox, notifications, themes and native title-bar behavior.
+Components call `src/features/gitlab/client.ts` directly. That client invokes Tauri commands and subscribes to native events. There is one desktop runtime, with no provider or platform-selection layer. Frontend tests mock the client module with in-memory GitLab fixtures; backend tests use temporary databases, Git repositories and loopback HTTP fixtures.
 
-The application contains only GitLab browsing, review and management. There is no Dispatcher integration, agent runtime, model configuration, DuckDB, application account synchronization or sidecar process.
+Styles have one entry point, `src/styles/index.css`. `theme.css` defines appearance and diff colors, `base.css` defines document defaults, `components.css` contains reusable controls, and `gitlab.css` contains browser/review-specific layout and syntax highlighting.
 
-Storage uses a fresh versioned SQLite schema for MiaoGit only. Tokens use the `app.aiyou178.miaogit` OS credential-store service. Native cookie store identifiers, browser navigation markers, Git cache references, comment reconciliation markers and local preference keys use the MiaoGit namespace. No user database, tokens, cookies, SSH keys or browser profile are copied into the repository.
+## Authentication
 
-## Platform scope
+Each saved connection belongs to a GitLab origin. Users can sign in inside the app or provide a personal access token. The embedded browser uses its own persistent cookie store; the operating system's default browser has a separate session.
 
-The authenticated browser cookie bridge is implemented for macOS. Other Tauri targets can use a GitLab token for API operations; persistent browser and packaging behavior must be qualified on each platform. Browser login and repository Git authentication are independent.
+On macOS, the cookie bridge lets native GitLab requests use the embedded browser session. Write requests also obtain GitLab's CSRF token. API token authentication does not sign in embedded web pages. Local Git fetches use HTTPS token authentication or the user's existing Git SSH configuration; website cookies are not exported to Git credentials.
 
-## Validation
+The cookie bridge and packaged app have been validated on macOS. Other desktop targets require native qualification. Live sign-in and remote review operations require a user-provided GitLab instance and credentials.
 
-Validated on macOS arm64 on 2026-11-13:
+## Storage
 
-- TypeScript and production frontend build passed.
-- 173 frontend tests passed across 13 suites, including native browser routing, MR/commit diffs, refresh/find, mentions, file navigation, themes and the standalone shell.
-- 58 Rust tests passed, including SQLite reopen, exact timestamp preservation, per-connection cleanup and interrupted comment recovery. No tests were ignored.
-- Rust formatting and staged whitespace checks passed.
-- Tauri release built `MiaoGit.app` (22.63 MiB); bundle display name, executable and identity match the new application.
-- Launched the release with a fresh profile. The welcome screen, connection dialog and token/web-login choices worked. SQLite initialized at schema version 1 with zero saved connections; its integrity check passed.
+The application identity is `app.aiyou178.miaogit`. It uses its own application data directory and does not migrate another application's profile.
 
-Automated tests use temporary local repositories, SQLite databases and loopback HTTP fixtures. The private deployment's destructive live integration fixture is excluded from this application. No live GitLab login, credential-store write, review comment or remote management action was performed during this extraction; those flows and non-macOS packaging still need qualification in MiaoGit. Existing Aipal installations and user data were not migrated or replaced.
+- `miaogit.sqlite` stores connections, WebView store bindings, review caches, notifications, viewed state and the comment outbox. SQLite uses WAL, foreign keys and transactions. A send interrupted in flight is marked ambiguous to avoid silently posting it twice.
+- Access tokens live in the OS credential store under the MiaoGit service name.
+- Native WebView stores contain cookies and website data.
+- `cache/gitlab/` holds disposable Git objects.
+- Main-window local storage contains tab state, theme and editor preferences.
+
+The database contains private repository metadata and comment text. Deleting a connection removes its application records and saved token; it does not necessarily log out a browser store shared by surviving tabs.
+
+## Building and packaging
+
+The root npm scripts build and test the frontend and invoke Cargo/Tauri for native work. `npm run tauri:build` produces an app bundle on macOS and uses Tauri's default bundle targets elsewhere. Pull requests and pushes to `main` run frontend checks and native tests on Intel and Apple Silicon. License and source notices are included in the desktop bundle. Generated icon assets are checked in, so ordinary builds do not require the icon generator's Python tools. See [branding.md](branding.md) for regeneration.

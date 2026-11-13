@@ -1,9 +1,9 @@
 [package]
 name = "miaogit"
 version = "0.1.0"
-description = "Standalone GitLab browser and local Git review"
+description = "MiaoGit (喵叽) — GitLab browser and local code review"
 authors = ["MiaoGit contributors"]
-license = "AGPL-3.0-or-later"
+license = "MIT"
 repository = "https://github.com/aiyou178/miao_git"
 edition = "2021"
 rust-version = "1.95"

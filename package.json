@@ -2,8 +2,8 @@
   "name": "miaogit",
   "private": true,
   "version": "0.1.0",
-  "description": "Standalone GitLab browser and local Git review desktop tool",
-  "license": "AGPL-3.0-or-later",
+  "description": "MiaoGit (喵叽) — GitLab browser and local code review desktop app",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -44,10 +44,6 @@ impl Database {
             connection: Arc::new(Mutex::new(connection)),
         })
     }
-    pub fn gitlab_notifications_enabled(&self) -> AppResult<bool> {
-        Ok(self.gitlab_notification_preferences()?.native_enabled)
-    }
-
     pub fn gitlab_notification_preferences(&self) -> AppResult<GitLabNotificationPreferencesDto> {
         self.connection.lock().query_row(
             "SELECT native_enabled,show_private_details,suppress_while_focused,poll_interval_seconds FROM gitlab_notification_preferences WHERE id='default'",
@@ -222,51 +218,6 @@ impl Database {
             )
             .optional()?
             .unwrap_or_else(|| site_id.to_owned()))
-    }
-
-    pub fn gitlab_web_session_store_set(
-        &self,
-        site_id: &str,
-        browser_owner_id: &str,
-    ) -> AppResult<()> {
-        let mut connection = self.connection.lock();
-        let tx = connection.transaction()?;
-        for id in [site_id, browser_owner_id] {
-            let exists = tx
-                .query_row(
-                    "SELECT id FROM gitlab_connections WHERE id=?1",
-                    [id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-                .is_some();
-            if !exists {
-                return Err(AppError::NotFound(format!("GitLab connection {id}")));
-            }
-        }
-        // Resolve once on assignment and retain the literal physical identity.
-        // Reads never follow links, so rebinding/deleting an owner cannot create
-        // chains, cycles or silently move a surviving site's existing login.
-        let physical_store_id: String = tx
-            .query_row(
-                "SELECT value FROM app_metadata WHERE key=?1",
-                [format!("gitlab_web_session_store:{browser_owner_id}")],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| browser_owner_id.to_owned());
-        let key = format!("gitlab_web_session_store:{site_id}");
-        if physical_store_id == site_id {
-            tx.execute("DELETE FROM app_metadata WHERE key=?1", [&key])?;
-        } else {
-            tx.execute(
-                r#"INSERT INTO app_metadata (key,value,updated_at) VALUES (?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-                   ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"#,
-                params![key, physical_store_id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
     }
 
     pub fn gitlab_web_session_store_clear(&self, site_id: &str) -> AppResult<()> {
@@ -547,21 +498,6 @@ impl Database {
         ))?;
         let rows = statement.query_map([connection_id], gitlab_mr_from_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
-    pub fn gitlab_cached_oldest_merge_request_update(
-        &self,
-        connection_id: &str,
-    ) -> AppResult<Option<String>> {
-        self.connection
-            .lock()
-            .query_row(
-                r#"SELECT CAST(min(updated_at) AS VARCHAR)
-                   FROM gitlab_merge_requests WHERE connection_id=?1"#,
-                [connection_id],
-                |row| row.get(0),
-            )
-            .map_err(Into::into)
     }
 
     pub fn gitlab_poll_cursor(&self, cursor_id: &str) -> AppResult<Option<String>> {
@@ -1036,24 +972,6 @@ impl Database {
                ON CONFLICT(connection_id,target_project_id,merge_request_iid,version_id,path)
                DO UPDATE SET viewed=excluded.viewed,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"#,
             params![connection_id, project_id, iid, version_id, path, viewed],
-        )?;
-        Ok(())
-    }
-
-    pub fn gitlab_audit_event(
-        &self,
-        connection_id: Option<&str>,
-        project_id: Option<i64>,
-        iid: Option<i64>,
-        action: &str,
-        result_code: &str,
-        detail_digest: Option<&str>,
-    ) -> AppResult<()> {
-        self.connection.lock().execute(
-            r#"INSERT INTO gitlab_audit_events(
-                 id,connection_id,target_project_id,merge_request_iid,action,result_code,detail_digest)
-               VALUES (?1,?2,?3,?4,?5,?6,?7)"#,
-            params![Uuid::now_v7().to_string(), connection_id, project_id, iid, action, result_code, detail_digest],
         )?;
         Ok(())
     }
