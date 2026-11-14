@@ -365,6 +365,7 @@ pub async fn gitlab_diff_file_patch(
     new_path: String,
     context_lines: Option<u32>,
     selection: Option<GitLabDiffSelectionDto>,
+    refs: Option<GitLabDiffRefsDto>,
 ) -> Result<String, String> {
     state
         .gitlab
@@ -376,6 +377,7 @@ pub async fn gitlab_diff_file_patch(
             &new_path,
             context_lines,
             selection,
+            refs,
         )
         .await
         .map_err(command_error)
@@ -390,6 +392,7 @@ pub async fn gitlab_diff_file_blob(
     path: String,
     side: String,
     selection: Option<GitLabDiffSelectionDto>,
+    refs: Option<GitLabDiffRefsDto>,
 ) -> Result<GitLabDiffBlobDto, String> {
     state
         .gitlab
@@ -400,6 +403,7 @@ pub async fn gitlab_diff_file_blob(
             &path,
             &side,
             selection,
+            refs,
         )
         .await
         .map_err(command_error)

@@ -14,6 +14,7 @@ import type {
   GitLabMergeRequestPage,
   GitLabCommit,
   GitLabDiffSelection,
+  GitLabDiffRefs,
   GitLabDiffVersionSummary,
   GitLabLabel,
   GitLabMilestone,
@@ -448,6 +449,7 @@ export const gitlabClient = {
     newPath: string,
     contextLines?: number,
     selection?: GitLabDiffSelection,
+    refs?: GitLabDiffRefs,
   ): Promise<string> =>
     invoke<string>("gitlab_diff_file_patch", {
       connectionId,
@@ -457,6 +459,7 @@ export const gitlabClient = {
       newPath,
       contextLines,
       selection,
+      refs,
     }),
   getGitLabDiffFileBlob: (
     connectionId: string,
@@ -465,6 +468,7 @@ export const gitlabClient = {
     path: string,
     side: "old" | "new",
     selection?: GitLabDiffSelection,
+    refs?: GitLabDiffRefs,
   ): Promise<GitLabDiffBlob> =>
     invoke<GitLabDiffBlob>("gitlab_diff_file_blob", {
       connectionId,
@@ -473,6 +477,7 @@ export const gitlabClient = {
       path,
       side,
       selection,
+      refs,
     }),
   listGitLabDiscussions: (
     connectionId: string,

@@ -10,6 +10,7 @@ import type {
   GitLabWebPanelEvent,
   GitLabCommit,
   GitLabDiffSelection,
+  GitLabDiffRefs,
   GitLabMergeRequest,
   GitLabUser,
   GitLabDiff,
@@ -675,6 +676,8 @@ export class FakeGitLabClient implements GitLabClient {
     _oldPath: string,
     _newPath: string,
     _contextLines?: number,
+    _selection?: GitLabDiffSelection,
+    _refs?: GitLabDiffRefs,
   ) {
     return "@@ -1 +1 @@\n-old\n+new";
   }
@@ -684,6 +687,8 @@ export class FakeGitLabClient implements GitLabClient {
     _mergeRequestIid: string,
     path: string,
     side: "old" | "new",
+    _selection?: GitLabDiffSelection,
+    _refs?: GitLabDiffRefs,
   ) {
     return {
       side,

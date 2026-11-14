@@ -875,6 +875,7 @@ export function GitLabPanel({
               first.newPath,
               DEFAULT_DIFF_CONTEXT_LINES,
               routed.selection,
+              value.refs,
             );
           }
           if (
@@ -1179,6 +1180,10 @@ export function GitLabPanel({
         selection,
       );
       if (generation !== diffLoadGeneration.current) return;
+      if (diff && diffSnapshotKey(diff) === diffSnapshotKey(value)) {
+        if (diff.commentable !== value.commentable) setDiff(value);
+        return;
+      }
       const first =
         (refreshLatest && selectedFile
           ? value.files.find(
@@ -1205,6 +1210,7 @@ export function GitLabPanel({
           first.newPath,
           DEFAULT_DIFF_CONTEXT_LINES,
           selection,
+          value.refs,
         );
       }
       if (generation !== diffLoadGeneration.current) return;
@@ -1223,7 +1229,7 @@ export function GitLabPanel({
       setPatchCache(
         first && !first.binary && !first.tooLarge
           ? {
-              [diffPatchCacheKey(first, DEFAULT_DIFF_CONTEXT_LINES, selection)]:
+              [diffPatchCacheKey(first, DEFAULT_DIFF_CONTEXT_LINES, value)]:
                 firstPatch,
             }
           : {},
@@ -1258,7 +1264,7 @@ export function GitLabPanel({
     if (!detail) return;
     setError(null);
     try {
-      if (next === "changes" && !diff) {
+      if (next === "changes") {
         await loadSelectedDiff(diffSelection);
       }
       if (next === "pipelines") {
@@ -1316,7 +1322,7 @@ export function GitLabPanel({
     const cacheKey = diffPatchCacheKey(
       file,
       DEFAULT_DIFF_CONTEXT_LINES,
-      selection,
+      currentDiff,
     );
     const cached = file.patch ?? patchCache[cacheKey];
     setSelectedFile(file);
@@ -1334,6 +1340,7 @@ export function GitLabPanel({
         file.newPath,
         DEFAULT_DIFF_CONTEXT_LINES,
         selection,
+        currentDiff.refs,
       );
       if (generation !== diffLoadGeneration.current) return;
       setPatch(value);
@@ -1352,7 +1359,8 @@ export function GitLabPanel({
       !detail ||
       !selectedFile ||
       selectedFile.binary ||
-      selectedFile.tooLarge
+      selectedFile.tooLarge ||
+      !diff
     )
       return;
     const nextContextLines = Math.min(
@@ -1363,7 +1371,7 @@ export function GitLabPanel({
     const cacheKey = diffPatchCacheKey(
       selectedFile,
       nextContextLines,
-      diffSelection,
+      diff,
     );
     setBusy("patch-context");
     try {
@@ -1378,6 +1386,7 @@ export function GitLabPanel({
           selectedFile.newPath,
           nextContextLines,
           diffSelection,
+          diff.refs,
         ));
       if (generation !== diffLoadGeneration.current) return;
       setPatch(value);
@@ -6951,6 +6960,7 @@ function Changes({
           selectedFile.oldPath,
           "old",
           selection,
+          diff?.refs,
         ),
       );
     if (selectedFile.changeKind !== "deleted")
@@ -6962,6 +6972,7 @@ function Changes({
           selectedFile.newPath,
           "new",
           selection,
+          diff?.refs,
         ),
       );
     void Promise.allSettled(requests).then((results) => {
@@ -6988,6 +6999,7 @@ function Changes({
     detail.projectId,
     selectedFile,
     selection,
+    diff?.refs,
   ]);
   useEffect(() => {
     let active = true;
@@ -7172,6 +7184,7 @@ function Changes({
               file.newPath,
               DEFAULT_DIFF_CONTEXT_LINES,
               diff.selection,
+              diff.refs,
             ));
         } catch {
           failures += 1;
@@ -7791,7 +7804,7 @@ function Changes({
             >
               {filteredFiles.map((file, index) => (
                 <ContinuousDiffFile
-                  key={`${viewedVersionId}:${diffFileKey(file)}:${JSON.stringify(selection)}`}
+                  key={`${diffSnapshotKey(diff)}:${diffFileKey(file)}`}
                   detail={detail}
                   diff={diff}
                   file={file}
@@ -7804,7 +7817,12 @@ function Changes({
                     else continuousFiles.current.delete(diffFileKey(file));
                   }}
                   indexedPatch={
-                    findPatches[diffFindFileKey(file.oldPath, file.newPath)]
+                    (findIndexKey === findDiffKey
+                      ? findPatches[diffFileKey(file)]
+                      : undefined) ??
+                    (selectedFile && diffFileKey(selectedFile) === diffFileKey(file)
+                      ? patch
+                      : undefined)
                   }
                   findQuery={findOpen ? findQuery : ""}
                   findMatch={
@@ -8163,6 +8181,7 @@ function ContinuousDiffFile({
               side === "old" ? file.oldPath : file.newPath,
               side,
               diff.selection,
+              diff.refs,
             ),
           ),
         );
@@ -8177,6 +8196,7 @@ function ContinuousDiffFile({
           file.newPath,
           context,
           diff.selection,
+          diff.refs,
         );
         if (!stopped) setPatch(next);
       }
@@ -11132,9 +11152,16 @@ export function diffFindStartPosition(
 function diffPatchCacheKey(
   value: GitLabDiffFile,
   contextLines: number,
-  selection: GitLabDiffSelection,
+  diff: GitLabDiff,
 ) {
-  return `${diffFileKey(value)}\u0000${selection.mode}:${selection.versionId ?? selection.commitSha ?? "latest"}\u0000whitespace:${selection.ignoreWhitespace ? "ignore" : "show"}\u0000context:${contextLines}`;
+  return JSON.stringify([diffFileKey(value), diffSnapshotKey(diff), contextLines]);
+}
+function diffSnapshotKey(diff: GitLabDiff) {
+  return JSON.stringify([
+    diff.refs.baseSha, diff.refs.startSha, diff.refs.headSha,
+    diff.selection.mode, diff.selection.commitSha ?? null,
+    diff.selection.versionId ?? null, Boolean(diff.selection.ignoreWhitespace),
+  ]);
 }
 function mergeDiscussion(
   items: GitLabDiscussion[],

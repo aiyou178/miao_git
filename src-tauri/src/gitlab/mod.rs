@@ -1,3 +1,9 @@
+#[cfg(test)]
+mod cache_tests;
+mod diff_cache;
+
+use diff_cache::DiffCache;
+
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -148,6 +154,7 @@ pub struct GitLabService {
     secrets: Arc<dyn SecretStore>,
     client: Client,
     cache_root: PathBuf,
+    diff_cache: DiffCache,
     app: Option<AppHandle>,
     web_panel_navigation_bypass: Arc<Mutex<HashMap<String, WebPanelNavigationBypass>>>,
     web_panel_diff_navigation_requests: Arc<Mutex<HashMap<String, WebPanelDiffNavigationRequest>>>,
@@ -334,6 +341,7 @@ impl GitLabService {
             secrets,
             client,
             cache_root,
+            diff_cache: DiffCache::default(),
             app: None,
             web_panel_navigation_bypass: Arc::new(Mutex::new(HashMap::new())),
             web_panel_diff_navigation_requests: Arc::new(Mutex::new(HashMap::new())),
@@ -472,6 +480,10 @@ impl GitLabService {
         }
         if origin_changed {
             self.db.gitlab_web_session_store_clear(&id)?;
+            let cache = self.cache_root.join(&id);
+            if cache.exists() {
+                std::fs::remove_dir_all(cache)?;
+            }
         }
         Ok(saved)
     }
@@ -2176,6 +2188,18 @@ impl GitLabService {
     ) -> AppResult<()> {
         validate_sha(sha)?;
         let cache = self.cache_path(&connection.id, project_id);
+        let _guard = self.diff_cache.lock(&cache).await;
+        if self
+            .git_output(
+                &cache,
+                connection,
+                ["cat-file", "-e", &format!("{sha}^{{commit}}")],
+            )
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
         if !cache.join("HEAD").exists() {
             std::fs::create_dir_all(&cache)?;
             self.git_output(
@@ -2237,7 +2261,7 @@ impl GitLabService {
     ) -> AppResult<GitLabDiffDto> {
         let connection = self.get_connection(connection_id)?;
         let mr = self
-            .get_merge_request(connection_id, project_id, iid)
+            .diff_merge_request(&connection, project_id, iid)
             .await?;
         let (selection, exact_refs, commentable) = self
             .resolve_diff_selection(&connection, &mr, project_id, iid, selection)
@@ -2271,37 +2295,89 @@ impl GitLabService {
         new_path: &str,
         context_lines: Option<u32>,
         selection: Option<GitLabDiffSelectionDto>,
+        refs: Option<GitLabDiffRefsDto>,
     ) -> AppResult<String> {
         validate_diff_path(old_path)?;
         validate_diff_path(new_path)?;
         let context_lines = validate_diff_context_lines(context_lines)?;
         let connection = self.get_connection(connection_id)?;
-        let mr = self
-            .get_merge_request(connection_id, project_id, iid)
+        let (refs, ignore_whitespace) = self
+            .file_snapshot(&connection, project_id, iid, selection, refs)
             .await?;
-        let (selection, refs, _) = self
-            .resolve_diff_selection(&connection, &mr, project_id, iid, selection)
-            .await?;
-        let cache = self.cache_path(connection_id, project_id);
-        if !self
-            .git_cache_contains_refs(&cache, &connection, &refs)
-            .await
+        let result = self
+            .cached_file_patch(
+                &connection,
+                project_id,
+                &refs,
+                old_path,
+                new_path,
+                Some(context_lines),
+                ignore_whitespace,
+            )
+            .await;
+        if result.is_err()
+            && self
+                .restore_file_objects(&connection, project_id, iid, &refs)
+                .await?
         {
-            self.prepare_git_cache(&connection, &mr, &refs).await?;
+            return self
+                .cached_file_patch(
+                    &connection,
+                    project_id,
+                    &refs,
+                    old_path,
+                    new_path,
+                    Some(context_lines),
+                    ignore_whitespace,
+                )
+                .await;
         }
-        self.cached_file_patch(
-            &connection,
-            project_id,
-            &refs,
-            old_path,
-            new_path,
-            Some(context_lines),
-            selection.ignore_whitespace,
-        )
-        .await
+        result
     }
 
     async fn cached_file_patch(
+        &self,
+        connection: &GitLabConnectionDto,
+        project_id: i64,
+        refs: &GitLabDiffRefsDto,
+        old_path: &str,
+        new_path: &str,
+        context_lines: Option<u32>,
+        ignore_whitespace: bool,
+    ) -> AppResult<String> {
+        validate_diff_path(old_path)?;
+        validate_diff_path(new_path)?;
+        let context_lines = validate_diff_context_lines(context_lines)?;
+        let cache = self.cache_path(&connection.id, project_id);
+        self.diff_cache
+            .get_or_try_init(
+                &cache,
+                json!([
+                    "patch",
+                    connection.base_url,
+                    refs.base_sha,
+                    refs.head_sha,
+                    old_path,
+                    new_path,
+                    context_lines,
+                    ignore_whitespace
+                ]),
+                || {
+                    self.compute_file_patch(
+                        connection,
+                        project_id,
+                        refs,
+                        old_path,
+                        new_path,
+                        Some(context_lines),
+                        ignore_whitespace,
+                    )
+                },
+            )
+            .await
+    }
+
+    async fn compute_file_patch(
         &self,
         connection: &GitLabConnectionDto,
         project_id: i64,
@@ -2406,30 +2482,59 @@ impl GitLabService {
         path: &str,
         side: &str,
         selection: Option<GitLabDiffSelectionDto>,
+        refs: Option<GitLabDiffRefsDto>,
     ) -> AppResult<GitLabDiffBlobDto> {
         validate_diff_path(path)?;
         if !matches!(side, "old" | "new") {
             return Err(AppError::InvalidInput("Diff blob side is invalid".into()));
         }
         let connection = self.get_connection(connection_id)?;
-        let mr = self
-            .get_merge_request(connection_id, project_id, iid)
+        let (refs, _) = self
+            .file_snapshot(&connection, project_id, iid, selection, refs)
             .await?;
-        let (_, refs, _) = self
-            .resolve_diff_selection(&connection, &mr, project_id, iid, selection)
-            .await?;
-        let cache = self.cache_path(connection_id, project_id);
-        if !self
-            .git_cache_contains_refs(&cache, &connection, &refs)
-            .await
+        let result = self
+            .cached_file_blob(&connection, project_id, &refs, path, side)
+            .await;
+        if result.is_err()
+            && self
+                .restore_file_objects(&connection, project_id, iid, &refs)
+                .await?
         {
-            self.prepare_git_cache(&connection, &mr, &refs).await?;
+            return self
+                .cached_file_blob(&connection, project_id, &refs, path, side)
+                .await;
         }
-        self.cached_file_blob(&connection, project_id, &refs, path, side)
-            .await
+        result
     }
 
     async fn cached_file_blob(
+        &self,
+        connection: &GitLabConnectionDto,
+        project_id: i64,
+        refs: &GitLabDiffRefsDto,
+        path: &str,
+        side: &str,
+    ) -> AppResult<GitLabDiffBlobDto> {
+        validate_diff_path(path)?;
+        if !matches!(side, "old" | "new") {
+            return Err(AppError::InvalidInput("Diff blob side is invalid".into()));
+        }
+        let sha = if side == "old" {
+            &refs.base_sha
+        } else {
+            &refs.head_sha
+        };
+        let cache = self.cache_path(&connection.id, project_id);
+        self.diff_cache
+            .get_or_try_init(
+                &cache,
+                json!(["blob", connection.base_url, sha, path, side]),
+                || self.compute_file_blob(connection, project_id, refs, path, side),
+            )
+            .await
+    }
+
+    async fn compute_file_blob(
         &self,
         connection: &GitLabConnectionDto,
         project_id: i64,
@@ -2461,6 +2566,82 @@ impl GitLabService {
             size: output.len() as u64,
             data_url: format!("data:{media_type};base64,{}", STANDARD.encode(output)),
         })
+    }
+
+    async fn diff_merge_request(
+        &self,
+        connection: &GitLabConnectionDto,
+        project_id: i64,
+        iid: i64,
+    ) -> AppResult<GitLabMergeRequestDto> {
+        let mr: RemoteMergeRequest = self
+            .request(
+                connection,
+                Method::GET,
+                &format!("projects/{project_id}/merge_requests/{iid}"),
+                None,
+            )
+            .await?
+            .json()
+            .await?;
+        Ok(mr.into_dto(
+            &connection.id,
+            &self.db.gitlab_watch_rules(Some(&connection.id))?,
+        ))
+    }
+
+    async fn file_snapshot(
+        &self,
+        connection: &GitLabConnectionDto,
+        project_id: i64,
+        iid: i64,
+        selection: Option<GitLabDiffSelectionDto>,
+        refs: Option<GitLabDiffRefsDto>,
+    ) -> AppResult<(GitLabDiffRefsDto, bool)> {
+        if let Some(refs) = refs {
+            if selection.as_ref().is_some_and(|selection| {
+                !matches!(selection.mode.as_str(), "target" | "commit" | "version")
+            }) {
+                return Err(AppError::InvalidInput(
+                    "GitLab diff mode must be target, commit, or version".into(),
+                ));
+            }
+            for sha in [&refs.base_sha, &refs.start_sha, &refs.head_sha] {
+                validate_sha(sha)?;
+            }
+            return Ok((
+                refs,
+                selection.is_some_and(|selection| selection.ignore_whitespace),
+            ));
+        }
+        let mr = self.diff_merge_request(connection, project_id, iid).await?;
+        let (selection, refs, _) = self
+            .resolve_diff_selection(connection, &mr, project_id, iid, selection)
+            .await?;
+        self.prepare_git_cache(connection, &mr, &refs).await?;
+        Ok((refs, selection.ignore_whitespace))
+    }
+
+    async fn restore_file_objects(
+        &self,
+        connection: &GitLabConnectionDto,
+        project_id: i64,
+        iid: i64,
+        refs: &GitLabDiffRefsDto,
+    ) -> AppResult<bool> {
+        if self
+            .git_cache_contains_refs(
+                &self.cache_path(&connection.id, project_id),
+                connection,
+                refs,
+            )
+            .await
+        {
+            return Ok(false);
+        }
+        let mr = self.diff_merge_request(connection, project_id, iid).await?;
+        self.prepare_git_cache(connection, &mr, refs).await?;
+        Ok(true)
     }
 
     async fn resolve_diff_selection(
@@ -4648,6 +4829,29 @@ impl GitLabService {
         ignore_whitespace: bool,
     ) -> AppResult<Vec<GitLabDiffFileDto>> {
         let cache = self.cache_path(&connection.id, project_id);
+        self.diff_cache
+            .get_or_try_init(
+                &cache,
+                json!([
+                    "files",
+                    connection.base_url,
+                    refs.base_sha,
+                    refs.head_sha,
+                    ignore_whitespace
+                ]),
+                || self.compute_diff_files(connection, project_id, refs, ignore_whitespace),
+            )
+            .await
+    }
+
+    async fn compute_diff_files(
+        &self,
+        connection: &GitLabConnectionDto,
+        project_id: i64,
+        refs: &GitLabDiffRefsDto,
+        ignore_whitespace: bool,
+    ) -> AppResult<Vec<GitLabDiffFileDto>> {
+        let cache = self.cache_path(&connection.id, project_id);
         let output = if ignore_whitespace {
             self.git_output(
                 &cache,
@@ -4722,8 +4926,8 @@ impl GitLabService {
         validate_branch(&mr.target_branch)?;
         let project_id = parse_id(&mr.project_id, "GitLab project id")?;
         let cache = self.cache_path(&connection.id, project_id);
+        let _guard = self.diff_cache.lock(&cache).await;
         if self.git_cache_contains_refs(&cache, connection, refs).await {
-            self.prune_git_cache(&cache)?;
             return Ok(());
         }
         if !cache.join("HEAD").exists() {

@@ -45,6 +45,14 @@ The application identity is `app.aiyou178.miaogit`. It uses its own application 
 
 The database contains private repository metadata and comment text. Deleting a connection removes its application records and saved token; it does not necessarily log out a browser store shared by surviving tabs.
 
+## Diff fetching and freshness
+
+Opening a merge-request diff or using Refresh (Cmd/Ctrl+R) reads GitLab's current MR refs and latest diff-version refs. The base/start/head SHAs identify the snapshot; inconsistent responses are rejected instead of mixing revisions. New commits, force pushes and changed comparison bases produce a new snapshot and file list. Discussions and other MR metadata refresh separately, so a new comment does not invalidate unchanged code. There is no background diff polling.
+
+Git objects are fetched into a bare repository only when the required commits are absent. File patches, context expansion, search and image previews use the displayed snapshot's exact SHAs and need no additional GitLab metadata requests while its objects remain cached. An unchanged refresh retains the current diff, selected file, expanded context and scroll position. Historical versions and commit-only comparisons remain pinned until the user chooses another comparison or refreshes to Latest.
+
+Derived file lists, patches and image previews persist under each repository's `miaogit-diffs-v1/` directory. Keys include the GitLab origin, immutable comparison SHAs, paths and relevant whitespace/context options. Concurrent computations of the same entry share one result; repository fetches are serialized. Each repository's derived cache is limited to 64 MiB, with entries capped at 8 MiB and older accesses evicted first. Corrupt entries or cache-write failures fall back to recomputation. Existing repository pruning includes this data in its 5 GiB budget, and deleting a connection or changing its GitLab origin removes its repository caches.
+
 ## Building and packaging
 
 The root npm scripts build and test the frontend and invoke Cargo/Tauri for native work. `npm run tauri:build` produces an app bundle on macOS and uses Tauri's default bundle targets elsewhere. Pull requests and pushes to `main` run frontend checks and native tests on Intel and Apple Silicon. License and source notices are included in the desktop bundle. Generated icon assets are checked in, so ordinary builds do not require the icon generator's Python tools. See [branding.md](branding.md) for regeneration.

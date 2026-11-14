@@ -1380,6 +1380,7 @@ describe("GitLabPanel", () => {
       "src/main.ts",
       3,
       { mode: "target", ignoreWhitespace: true },
+      fresh.refs,
     );
     expect(screen.getByRole("combobox", { name: "Diff revision" })).toHaveValue(
       "",
@@ -1661,6 +1662,7 @@ describe("GitLabPanel", () => {
       "views/bff/dispatcher.py",
       3,
       { mode: "target" },
+      exactDiff.refs,
     );
     await waitFor(() =>
       expect(create).toHaveBeenCalledWith(
@@ -2564,6 +2566,81 @@ describe("GitLabPanel", () => {
     expect(patch).toHaveBeenCalledTimes(2);
   });
 
+  it("revalidates an unchanged diff without refetching patches or resetting the current review", async () => {
+    const client = configuredClient();
+    const snapshot = await client.getGitLabDiff("gitlab-1", "42", "7", { mode: "target" });
+    snapshot.files = ["first", "second"].map((name) => ({
+      ...snapshot.files[0], oldPath: `src/${name}.ts`, newPath: `src/${name}.ts`, patch: null,
+    }));
+    const load = vi.spyOn(client, "getGitLabDiff").mockImplementation(async () => structuredClone(snapshot));
+    const patches = vi.spyOn(client, "getGitLabDiffFilePatch").mockImplementation(
+      async (_connection, _project, _iid, _old, path, context) =>
+        `@@ -1,3 +1,3 @@\n ${context === 23 ? "expanded context" : "context"}\n-old\n+new ${path}`,
+    );
+    render(<GitLabPanel />);
+    await screen.findByRole("heading", { name: mergeRequest.title });
+    await userEvent.click(screen.getByRole("tab", { name: "Changes" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Next changed file" }));
+    await screen.findByRole("button", { name: "Comment on new line 2" });
+    await userEvent.click(screen.getByRole("button", { name: "Show 20 lines after this hunk" }));
+    await waitFor(() => expect(patches).toHaveBeenLastCalledWith(
+      "gitlab-1", "42", "7", "src/second.ts", "src/second.ts", 23, { mode: "target" }, snapshot.refs,
+    ));
+    await userEvent.click(screen.getByRole("button", { name: "Comment on new line 2" }));
+    await userEvent.type(screen.getByLabelText("Inline comment"), "Keep this draft");
+    const viewport = screen.getByTestId("gitlab-split-diff-viewport");
+    viewport.scrollTop = 20;
+    fireEvent.scroll(viewport);
+    const calls = patches.mock.calls.length;
+    await userEvent.click(screen.getByRole("button", { name: "Refresh diff" }));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh diff" })).toBeEnabled());
+    expect(patches).toHaveBeenCalledTimes(calls);
+    expect(screen.getByLabelText("Inline comment")).toHaveValue("Keep this draft");
+    expect(screen.getByTestId("gitlab-split-diff-viewport")).toBe(viewport);
+    expect(viewport.scrollTop).toBe(20);
+    expect(screen.getByText("2/2")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Close expanded diff" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    await userEvent.click(screen.getByRole("tab", { name: /^Changes/ }));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(3));
+    expect(patches).toHaveBeenCalledTimes(calls);
+  });
+
+  it("invalidates patches and continuous views when the base changes even if the head stays the same", async () => {
+    const client = configuredClient();
+    const snapshot = await client.getGitLabDiff("gitlab-1", "42", "7", { mode: "target" });
+    snapshot.files[0].patch = null;
+    const load = vi.spyOn(client, "getGitLabDiff").mockResolvedValue(snapshot);
+    const patches = vi.spyOn(client, "getGitLabDiffFilePatch").mockResolvedValue("@@ -1 +1 @@\n-before\n+unchanged head");
+    render(<GitLabPanel
+      routeRequest={{ requestId: "cached-base", connectionId: connection.id, pageId: "main", url: `${mergeRequest.webUrl}/diffs` }}
+      webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0 }}
+    />);
+    const region = await screen.findByRole("region", { name: "Diff for src/main.ts" });
+    await waitFor(() => expect(region).toHaveTextContent("before"));
+    expect(patches).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    await waitFor(() => expect(screen.queryByText("Indexing…")).not.toBeInTheDocument());
+    fireEvent.keyDown(window, { key: "Escape" });
+    const fresh = structuredClone(snapshot);
+    fresh.refs.baseSha = "c".repeat(40);
+    fresh.refs.startSha = "c".repeat(40);
+    fresh.files.push({
+      ...snapshot.files[0], oldPath: "added.txt", newPath: "added.txt", changeKind: "added",
+      patch: "@@ -0,0 +1 @@\n+newly visible file",
+    });
+    load.mockResolvedValueOnce(fresh);
+    patches.mockResolvedValue("@@ -1 +1 @@\n-new comparison base\n+unchanged head");
+    await userEvent.click(screen.getByRole("button", { name: "Refresh diff" }));
+    await waitFor(() => expect(screen.getByRole("region", { name: "Diff for src/main.ts" })).toHaveTextContent("new comparison base"));
+    expect(screen.getByRole("region", { name: "Diff for src/main.ts" })).not.toBe(region);
+    expect(screen.getByRole("region", { name: "Diff for added.txt" })).toHaveTextContent("newly visible file");
+    expect(patches).toHaveBeenLastCalledWith(
+      connection.id, "42", "7", "src/main.ts", "src/main.ts", 3, { mode: "target" }, fresh.refs,
+    );
+  });
+
   it("widens the local patch when a hunk context control is used", async () => {
     const client = configuredClient();
     const patch = vi
@@ -2590,6 +2667,7 @@ describe("GitLabPanel", () => {
         "src/main.ts",
         23,
         { mode: "target" },
+        { baseSha: "a".repeat(40), startSha: "a".repeat(40), headSha: "b".repeat(40) },
       ),
     );
     expect(

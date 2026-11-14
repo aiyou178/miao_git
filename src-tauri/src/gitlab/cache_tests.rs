@@ -1,0 +1,409 @@
+use super::*;
+use crate::crypto::MemorySecretStore;
+use tokio::net::TcpListener;
+
+fn git(directory: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(directory)
+        .args([
+            "-c",
+            "user.name=Cache fixture",
+            "-c",
+            "user.email=cache@example.test",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn fixture() -> (
+    GitLabService,
+    tempfile::TempDir,
+    GitLabConnectionDto,
+    PathBuf,
+    GitLabDiffRefsDto,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let service = GitLabService::new(
+        Database::in_memory().unwrap(),
+        Arc::new(MemorySecretStore::default()),
+        directory.path(),
+    )
+    .unwrap();
+    let connection = service
+        .save_connection(GitLabConnectionInput {
+            id: Some("cache-fixture".into()),
+            display_name: "Cache".into(),
+            base_url: "https://gitlab.example.test".into(),
+            token: Some("test-token".into()),
+            use_web_session: false,
+            enabled: Some(true),
+        })
+        .unwrap();
+    let source = directory.path().join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    git(&source, &["init", "-b", "main"]);
+    std::fs::write(source.join("file.txt"), "context\nbefore\ntrailing\n").unwrap();
+    std::fs::write(source.join("image.png"), b"\x89PNG\r\n\x1a\nimage").unwrap();
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-m", "Base"]);
+    let base = git(&source, &["rev-parse", "HEAD"]);
+    std::fs::write(source.join("file.txt"), "context\nafter\ntrailing\n").unwrap();
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-m", "Change"]);
+    let head = git(&source, &["rev-parse", "HEAD"]);
+    let repository = service.cache_path(&connection.id, 42);
+    std::fs::create_dir_all(repository.parent().unwrap()).unwrap();
+    git(
+        directory.path(),
+        &[
+            "clone",
+            "--bare",
+            source.to_str().unwrap(),
+            repository.to_str().unwrap(),
+        ],
+    );
+    let refs = GitLabDiffRefsDto {
+        base_sha: base.clone(),
+        start_sha: base,
+        head_sha: head,
+    };
+    (service, directory, connection, source, refs)
+}
+
+struct RemoteState {
+    refs: GitLabDiffRefsDto,
+    denied: bool,
+    inconsistent: bool,
+    paths: Vec<String>,
+}
+
+#[tokio::test]
+async fn revalidates_remote_refs_but_reads_files_from_the_displayed_snapshot() {
+    let (service, _directory, mut connection, source, initial_refs) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    connection.base_url = format!("http://{address}");
+    connection.normalized_origin = connection.base_url.clone();
+    connection.api_base_url = format!("http://{address}/api/v4/");
+    service.db.gitlab_connection_upsert(&connection).unwrap();
+    let state = Arc::new(Mutex::new(RemoteState {
+        refs: initial_refs.clone(),
+        denied: false,
+        inconsistent: false,
+        paths: Vec::new(),
+    }));
+    let remote = state.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|chunk| chunk == b"\r\n\r\n") {
+                let mut bytes = [0_u8; 4096];
+                let count = stream.read(&mut bytes).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&bytes[..count]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.to_lowercase().contains("private-token: test-token"));
+            let path = request.split_whitespace().nth(1).unwrap();
+            let (status, body) = {
+                let mut state = remote.lock();
+                state.paths.push(path.to_owned());
+                let refs = &state.refs;
+                if state.denied {
+                    ("403 Forbidden", json!({"message":"denied"}).to_string())
+                } else if path.ends_with("/versions?per_page=1") {
+                    ("200 OK", json!([{
+                        "id":1, "base_commit_sha":refs.base_sha, "start_commit_sha":refs.start_sha,
+                        "head_commit_sha":if state.inconsistent { "f".repeat(40) } else { refs.head_sha.clone() },
+                    }]).to_string())
+                } else {
+                    assert_eq!(path, "/api/v4/projects/42/merge_requests/7");
+                    ("200 OK", json!({
+                        "id":7,"iid":7,"target_project_id":42,"title":"Cache MR","state":"opened",
+                        "source_branch":"feature","target_branch":"main","author":{},
+                        "web_url":"http://example.test/mr/7","created_at":"2026-11-14T00:00:00Z",
+                        "updated_at":"2026-11-14T00:00:00Z",
+                        "diff_refs":{"base_sha":refs.base_sha,"start_sha":refs.start_sha,"head_sha":refs.head_sha},
+                    }).to_string())
+                }
+            };
+            stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+    });
+    let first = service.diff(&connection.id, 42, 7, None).await.unwrap();
+    assert_eq!(state.lock().paths.len(), 2);
+    let patch = service
+        .file_patch(
+            &connection.id,
+            42,
+            7,
+            "file.txt",
+            "file.txt",
+            Some(3),
+            Some(first.selection.clone()),
+            Some(first.refs.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(patch.contains("-before\n+after"));
+    let mut invalid_refs = first.refs.clone();
+    invalid_refs.head_sha = "--unsafe".into();
+    assert!(service
+        .file_patch(
+            &connection.id,
+            42,
+            7,
+            "file.txt",
+            "file.txt",
+            Some(3),
+            Some(first.selection.clone()),
+            Some(invalid_refs)
+        )
+        .await
+        .is_err());
+    let image = service
+        .file_blob(
+            &connection.id,
+            42,
+            7,
+            "image.png",
+            "new",
+            Some(first.selection.clone()),
+            Some(first.refs.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(image.media_type, "image/png");
+    assert_eq!(
+        state.lock().paths.len(),
+        2,
+        "file reads must not request MR metadata"
+    );
+    assert_eq!(
+        service.diff(&connection.id, 42, 7, None).await.unwrap(),
+        first
+    );
+    assert_eq!(
+        state.lock().paths.len(),
+        4,
+        "opening or refreshing must revalidate mutable refs"
+    );
+
+    std::fs::write(source.join("file.txt"), "context\nnewest\ntrailing\n").unwrap();
+    std::fs::write(source.join("added.txt"), "new file\n").unwrap();
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-m", "New remote content"]);
+    let new_head = git(&source, &["rev-parse", "HEAD"]);
+    git(
+        &service.cache_path(&connection.id, 42),
+        &["fetch", source.to_str().unwrap(), "main"],
+    );
+    state.lock().refs.head_sha = new_head;
+    let latest = service.diff(&connection.id, 42, 7, None).await.unwrap();
+    assert_ne!(latest.refs, first.refs);
+    assert!(latest.files.iter().any(|file| file.new_path == "added.txt"));
+    let old = service
+        .file_patch(
+            &connection.id,
+            42,
+            7,
+            "file.txt",
+            "file.txt",
+            Some(3),
+            Some(first.selection.clone()),
+            Some(first.refs.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        old, patch,
+        "an open review must not mix a newer snapshot into its files"
+    );
+    let fresh = service
+        .file_patch(
+            &connection.id,
+            42,
+            7,
+            "file.txt",
+            "file.txt",
+            Some(3),
+            Some(latest.selection.clone()),
+            Some(latest.refs.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(fresh.contains("+newest"));
+    assert_eq!(state.lock().paths.len(), 6);
+    state.lock().inconsistent = true;
+    assert!(service
+        .diff(&connection.id, 42, 7, None)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("changed while preparing"));
+    state.lock().denied = true;
+    assert!(
+        service.diff(&connection.id, 42, 7, None).await.is_err(),
+        "cached diffs must not hide a failed remote validation"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn persists_diff_results_and_separates_context_whitespace_origin_and_project() {
+    let (service, directory, connection, source, refs) = fixture();
+    let files = service
+        .local_diff_files(&connection, 42, &refs, false)
+        .await
+        .unwrap();
+    let patch = service
+        .cached_file_patch(
+            &connection,
+            42,
+            &refs,
+            "file.txt",
+            "file.txt",
+            Some(3),
+            false,
+        )
+        .await
+        .unwrap();
+    let compact = service
+        .cached_file_patch(
+            &connection,
+            42,
+            &refs,
+            "file.txt",
+            "file.txt",
+            Some(0),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_ne!(compact, patch);
+    assert!(patch.lines().any(|line| line == " context"));
+    assert!(!compact.lines().any(|line| line == " context"));
+    std::fs::write(source.join("file.txt"), "context\nbefore   \ntrailing\n").unwrap();
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-m", "Whitespace only"]);
+    let whitespace = GitLabDiffRefsDto {
+        head_sha: git(&source, &["rev-parse", "HEAD"]),
+        ..refs.clone()
+    };
+    git(
+        &service.cache_path(&connection.id, 42),
+        &["fetch", source.to_str().unwrap(), "main"],
+    );
+    assert!(!service
+        .cached_file_patch(
+            &connection,
+            42,
+            &whitespace,
+            "file.txt",
+            "file.txt",
+            None,
+            false
+        )
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(service
+        .cached_file_patch(
+            &connection,
+            42,
+            &whitespace,
+            "file.txt",
+            "file.txt",
+            None,
+            true
+        )
+        .await
+        .unwrap()
+        .is_empty());
+
+    let restarted = GitLabService::new(
+        service.db.clone(),
+        service.secrets.clone(),
+        directory.path(),
+    )
+    .unwrap();
+    let repository = service.cache_path(&connection.id, 42);
+    let objects = repository.join("objects");
+    let hidden = repository.join("objects-offline");
+    std::fs::rename(&objects, &hidden).unwrap();
+    assert_eq!(
+        restarted
+            .local_diff_files(&connection, 42, &refs, false)
+            .await
+            .unwrap(),
+        files
+    );
+    assert_eq!(
+        restarted
+            .file_patch(
+                &connection.id,
+                42,
+                7,
+                "file.txt",
+                "file.txt",
+                Some(3),
+                None,
+                Some(refs.clone()),
+            )
+            .await
+            .unwrap(),
+        patch
+    );
+    let mut other_origin = connection.clone();
+    other_origin.base_url = "https://another.example.test".into();
+    assert!(restarted
+        .cached_file_patch(
+            &other_origin,
+            42,
+            &refs,
+            "file.txt",
+            "file.txt",
+            Some(3),
+            false
+        )
+        .await
+        .is_err());
+    assert!(restarted
+        .cached_file_patch(
+            &connection,
+            43,
+            &refs,
+            "file.txt",
+            "file.txt",
+            Some(3),
+            false
+        )
+        .await
+        .is_err());
+    std::fs::rename(hidden, objects).unwrap();
+
+    service
+        .save_connection(GitLabConnectionInput {
+            id: Some(connection.id.clone()),
+            display_name: "Changed origin".into(),
+            base_url: other_origin.base_url,
+            token: None,
+            use_web_session: false,
+            enabled: Some(true),
+        })
+        .unwrap();
+    assert!(
+        !repository.exists(),
+        "changing the origin must discard its repository cache"
+    );
+}
