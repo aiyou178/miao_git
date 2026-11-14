@@ -104,6 +104,8 @@ import {
 import {
   diffFindFileKey,
   findTextMatchStarts,
+  readDiffFindContext,
+  type GitLabDiffFindAnchor,
   type GitLabDiffFindMatch,
 } from "./gitlabDiffFind";
 import {
@@ -6816,17 +6818,17 @@ function Changes({
   const [findIndexKey, setFindIndexKey] = useState("");
   const [findIndexing, setFindIndexing] = useState(false);
   const [findIndexError, setFindIndexError] = useState<string | null>(null);
-  const [findPosition, setFindPosition] = useState(0);
-  const openFind = useCallback(() => {
-    setFindOpen(true);
-    findInput.current?.focus();
-    findInput.current?.select();
-  }, []);
+  const [findAnchor, setFindAnchor] = useState<GitLabDiffFindAnchor | null>(null);
+  const [findNavigation, setFindNavigation] = useState<{
+    key: string;
+    matchId: string;
+  } | null>(null);
+  const [findRequest, setFindRequest] = useState(0);
   useEffect(() => {
     if (!findOpen) return;
     findInput.current?.focus();
     findInput.current?.select();
-  }, [findOpen]);
+  }, [findOpen, findRequest]);
   const selectChangedFile = useCallback(
     (file: GitLabDiffFile) => {
       if (continuous) {
@@ -6845,6 +6847,21 @@ function Changes({
   );
   const [resizingFileBrowser, setResizingFileBrowser] = useState(false);
   const splitPaneRef = useRef<HTMLDivElement>(null);
+  const openFind = useCallback(() => {
+    if (document.activeElement !== findInput.current) {
+      const context = readDiffFindContext(splitPaneRef.current);
+      setFindAnchor(context.anchor ?? (selectedFile ? {
+        fileKey: diffFileKey(selectedFile),
+        side: "new",
+        line: 0,
+        start: 0,
+      } : null));
+      if (context.query) setFindQuery(context.query);
+      setFindNavigation(null);
+    }
+    setFindOpen(true);
+    setFindRequest((current) => current + 1);
+  }, [selectedFile]);
   const activeResizePointer = useRef<number | null>(null);
   const fileBrowserWidthRef = useRef(fileBrowserWidth);
   const [preferredViewMode, setPreferredViewMode] = useState<
@@ -7200,20 +7217,24 @@ function Changes({
       viewMode,
     ],
   );
-  useEffect(() => setFindPosition(findMatches.length ? 0 : -1), [findMatches]);
+  const findNavigationKey = JSON.stringify([findDiffKey, findQuery, viewMode]);
+  const findPosition = useMemo(() => {
+    const navigated = findNavigation?.key === findNavigationKey
+      ? findMatches.findIndex((match) => match.id === findNavigation.matchId)
+      : -1;
+    return navigated >= 0 ? navigated : diffFindStartPosition(
+      filteredFiles, findPatches, findMatches, findAnchor,
+    );
+  }, [filteredFiles, findAnchor, findMatches, findNavigation, findNavigationKey, findPatches]);
   const currentFindMatch =
     findPosition >= 0 ? (findMatches[findPosition] ?? null) : null;
   const moveFind = useCallback(
     (offset: number) => {
       if (!findMatches.length) return;
-      setFindPosition(
-        (current) =>
-          (((Math.max(0, current) + offset) % findMatches.length) +
-            findMatches.length) %
-          findMatches.length,
-      );
+      const position = (findPosition + offset + findMatches.length) % findMatches.length;
+      setFindNavigation({ key: findNavigationKey, matchId: findMatches[position].id });
     },
-    [findMatches.length],
+    [findMatches, findNavigationKey, findPosition],
   );
   useEffect(() => {
     if (!findOpen || !currentFindMatch || !diff) return;
@@ -7226,9 +7247,6 @@ function Changes({
     if (continuous) {
       pendingFileJump.current = null;
       setActiveContinuousPath(file.newPath);
-      continuousFiles.current
-        .get(diffFileKey(file))
-        ?.scrollIntoView({ block: "center" });
     } else if (
       !selectedFile ||
       diffFileKey(file) !== diffFileKey(selectedFile)
@@ -7539,7 +7557,10 @@ function Changes({
               aria-label="Find text in diff"
               placeholder="Find in changed lines"
               value={findQuery}
-              onChange={(event) => setFindQuery(event.target.value)}
+              onChange={(event) => {
+                setFindQuery(event.target.value);
+                setFindNavigation(null);
+              }}
               onKeyDown={(event) => {
                 if (event.key !== "Enter") return;
                 event.preventDefault();
@@ -7750,6 +7771,7 @@ function Changes({
           {continuous ? (
             <div
               ref={continuousRoot}
+              data-diff-scroll-root
               style={{ overflowAnchor: "none" }}
               className="scrollbar-thin min-h-0 min-w-0 overflow-auto bg-[color:var(--diff-background)] text-[color:var(--diff-code)]"
               aria-label="Continuous file diffs"
@@ -7786,6 +7808,7 @@ function Changes({
                   }
                   findQuery={findOpen ? findQuery : ""}
                   findMatch={
+                    findOpen &&
                     currentFindMatch?.fileKey ===
                     diffFindFileKey(file.oldPath, file.newPath)
                       ? currentFindMatch
@@ -7811,7 +7834,11 @@ function Changes({
               )}
             </div>
           ) : (
-            <section className="flex min-h-0 min-w-0 flex-col bg-[color:var(--diff-background)] text-[color:var(--diff-code)]">
+            <section
+              data-diff-old-path={selectedFile?.oldPath}
+              data-diff-new-path={selectedFile?.newPath}
+              className="flex min-h-0 min-w-0 flex-col bg-[color:var(--diff-background)] text-[color:var(--diff-code)]"
+            >
               <div className="flex h-11 flex-shrink-0 items-center gap-3 border-b border-[color:var(--diff-border)] bg-[color:var(--diff-surface)] px-3">
                 <FileCode2 className="h-4 w-4 text-[color:var(--diff-muted)]" />
                 <span
@@ -8077,6 +8104,11 @@ function ContinuousDiffFile({
   }>({});
   const [position, setPosition] = useState<SplitDiffLineSelection | null>(null);
   useEffect(() => {
+    if (!findMatch) return;
+    setVisible(true);
+    setCollapsed(false);
+  }, [findMatch?.id]);
+  useEffect(() => {
     if (
       indexedPatch != null &&
       context === DEFAULT_DIFF_CONTEXT_LINES &&
@@ -8198,6 +8230,8 @@ function ContinuousDiffFile({
         register(element);
       }}
       data-diff-path={file.newPath}
+      data-diff-old-path={file.oldPath}
+      data-diff-new-path={file.newPath}
       className="border-b border-[color:var(--diff-border)]"
       aria-label={`Diff for ${file.newPath}`}
     >
@@ -8935,6 +8969,7 @@ export function UnifiedDiff({
   return (
     <div
       ref={root}
+      data-diff-viewport
       className="scrollbar-thin h-full overflow-auto font-mono text-xs"
     >
       {rows.flatMap((row) => {
@@ -9037,7 +9072,11 @@ function UnifiedLine({
         {line ?? ""}
       </span>
       <span className="select-none text-center">{prefix}</span>
-      <code className="whitespace-pre pr-4">
+      <code
+        className="whitespace-pre pr-4"
+        data-diff-side={kind === "removed" ? "old" : "new"}
+        data-diff-line={line ?? undefined}
+      >
         <DiffFindText
           text={text}
           query={findQuery}
@@ -11015,7 +11054,7 @@ export function diffFindMatches(
     const fileKey = diffFileKey(file);
     const patch = file.patch ?? patches[fileKey];
     if (patch == null) continue;
-    for (const row of parseUnifiedDiff(patch)) {
+    for (const [rowIndex, row] of parseUnifiedDiff(patch).entries()) {
       if (row.kind !== "line") continue;
       const cells: Array<{
         side: "old" | "new";
@@ -11050,6 +11089,7 @@ export function diffFindMatches(
             oldPath: file.oldPath,
             newPath: file.newPath,
             side: cell.side,
+            row: rowIndex,
             line: cell.line,
             start,
             length: query.length,
@@ -11059,6 +11099,35 @@ export function diffFindMatches(
     }
   }
   return matches;
+}
+export function diffFindStartPosition(
+  files: GitLabDiffFile[],
+  patches: Record<string, string>,
+  matches: GitLabDiffFindMatch[],
+  anchor: GitLabDiffFindAnchor | null,
+) {
+  if (!matches.length) return -1;
+  if (!anchor) return 0;
+  const fileIndexes = new Map(files.map((file, index) => [diffFileKey(file), index]));
+  const fileIndex = fileIndexes.get(anchor.fileKey);
+  if (fileIndex == null) return 0;
+  const file = files[fileIndex];
+  const rows = parseUnifiedDiff(file.patch ?? patches[anchor.fileKey] ?? "");
+  const coordinate = anchor.side === "old" ? "oldLine" : "newLine";
+  const rowIndex = rows.findIndex((row) =>
+    row.kind === "line" && row[coordinate] != null && row[coordinate]! >= anchor.line,
+  );
+  const exactLine = rowIndex >= 0 && rows[rowIndex][coordinate] === anchor.line;
+  const position = matches.findIndex((match) => {
+    const index = fileIndexes.get(match.fileKey) ?? -1;
+    if (index !== fileIndex) return index > fileIndex;
+    if (rowIndex < 0) return false;
+    if (match.row !== rowIndex) return match.row > rowIndex;
+    if (!exactLine) return true;
+    if (match.side !== anchor.side) return match.side === "new";
+    return match.start >= anchor.start;
+  });
+  return position < 0 ? 0 : position;
 }
 function diffPatchCacheKey(
   value: GitLabDiffFile,

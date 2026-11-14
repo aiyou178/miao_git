@@ -18,6 +18,7 @@ describe("GitLabSplitDiff", () => {
           oldPath: "example.txt",
           newPath: "example.txt",
           side: "new",
+          row: 1,
           line: 1,
           start: 12,
           length: 7,

@@ -530,6 +530,7 @@ export function GitLabSplitDiff({
     <div className="relative min-h-0 bg-[color:var(--diff-background)]" style={{ height: scrollRoot ? layout.totalHeight + (hasHorizontalOverflow ? HORIZONTAL_SCROLLBAR_HEIGHT : 0) : '100%' }}>
       <div
         ref={viewport}
+        data-diff-viewport
         data-testid="gitlab-split-diff-viewport"
         className={`gitlab-split-diff scrollbar-thin h-full min-h-0 ${scrollRoot ? 'overflow-hidden' : 'overflow-y-auto overflow-x-hidden overscroll-contain'}`}
         onScroll={(event) => { if (!scrollRoot) setScrollTop(event.currentTarget.scrollTop); }}
@@ -760,6 +761,7 @@ function SplitRow({
       />
       <CodeCell
         text={row.oldText}
+        line={row.oldLine}
         kind={row.oldKind}
         language={language}
         pairedText={pairedChange ? row.newText : undefined}
@@ -784,6 +786,7 @@ function SplitRow({
       />
       <CodeCell
         text={row.newText}
+        line={row.newLine}
         kind={row.newKind}
         language={language}
         pairedText={pairedChange ? row.oldText : undefined}
@@ -842,6 +845,7 @@ function LineNumber({
 
 function CodeCell({
   text,
+  line,
   kind,
   language,
   pairedText,
@@ -851,6 +855,7 @@ function CodeCell({
   activeFindStart,
 }: {
   text: string;
+  line: number | null;
   kind: LineKind;
   language?: string;
   pairedText?: string;
@@ -922,6 +927,7 @@ function CodeCell({
     <span
       className={className}
       data-diff-side={side}
+      data-diff-line={line ?? undefined}
       title={text || undefined}
     >
       {renderedContent}

@@ -73,7 +73,10 @@ function configuredClient() {
 }
 
 describe("GitLabPanel", () => {
-  beforeEach(() => localStorage.clear());
+  beforeEach(() => {
+    localStorage.clear();
+    window.getSelection()?.removeAllRanges();
+  });
 
   it("refreshes automatically discovered connections and keeps an in-flight routed diff selected", async () => {
     const client = configuredClient();
@@ -1074,6 +1077,94 @@ describe("GitLabPanel", () => {
     fireEvent.keyDown(window, { key: "f", metaKey: true });
     expect(screen.getByRole("search", { name: "Find in diff" })).toBeVisible();
   });
+
+  it.each([
+    { mode: "side-by-side", continuous: false },
+    { mode: "unified", continuous: false },
+    { mode: "side-by-side", continuous: true },
+    { mode: "unified", continuous: true },
+  ] as const)(
+    "prefills selected text and starts at that occurrence in $mode diffs (continuous: $continuous)",
+    async ({ mode, continuous }) => {
+      const client = configuredClient();
+      const diff = await client.getGitLabDiff("gitlab-1", "42", "7", { mode: "target" });
+      diff.files = [
+        { ...diff.files[0], oldPath: "a.txt", newPath: "a.txt", patch: "@@ -1 +1 @@\n needle before" },
+        { ...diff.files[0], oldPath: "z.txt", newPath: "z.txt", patch: "@@ -10,3 +20,3 @@\n needle before\n needle target needle\n needle after" },
+      ];
+      vi.spyOn(client, "getGitLabDiff").mockResolvedValue(diff);
+      const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+      const visited: Element[] = [];
+      const fileJumps: Element[] = [];
+      HTMLElement.prototype.scrollIntoView = function () {
+        const cell = this.closest("[data-diff-line]");
+        if (cell) visited.push(cell);
+        else fileJumps.push(this);
+      };
+      try {
+        if (continuous) {
+          render(<GitLabPanel
+            routeRequest={{ requestId: "selected-text-find", connectionId: connection.id, pageId: "main", url: `${mergeRequest.webUrl}/diffs` }}
+            webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0 }}
+          />);
+        } else {
+          render(<GitLabPanel />);
+          await screen.findByRole("heading", { name: mergeRequest.title });
+          await userEvent.click(screen.getByRole("tab", { name: "Changes" }));
+        }
+        const dialog = await screen.findByRole("dialog", { name: "Expanded side-by-side diff" });
+        if (!continuous) {
+          await userEvent.click(screen.getByRole("button", { name: "Next changed file" }));
+        }
+        if (mode === "unified") {
+          fireEvent.change(screen.getByLabelText("Diff view mode"), { target: { value: mode } });
+        }
+        const cell = await waitFor(() => {
+          const element = dialog.querySelector<HTMLElement>("[data-diff-side='new'][data-diff-line='21']");
+          expect(element).toHaveTextContent("needle target needle");
+          return element!;
+        });
+        const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+        const text = walker.nextNode()!;
+        const range = document.createRange();
+        range.setStart(text, 14);
+        range.setEnd(text, 20);
+        window.getSelection()!.removeAllRanges();
+        window.getSelection()!.addRange(range);
+        expect(window.getSelection()!.toString()).toBe("needle");
+        fileJumps.length = 0;
+
+        fireEvent.keyDown(window, mode === "unified"
+          ? { key: "f", metaKey: true } : { key: "f", ctrlKey: true });
+        const search = screen.getByRole("search", { name: "Find in diff" });
+        const input = within(search).getByLabelText("Find text in diff");
+        expect(input).toHaveValue("needle");
+        expect(input).toHaveFocus();
+        const initialCount = mode === "unified" ? "4/5" : "8/10";
+        await waitFor(() => expect(within(search).getByRole("status")).toHaveTextContent(initialCount));
+        expect(cell.querySelectorAll("mark")[1]).toHaveAttribute("data-diff-find-current", "true");
+        if (mode === "unified") expect(visited[0]).toBe(cell);
+        expect(fileJumps).toHaveLength(0);
+
+        fireEvent.keyDown(input, { key: "Enter" });
+        const nextCount = mode === "unified" ? "5/5" : "9/10";
+        expect(within(search).getByRole("status")).toHaveTextContent(nextCount);
+        fireEvent.keyDown(input, { key: "f", ctrlKey: true });
+        expect(input).toHaveValue("needle");
+        expect(within(search).getByRole("status")).toHaveTextContent(nextCount);
+        fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+        expect(cell.querySelectorAll("mark")[1]).toHaveAttribute("data-diff-find-current", "true");
+
+        fireEvent.change(input, { target: { value: "" } });
+        await userEvent.type(input, "needle");
+        expect(within(search).getByRole("status")).toHaveTextContent(initialCount);
+        expect(cell.querySelectorAll("mark")[1]).toHaveAttribute("data-diff-find-current", "true");
+      } finally {
+        HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+        window.getSelection()?.removeAllRanges();
+      }
+    },
+  );
 
   it("previews binary image changes from exact local Git objects", async () => {
     const client = configuredClient();
