@@ -1,3 +1,5 @@
+<img src="public/branding/logo-192.png" alt="MiaoGit · 喵叽" width="128" height="128" />
+
 # MiaoGit · 喵叽
 
 [English](README.md) | [简体中文](README.zh-CN.md)
