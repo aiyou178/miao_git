@@ -334,3 +334,31 @@
   font-size: 12px;
   color: var(--diff-muted);
 }
+.md-mermaid {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--diff-border);
+  border-radius: 6px;
+  padding: 12px;
+  background: var(--diff-surface);
+}
+.md-mermaid svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+.md-mermaid-loading,
+.md-mermaid-error {
+  color: var(--diff-muted);
+  font-size: 12px;
+}
+.md-mermaid-error {
+  color: var(--diff-removed);
+}
+.md-mermaid-error pre {
+  margin: 8px 0 0;
+  overflow-x: auto;
+  color: var(--diff-code);
+  white-space: pre-wrap;
+}

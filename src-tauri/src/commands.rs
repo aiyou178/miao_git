@@ -31,11 +31,12 @@ pub async fn gitlab_web_login_start(
     state
         .gitlab
         .start_web_login(&connection_id)
+        .await
         .map_err(command_error)
 }
 
 #[tauri::command]
-pub fn gitlab_web_panel_show(
+pub async fn gitlab_web_panel_show(
     state: State<'_, Arc<AppState>>,
     connection_id: String,
     page_id: String,
@@ -45,6 +46,7 @@ pub fn gitlab_web_panel_show(
     state
         .gitlab
         .show_web_panel(&connection_id, &page_id, bounds, initial_url.as_deref())
+        .await
         .map_err(command_error)
 }
 

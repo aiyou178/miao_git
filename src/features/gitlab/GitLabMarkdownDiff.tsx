@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Children,
+  isValidElement,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { diffArrays } from "diff";
 import { BookOpen } from "lucide-react";
 import ReactMarkdown, { type Components } from "react-markdown";
@@ -14,6 +22,104 @@ const IMAGE_CACHE_LIMIT = 128;
 const patchCache = new Map<string, Promise<string>>();
 const imageCache = new Map<string, Promise<string>>();
 const parser = unified().use(remarkParse).use(remarkGfm);
+
+type MermaidRenderState =
+  | { status: "loading" }
+  | { status: "ready"; svg: string }
+  | { status: "error"; message: string };
+
+function mermaidTheme() {
+  return document.documentElement.classList.contains("dark") ? "dark" : "default";
+}
+
+function MermaidDiagram({ source }: { source: string }) {
+  const generatedId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const renderId = useRef(`miaogit-mermaid-${generatedId}`).current;
+  const [dark, setDark] = useState(() => mermaidTheme() === "dark");
+  const [state, setState] = useState<MermaidRenderState>({ status: "loading" });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const observer = new MutationObserver(() => {
+      setDark(mermaidTheme() === "dark");
+    });
+    observer.observe(root, { attributes: true, attributeFilter: ["class"] });
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    let stopped = false;
+    setState({ status: "loading" });
+    void (async () => {
+      try {
+        const { default: mermaid } = await import("mermaid");
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+          theme: dark ? "dark" : "default",
+        });
+        const rendered = await mermaid.render(renderId, source.trim());
+        if (!stopped) setState({ status: "ready", svg: rendered.svg });
+      } catch (reason) {
+        if (!stopped) {
+          setState({
+            status: "error",
+            message: reason instanceof Error ? reason.message : String(reason),
+          });
+        }
+      }
+    })();
+    return () => {
+      stopped = true;
+    };
+  }, [dark, renderId, source]);
+
+  if (state.status === "loading") {
+    return (
+      <div className="md-mermaid md-mermaid-loading" role="status">
+        Rendering Mermaid diagram…
+      </div>
+    );
+  }
+  if (state.status === "error") {
+    return (
+      <div className="md-mermaid md-mermaid-error" role="alert">
+        <span>Mermaid diagram failed to render: {state.message}</span>
+        <pre>{source}</pre>
+      </div>
+    );
+  }
+  return (
+    <div
+      className="md-mermaid"
+      data-mermaid="true"
+      role="img"
+      aria-label="Mermaid diagram"
+      dangerouslySetInnerHTML={{ __html: state.svg }}
+    />
+  );
+}
+
+function MarkdownCode({
+  className,
+  children,
+  ...props
+}: React.HTMLAttributes<HTMLElement>) {
+  const language = className?.match(/(?:^|\s)language-([^\s]+)/)?.[1]?.toLowerCase();
+  const source = String(children).replace(/\n$/, "");
+  if (language === "mermaid") return <MermaidDiagram source={source} />;
+  return (
+    <code className={className} {...props}>
+      {children}
+    </code>
+  );
+}
+
+function MarkdownPre({ children, ...props }: React.HTMLAttributes<HTMLPreElement>) {
+  const child = Children.toArray(children).find((value) => isValidElement(value));
+  if (isValidElement(child) && child.props["data-mermaid"] === "true") return child;
+  return <pre {...props}>{children}</pre>;
+}
 
 export type RenderedMarkdownSide = "old" | "new";
 export type RenderedMarkdownKind = "same" | "added" | "removed";
@@ -402,6 +508,8 @@ export function MarkdownRenderedDiff({
             loadImage={loadImage}
           />
         ),
+        code: MarkdownCode,
+        pre: MarkdownPre,
       };
     };
     return { old: build("old"), new: build("new") };
