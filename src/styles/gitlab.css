@@ -273,3 +273,64 @@
   cursor: default;
   opacity: 0.35;
 }
+
+.md-rendered-diff {
+  padding: 12px 0;
+  color: var(--diff-code);
+}
+.md-rendered-partial {
+  margin: 0 16px 8px;
+  font-size: 11px;
+  color: var(--diff-muted);
+}
+.md-rendered-block {
+  display: flex;
+  gap: 8px;
+  padding: 4px 24px 4px 8px;
+  border-left: 3px solid transparent;
+}
+.md-rendered-block + .md-rendered-block {
+  margin-top: 2px;
+}
+.md-rendered-added {
+  border-left-color: var(--diff-added);
+  background: var(--diff-added-bg);
+}
+.md-rendered-removed {
+  border-left-color: var(--diff-removed);
+  background: var(--diff-removed-bg);
+}
+.md-rendered-removed .gitlab-markdown {
+  opacity: 0.8;
+}
+.md-rendered-marker {
+  width: 12px;
+  flex-shrink: 0;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  line-height: 1.65;
+  user-select: none;
+}
+.md-rendered-added .md-rendered-marker {
+  color: var(--diff-added);
+}
+.md-rendered-removed .md-rendered-marker {
+  color: var(--diff-removed);
+}
+.md-rendered-diff .gitlab-markdown > :first-child {
+  margin-top: 0;
+}
+.md-rendered-diff .gitlab-markdown > :last-child {
+  margin-bottom: 0;
+}
+.md-rendered-diff .gitlab-markdown img {
+  max-width: 100%;
+}
+.md-rendered-image-placeholder {
+  display: inline-block;
+  padding: 2px 6px;
+  border: 1px dashed var(--diff-border);
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--diff-muted);
+}
