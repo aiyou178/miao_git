@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
@@ -177,6 +177,15 @@ describe("markdown rendered diff", () => {
       expect.stringMatching(/^miaogit-mermaid-/),
       expect.stringContaining("graph TD"),
     );
+
+    const viewport = screen.getByTestId("mermaid-svg").parentElement?.parentElement;
+    expect(viewport).toHaveAttribute("data-zoom", "1");
+    await userEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(viewport).toHaveAttribute("data-zoom", "1.25");
+    fireEvent.wheel(viewport!, { ctrlKey: true, deltaY: -40 });
+    expect(Number(viewport?.getAttribute("data-zoom"))).toBeGreaterThan(1.25);
+    await userEvent.click(screen.getByRole("button", { name: "Reset zoom" }));
+    expect(viewport).toHaveAttribute("data-zoom", "1");
   });
 
   it("shows a Mermaid rendering error instead of leaving a blank block", async () => {
