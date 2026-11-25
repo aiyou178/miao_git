@@ -96,6 +96,13 @@ import type {
 } from "./types";
 import { GitLabFileTree, orderedDiffFiles } from "./GitLabFileTree";
 import {
+  isMarkdownDiffFile,
+  MarkdownRenderedDiff,
+  RENDERED_MARKDOWN_CONTEXT_LINES,
+  RenderedMarkdownToggle,
+  type RenderedMarkdownSide,
+} from "./GitLabMarkdownDiff";
+import {
   diffFileLabel,
   FileChangeBadge,
   isUnchangedRename,
@@ -6895,6 +6902,7 @@ function Changes({
     | "unviewed"
   >("all");
   const [fileContentCollapsed, setFileContentCollapsed] = useState(false);
+  const [renderedMarkdown, setRenderedMarkdown] = useState(false);
   const [commentPosition, setCommentPosition] =
     useState<SplitDiffLineSelection | null>(null);
   const [viewedPaths, setViewedPaths] = useState<Set<string>>(new Set());
@@ -7957,11 +7965,24 @@ function Changes({
                       : "Mark viewed"}
                   </button>
                 )}
+                {selectedFile &&
+                  isMarkdownDiffFile(selectedFile) &&
+                  !isUnchangedRename(selectedFile) && (
+                    <RenderedMarkdownToggle
+                      active={renderedMarkdown}
+                      onToggle={() => setRenderedMarkdown((value) => !value)}
+                    />
+                  )}
                 <span className="rounded-md border border-[color:var(--diff-border)] px-2 py-1 text-[11px] text-[color:var(--diff-muted)]">
                   {viewMode === "side-by-side" ? "Side by side" : "Unified"}
                 </span>
               </div>
-              {viewMode === "side-by-side" && (
+              {viewMode === "side-by-side" &&
+                !(
+                  renderedMarkdown &&
+                  selectedFile &&
+                  isMarkdownDiffFile(selectedFile)
+                ) && (
                 <div className="grid h-8 flex-shrink-0 grid-cols-2 border-b border-[color:var(--diff-border)] bg-[color:var(--diff-background)] font-mono text-[11px] text-[color:var(--diff-muted)]">
                   <div
                     className="truncate border-r border-[color:var(--diff-border)] px-3 py-2"
@@ -7996,6 +8017,14 @@ function Changes({
                   <div className="p-6 text-sm">
                     This file exceeds the display limit and the exact local
                     object was unavailable.
+                  </div>
+                ) : renderedMarkdown && isMarkdownDiffFile(selectedFile) ? (
+                  <div className="scrollbar-thin h-full overflow-auto">
+                    <MergeRequestMarkdownDiff
+                      detail={detail}
+                      diff={diff}
+                      file={selectedFile}
+                    />
                   </div>
                 ) : viewMode === "side-by-side" ? (
                   <GitLabSplitDiff
@@ -8059,6 +8088,7 @@ function Changes({
                 !selectedFile.binary &&
                 !selectedFile.tooLarge &&
                 !fileContentCollapsed &&
+                !(renderedMarkdown && isMarkdownDiffFile(selectedFile)) &&
                 commentPosition == null && (
                   <div className="flex h-9 flex-shrink-0 items-center justify-center border-t border-[color:var(--diff-border)] bg-[color:var(--diff-surface)] text-[11px] text-[color:var(--diff-muted)]">
                     {diff.commentable
@@ -8115,6 +8145,7 @@ function ContinuousDiffFile({
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
   const [viewedBusy, setViewedBusy] = useState(false);
+  const [renderedMarkdown, setRenderedMarkdown] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [blobs, setBlobs] = useState<{
     old?: GitLabDiffBlob;
@@ -8299,6 +8330,16 @@ function ContinuousDiffFile({
         >
           {viewed ? "Viewed locally" : "Mark viewed"}
         </button>
+        {isMarkdownDiffFile(file) && !isUnchangedRename(file) && (
+          <RenderedMarkdownToggle
+            active={renderedMarkdown}
+            onToggle={() => {
+              setRenderedMarkdown((value) => !value);
+              setCollapsed(false);
+              setVisible(true);
+            }}
+          />
+        )}
       </header>
       {!collapsed && (
         <>
@@ -8328,6 +8369,8 @@ function ContinuousDiffFile({
             <div className="h-80">
               <BinaryDiffPreview blobs={blobs} error={error} />
             </div>
+          ) : renderedMarkdown && isMarkdownDiffFile(file) ? (
+            <MergeRequestMarkdownDiff detail={detail} diff={diff} file={file} />
           ) : patch == null ? (
             <div className="h-32 p-4 text-sm">
               {busy ? "Loading exact local file…" : "File patch unavailable."}
@@ -8381,6 +8424,72 @@ function ContinuousDiffFile({
         </>
       )}
     </section>
+  );
+}
+
+function MergeRequestMarkdownDiff({
+  detail,
+  diff,
+  file,
+}: {
+  detail: GitLabMergeRequest;
+  diff: GitLabDiff;
+  file: GitLabDiffFile;
+}) {
+  const { connectionId, projectId, iid, webUrl } = detail;
+  const loadPatch = useCallback(
+    () =>
+      gitlabClient.getGitLabDiffFilePatch(
+        connectionId,
+        projectId,
+        iid,
+        file.oldPath,
+        file.newPath,
+        RENDERED_MARKDOWN_CONTEXT_LINES,
+        { ...diff.selection, ignoreWhitespace: false },
+        diff.refs,
+      ),
+    [connectionId, projectId, iid, file.oldPath, file.newPath, diff],
+  );
+  const loadImage = useCallback(
+    async (path: string, side: RenderedMarkdownSide) =>
+      (
+        await gitlabClient.getGitLabDiffFileBlob(
+          connectionId,
+          projectId,
+          iid,
+          path,
+          side,
+          diff.selection,
+          diff.refs,
+        )
+      ).dataUrl,
+    [connectionId, projectId, iid, diff],
+  );
+  const openLink = useCallback(
+    (url: string) => {
+      void gitlabClient.openGitLabExternal(connectionId, url).catch(() => {});
+    },
+    [connectionId],
+  );
+  const project = webUrl?.split("/-/")[0];
+  return (
+    <MarkdownRenderedDiff
+      cacheKey={JSON.stringify([
+        connectionId,
+        projectId,
+        iid,
+        diffSnapshotKey(diff),
+        file.oldPath,
+        file.newPath,
+      ])}
+      oldPath={file.oldPath}
+      newPath={file.newPath}
+      loadPatch={loadPatch}
+      loadImage={loadImage}
+      repoLinkBase={project ? `${project}/-/blob/${diff.refs.headSha}/` : null}
+      onOpenLink={openLink}
+    />
   );
 }
 

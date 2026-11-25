@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2, X } from 'lucide-react';
 
 import { gitlabClient } from "./client";
@@ -7,6 +7,10 @@ import { GitLabFileTree } from './GitLabFileTree';
 import { BinaryDiffPreview, UnifiedDiff, type GitLabPanelRouteResult } from './GitLabPanel';
 import { GitLabSplitDiff } from './GitLabSplitDiff';
 import { diffFileLabel, FileChangeBadge, isUnchangedRename } from './gitlabFileChange';
+import {
+  isMarkdownDiffFile, MarkdownRenderedDiff, RENDERED_MARKDOWN_CONTEXT_LINES, RenderedMarkdownToggle,
+  type RenderedMarkdownSide,
+} from './GitLabMarkdownDiff';
 
 export function GitLabCommitDiffPanel({ request, onRouteHandled, onExit }: {
   request: GitLabLocalDiffRequest;
@@ -26,6 +30,7 @@ export function GitLabCommitDiffPanel({ request, onRouteHandled, onExit }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
+  const [renderedMarkdown, setRenderedMarkdown] = useState(false);
   const patchCache = useRef(new Map<string, string>());
   const keyFor = (value: GitLabCommitDiff, file: GitLabDiffFile, lines: number) => JSON.stringify([
     value.commit.id, value.diff.selection.ignoreWhitespace, file.oldPath, file.newPath, lines,
@@ -100,6 +105,21 @@ export function GitLabCommitDiffPanel({ request, onRouteHandled, onExit }: {
     return () => window.removeEventListener('keydown', keydown);
   }, [onExit]);
 
+  const loadMarkdownPatch = useCallback(() => {
+    if (!data || !selected) return Promise.reject(new Error('No file selected'));
+    return gitlabClient.getGitLabCommitFilePatch(
+      request.connectionId, data.projectId, data.commit.id, selected.oldPath, selected.newPath,
+      RENDERED_MARKDOWN_CONTEXT_LINES, false,
+    );
+  }, [request.connectionId, data, selected]);
+  const loadMarkdownImage = useCallback(async (path: string, side: RenderedMarkdownSide) => {
+    if (!data) throw new Error('No commit loaded');
+    return (await gitlabClient.getGitLabCommitFileBlob(request.connectionId, data.projectId, data.commit.id, path, side)).dataUrl;
+  }, [request.connectionId, data]);
+  const openMarkdownLink = useCallback((url: string) => {
+    void gitlabClient.openGitLabExternal(request.connectionId, url).catch(() => {});
+  }, [request.connectionId]);
+
   if (!data) return <div className="absolute inset-0 z-20 grid place-items-center bg-card text-sm" role="status">
     <span className="flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" />Computing commit diff…</span>
   </div>;
@@ -125,6 +145,7 @@ export function GitLabCommitDiffPanel({ request, onRouteHandled, onExit }: {
         {selected && <header className="flex min-w-0 items-center gap-2 border-b border-[color:var(--diff-border)] px-3 py-2">
           <span className="min-w-0 flex-1 truncate font-mono text-xs" title={diffFileLabel(selected)}>{diffFileLabel(selected)}</span><FileChangeBadge file={selected} />
           {!selected.binary && !selected.tooLarge && !isUnchangedRename(selected) && <button className="secondary-button h-7 text-xs" disabled={busy || context >= 10_000} onClick={() => setContext((value) => Math.min(10_000, value + 20))}>More context</button>}
+          {isMarkdownDiffFile(selected) && !isUnchangedRename(selected) && <RenderedMarkdownToggle active={renderedMarkdown} onToggle={() => setRenderedMarkdown((value) => !value)} />}
         </header>}
         {error && <div role="alert" className="flex gap-2 p-3 text-sm text-destructive"><span>{error}</span><button className="underline" onClick={() => setRevision((value) => value + 1)}>Retry</button></div>}
         <div className="min-h-0 flex-1">
@@ -132,6 +153,17 @@ export function GitLabCommitDiffPanel({ request, onRouteHandled, onExit }: {
             : isUnchangedRename(selected) ? <p className="p-6 text-sm text-muted-foreground">File renamed without content changes.</p>
             : selected.tooLarge ? <p className="p-6 text-sm text-muted-foreground">This file exceeds the display limit.</p>
             : selected.binary ? <BinaryDiffPreview blobs={blobs} error={error} />
+            : renderedMarkdown && isMarkdownDiffFile(selected) ? <div className="scrollbar-thin h-full overflow-auto">
+              <MarkdownRenderedDiff
+                cacheKey={JSON.stringify(['commit', request.connectionId, data.projectId, data.commit.id, selected.oldPath, selected.newPath])}
+                oldPath={selected.oldPath}
+                newPath={selected.newPath}
+                loadPatch={loadMarkdownPatch}
+                loadImage={loadMarkdownImage}
+                repoLinkBase={request.url.includes('/-/') ? `${request.url.split('/-/')[0]}/-/blob/${data.commit.id}/` : null}
+                onOpenLink={openMarkdownLink}
+              />
+            </div>
             : busy ? <p className="p-6 text-sm text-muted-foreground" role="status">Loading exact local file…</p>
             : mode === 'unified' ? <UnifiedDiff patch={patch} />
             : <GitLabSplitDiff key={`${data.commit.id}:${selected.oldPath}:${selected.newPath}`} path={selected.newPath} patch={patch} />}
