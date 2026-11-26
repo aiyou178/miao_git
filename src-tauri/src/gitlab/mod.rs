@@ -1,11 +1,19 @@
 #[cfg(test)]
 mod cache_tests;
 mod diff_cache;
+mod web_session_store;
 
 use diff_cache::DiffCache;
+use web_session_store::{
+    clear_persisted_session_cookies_for_host, cookie_domain_matches_host,
+    delete_persisted_session_cookies_for_store, filter_signed_out_session_cookies,
+    has_persisted_login_cookie, load_persisted_session_cookies, read_platform_web_session_cookies,
+    release_retained_data_store, restore_platform_web_session_cookies,
+    save_persisted_session_cookies, PersistedSessionCookie,
+};
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, LazyLock},
@@ -154,6 +162,7 @@ pub struct GitLabService {
     secrets: Arc<dyn SecretStore>,
     client: Client,
     cache_root: PathBuf,
+    web_sessions_root: PathBuf,
     diff_cache: DiffCache,
     app: Option<AppHandle>,
     web_panel_navigation_bypass: Arc<Mutex<HashMap<String, WebPanelNavigationBypass>>>,
@@ -166,6 +175,10 @@ pub struct GitLabService {
     web_session_auth_cache: Arc<Mutex<HashMap<String, Zeroizing<String>>>>,
     web_session_csrf_cache: Arc<Mutex<HashMap<String, Zeroizing<String>>>>,
     web_session_auth_load: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    web_session_file_lock: Arc<Mutex<()>>,
+    web_session_restore_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    restored_web_session_stores: Arc<Mutex<HashMap<String, Vec<PersistedSessionCookie>>>>,
+    web_session_signed_out_hosts: Arc<Mutex<HashSet<(String, String)>>>,
 }
 
 struct WebPanelNavigationBypass {
@@ -330,6 +343,7 @@ impl GitLabService {
         app_data_dir: &Path,
     ) -> AppResult<Self> {
         let cache_root = app_data_dir.join("cache").join("gitlab");
+        let web_sessions_root = app_data_dir.join("web-sessions");
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(45))
@@ -341,6 +355,7 @@ impl GitLabService {
             secrets,
             client,
             cache_root,
+            web_sessions_root,
             diff_cache: DiffCache::default(),
             app: None,
             web_panel_navigation_bypass: Arc::new(Mutex::new(HashMap::new())),
@@ -351,6 +366,10 @@ impl GitLabService {
             web_session_auth_cache: Arc::new(Mutex::new(HashMap::new())),
             web_session_csrf_cache: Arc::new(Mutex::new(HashMap::new())),
             web_session_auth_load: Arc::new(Mutex::new(HashMap::new())),
+            web_session_file_lock: Arc::new(Mutex::new(())),
+            web_session_restore_locks: Arc::new(Mutex::new(HashMap::new())),
+            restored_web_session_stores: Arc::new(Mutex::new(HashMap::new())),
+            web_session_signed_out_hosts: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -479,7 +498,19 @@ impl GitLabService {
             self.close_web_panel(&id);
         }
         if origin_changed {
+            let previous_store_id = self.db.gitlab_web_session_store_id(&id).ok();
             self.db.gitlab_web_session_store_clear(&id)?;
+            if let (Some(previous_store_id), Some(previous_url)) = (
+                previous_store_id,
+                previous
+                    .as_ref()
+                    .and_then(|value| Url::parse(&value.base_url).ok()),
+            ) {
+                self.cleanup_persisted_web_session_for_removed_site(
+                    &previous_store_id,
+                    previous_url.host_str(),
+                );
+            }
             let cache = self.cache_root.join(&id);
             if cache.exists() {
                 std::fs::remove_dir_all(cache)?;
@@ -489,11 +520,23 @@ impl GitLabService {
     }
 
     pub fn delete_connection(&self, id: &str) -> AppResult<()> {
+        let previous = self.db.gitlab_connection_get(id).ok();
+        let previous_store_id = self.db.gitlab_web_session_store_id(id).ok();
         self.close_web_panel(id);
         self.web_session_auth_cache.lock().remove(id);
         self.web_session_csrf_cache.lock().remove(id);
         let account = token_account(id);
         self.db.gitlab_connection_delete(id, Some(&account))?;
+        if let Some(previous_store_id) = previous_store_id {
+            let previous_host = previous
+                .as_ref()
+                .and_then(|value| Url::parse(&value.base_url).ok())
+                .and_then(|url| url.host_str().map(str::to_owned));
+            self.cleanup_persisted_web_session_for_removed_site(
+                &previous_store_id,
+                previous_host.as_deref(),
+            );
+        }
         let cache = self.cache_root.join(id);
         if cache.exists() {
             std::fs::remove_dir_all(cache)?;
@@ -523,12 +566,19 @@ impl GitLabService {
     pub fn close_web_page(&self, id: &str, page_id: &str) -> AppResult<()> {
         validate_web_page_id(page_id)?;
         let label = web_panel_label(id, page_id);
+        let store_id = self
+            .web_panel_store_owners
+            .lock()
+            .remove(&label)
+            .or_else(|| self.db.gitlab_web_session_store_id(id).ok());
         self.web_panel_navigation_bypass.lock().remove(&label);
         self.web_panel_diff_navigation_requests
             .lock()
             .remove(&label);
         self.web_panel_diff_interceptions.lock().remove(&label);
-        self.web_panel_store_owners.lock().remove(&label);
+        if let Some(store_id) = store_id {
+            self.spawn_persist_web_session_cookies(&store_id);
+        }
         let was_active = self
             .web_panel_active_pages
             .lock()
@@ -548,7 +598,7 @@ impl GitLabService {
         Ok(())
     }
 
-    pub fn start_web_login(&self, id: &str) -> AppResult<()> {
+    pub async fn start_web_login(&self, id: &str) -> AppResult<()> {
         let connection = self.get_connection(id)?;
         if connection.has_token {
             return Err(AppError::InvalidInput(
@@ -557,11 +607,12 @@ impl GitLabService {
         }
         self.web_session_auth_cache.lock().remove(id);
         self.web_session_csrf_cache.lock().remove(id);
+        let url = Url::parse(&connection.base_url)?;
+        let store_id = self.db.gitlab_web_session_store_id(id)?;
+        self.restore_web_session_cookies_if_needed(&store_id).await;
         let app = self.app.as_ref().ok_or_else(|| {
             AppError::Runtime("GitLab web login is unavailable in this runtime".into())
         })?;
-        let url = Url::parse(&connection.base_url)?;
-        let store_id = self.db.gitlab_web_session_store_id(id)?;
         let label = web_login_window_label(&store_id);
         if let Some(window) = app.get_webview_window(&label) {
             window
@@ -575,17 +626,25 @@ impl GitLabService {
                 .map_err(|error| AppError::Runtime(error.to_string()))?;
             return Ok(());
         }
+        let page_load_service = self.clone();
+        let page_load_store_id = store_id.clone();
         WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
             .data_store_identifier(web_data_store_identifier(&store_id))
             .general_autofill_enabled(true)
             .title(format!("Sign in to {}", connection.display_name))
             .inner_size(980.0, 760.0)
+            .on_page_load(move |_window, payload| {
+                if payload.event() == PageLoadEvent::Finished {
+                    page_load_service
+                        .record_web_session_page_load(&page_load_store_id, payload.url());
+                }
+            })
             .build()
             .map_err(|error| AppError::Runtime(error.to_string()))?;
         Ok(())
     }
 
-    pub fn show_web_panel(
+    pub async fn show_web_panel(
         &self,
         id: &str,
         page_id: &str,
@@ -595,6 +654,8 @@ impl GitLabService {
         validate_web_page_id(page_id)?;
         let connection = self.web_panel_connection(id)?;
         let bounds = validate_web_panel_bounds(bounds)?;
+        let store_id = self.db.gitlab_web_session_store_id(id)?;
+        self.restore_web_session_cookies_if_needed(&store_id).await;
         let app = self.app.as_ref().ok_or_else(|| {
             AppError::Runtime("GitLab web panel is unavailable in this runtime".into())
         })?;
@@ -667,8 +728,8 @@ impl GitLabService {
             let page_load_auth_cache = self.web_session_auth_cache.clone();
             let page_load_csrf_cache = self.web_session_csrf_cache.clone();
             let page_load_service = self.clone();
-            let store_id = self.db.gitlab_web_session_store_id(id)?;
             let navigation_store_id = store_id.clone();
+            let page_load_store_id = store_id.clone();
             let builder = WebviewBuilder::new(&label, WebviewUrl::External(initial_url))
                 .data_store_identifier(web_data_store_identifier(&store_id))
                 .general_autofill_enabled(true)
@@ -716,6 +777,11 @@ impl GitLabService {
                                         &navigation_label,
                                         current,
                                     ) {
+                                        if let Some(webview) =
+                                            navigation_app.get_webview(&navigation_label)
+                                        {
+                                            let _ = webview.hide();
+                                        }
                                         request.browser_connection_id =
                                             Some(navigation_connection_id.clone());
                                         let _ = navigation_app.emit_to(
@@ -751,6 +817,7 @@ impl GitLabService {
                                 .lock()
                                 .get(&navigation_connection_id)
                                 .is_some_and(|active| active == &navigation_page_id)
+                                && !is_gitlab_sign_in_url(&url)
                             {
                                 let _ = navigation_db.gitlab_web_panel_url_set(
                                     &navigation_connection_id,
@@ -801,6 +868,9 @@ impl GitLabService {
                             target,
                         ) {
                             return false;
+                        }
+                        if let Some(webview) = navigation_app.get_webview(&navigation_label) {
+                            let _ = webview.hide();
                         }
                         let _ = navigation_app.emit_to(
                             "main",
@@ -901,6 +971,8 @@ impl GitLabService {
                         }),
                     );
                     if payload.event() == PageLoadEvent::Finished {
+                        page_load_service
+                            .record_web_session_page_load(&page_load_store_id, payload.url());
                         if let Some(site) = page_load_service.site_for_url(payload.url()) {
                             // Only the saved GitLab instance can rotate native
                             // API authentication; ordinary browser pages never
@@ -919,6 +991,7 @@ impl GitLabService {
                             .lock()
                             .get(&page_load_connection_id)
                             .is_some_and(|active| active == &page_load_page_id)
+                            && !is_gitlab_sign_in_url(payload.url())
                         {
                             let _ = page_load_db.gitlab_web_panel_url_set(
                                 &page_load_connection_id,
@@ -984,6 +1057,9 @@ impl GitLabService {
             return Ok(());
         };
         if let Some(id) = id {
+            if let Ok(store_id) = self.db.gitlab_web_session_store_id(id) {
+                self.spawn_persist_web_session_cookies(&store_id);
+            }
             if let Some(page_id) = page_id {
                 validate_web_page_id(page_id)?;
                 if let Some(webview) = app.get_webview(&web_panel_label(id, page_id)) {
@@ -1012,6 +1088,9 @@ impl GitLabService {
         for (connection_id, page_id) in active_pages {
             if let Some(webview) = app.get_webview(&web_panel_label(&connection_id, &page_id)) {
                 self.persist_web_panel_url(&connection_id, &page_id, &webview);
+            }
+            if let Ok(store_id) = self.db.gitlab_web_session_store_id(&connection_id) {
+                self.spawn_persist_web_session_cookies(&store_id);
             }
         }
         for (label, webview) in app.webviews() {
@@ -1188,6 +1267,7 @@ impl GitLabService {
             .app
             .as_ref()
             .is_some_and(|app| valid_web_panel_url_for_app(app, &url))
+            && !is_gitlab_sign_in_url(&url)
         {
             let _ = self.db.gitlab_web_panel_url_set(id, page_id, url.as_str());
         }
@@ -4480,13 +4560,20 @@ impl GitLabService {
         connection: &GitLabConnectionDto,
         target: &Url,
     ) -> AppResult<Zeroizing<String>> {
+        let store_id = self.db.gitlab_web_session_store_id(&connection.id)?;
+        self.restore_web_session_cookies_if_needed(&store_id).await;
         let host_created = self.ensure_web_session_host(connection)?;
         let app = self.app.as_ref().ok_or_else(|| {
             AppError::InvalidInput(
                 "GitLab web session is unavailable; open GitLab web login first".into(),
             )
         })?;
-        let store_id = self.db.gitlab_web_session_store_id(&connection.id)?;
+        let restored_cookies = self
+            .restored_web_session_stores
+            .lock()
+            .get(&store_id)
+            .cloned()
+            .unwrap_or_default();
         let panel_stores = self.web_panel_store_owners.lock().clone();
         let panel_labels = app
             .webviews()
@@ -4518,9 +4605,7 @@ impl GitLabService {
             }
             if host_created
                 && label == login_label
-                && !cookies
-                    .iter()
-                    .any(|cookie| is_gitlab_remember_cookie(&cookie.name))
+                && !has_persisted_login_cookie(&cookies, &restored_cookies, target)
             {
                 continue;
             }
@@ -4530,12 +4615,141 @@ impl GitLabService {
                 .collect::<Vec<_>>()
                 .join("; ");
             if !header.is_empty() {
+                self.spawn_persist_web_session_cookies(&store_id);
                 return Ok(Zeroizing::new(header));
             }
         }
         Err(AppError::InvalidInput(
             "GitLab web session is missing; finish signing in, then check the connection".into(),
         ))
+    }
+
+    fn web_session_restore_lock(&self, store_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.web_session_restore_locks
+            .lock()
+            .entry(store_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    async fn restore_web_session_cookies_if_needed(&self, store_id: &str) {
+        if self
+            .restored_web_session_stores
+            .lock()
+            .contains_key(store_id)
+        {
+            return;
+        }
+        let lock = self.web_session_restore_lock(store_id);
+        let _guard = lock.lock().await;
+        if self
+            .restored_web_session_stores
+            .lock()
+            .contains_key(store_id)
+        {
+            return;
+        }
+        let cookies = {
+            let _file_guard = self.web_session_file_lock.lock();
+            load_persisted_session_cookies(&self.web_sessions_root, store_id)
+        };
+        let restored = if cookies.is_empty() {
+            Vec::new()
+        } else if let Some(app) = self.app.as_ref() {
+            restore_platform_web_session_cookies(app, store_id, &cookies).await
+        } else {
+            Vec::new()
+        };
+        self.restored_web_session_stores
+            .lock()
+            .insert(store_id.to_owned(), restored);
+    }
+
+    fn record_web_session_page_load(&self, store_id: &str, url: &Url) {
+        let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+            return;
+        };
+        if is_gitlab_sign_in_url(url) {
+            let _file_guard = self.web_session_file_lock.lock();
+            self.web_session_signed_out_hosts
+                .lock()
+                .insert((store_id.to_owned(), host.clone()));
+            if let Some(restored) = self.restored_web_session_stores.lock().get_mut(store_id) {
+                restored.retain(|cookie| !cookie_domain_matches_host(&cookie.domain, &host));
+            }
+            let _ =
+                clear_persisted_session_cookies_for_host(&self.web_sessions_root, store_id, &host);
+        } else {
+            self.web_session_signed_out_hosts
+                .lock()
+                .remove(&(store_id.to_owned(), host));
+            self.spawn_persist_web_session_cookies(store_id);
+        }
+    }
+
+    fn spawn_persist_web_session_cookies(&self, store_id: &str) {
+        let Some(app) = self.app.clone() else {
+            return;
+        };
+        let store_id = store_id.to_owned();
+        let service = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let Ok(cookies) = read_platform_web_session_cookies(&app, &store_id).await else {
+                return;
+            };
+            let _file_guard = service.web_session_file_lock.lock();
+            let signed_out_hosts: HashSet<String> = service
+                .web_session_signed_out_hosts
+                .lock()
+                .iter()
+                .filter(|(owner, _)| owner == &store_id)
+                .map(|(_, host)| host.clone())
+                .collect();
+            let filtered = filter_signed_out_session_cookies(cookies, &signed_out_hosts);
+            let _ =
+                save_persisted_session_cookies(&service.web_sessions_root, &store_id, &filtered);
+        });
+    }
+
+    fn cleanup_persisted_web_session_for_removed_site(
+        &self,
+        store_id: &str,
+        removed_host: Option<&str>,
+    ) {
+        let store_still_referenced =
+            self.db
+                .gitlab_connection_list()
+                .ok()
+                .is_some_and(|connections| {
+                    connections.iter().any(|connection| {
+                        self.db
+                            .gitlab_web_session_store_id(&connection.id)
+                            .ok()
+                            .as_deref()
+                            == Some(store_id)
+                    })
+                });
+        if !store_still_referenced {
+            self.restored_web_session_stores.lock().remove(store_id);
+            self.web_session_signed_out_hosts
+                .lock()
+                .retain(|(owner, _)| owner != store_id);
+            {
+                let _file_guard = self.web_session_file_lock.lock();
+                delete_persisted_session_cookies_for_store(&self.web_sessions_root, store_id);
+            }
+            if let Some(app) = self.app.as_ref() {
+                release_retained_data_store(app, store_id);
+            }
+        } else if let Some(host) = removed_host {
+            let host = host.to_ascii_lowercase();
+            if let Some(restored) = self.restored_web_session_stores.lock().get_mut(store_id) {
+                restored.retain(|cookie| !cookie_domain_matches_host(&cookie.domain, &host));
+            }
+            let _file_guard = self.web_session_file_lock.lock();
+            let _ =
+                clear_persisted_session_cookies_for_host(&self.web_sessions_root, store_id, &host);
+        }
     }
 
     fn web_session_load_lock(&self, site_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -4644,6 +4858,8 @@ impl GitLabService {
         {
             return Ok(false);
         }
+        let page_load_service = self.clone();
+        let page_load_store_id = store_id.clone();
         WebviewWindowBuilder::new(
             app,
             login_label,
@@ -4655,6 +4871,11 @@ impl GitLabService {
         .inner_size(980.0, 760.0)
         .skip_taskbar(true)
         .visible(false)
+        .on_page_load(move |_window, payload| {
+            if payload.event() == PageLoadEvent::Finished {
+                page_load_service.record_web_session_page_load(&page_load_store_id, payload.url());
+            }
+        })
         .build()
         .map_err(|error| AppError::Runtime(error.to_string()))?;
         Ok(true)
@@ -4668,6 +4889,17 @@ impl GitLabService {
             .db
             .gitlab_web_session_store_id(id)
             .unwrap_or_else(|_| id.to_owned());
+        if let Ok(connection) = self.db.gitlab_connection_get(id) {
+            if let Some(host) = Url::parse(&connection.base_url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+            {
+                self.web_session_signed_out_hosts
+                    .lock()
+                    .remove(&(store_id.clone(), host));
+            }
+        }
+        self.spawn_persist_web_session_cookies(&store_id);
         if let Some(window) = app.get_webview_window(&web_login_window_label(&store_id)) {
             let _ = window.hide();
         }
@@ -9973,5 +10205,73 @@ mod tests {
             translated_web_panel_position(&bounds, -4.0, -8.0),
             LogicalPosition::new(0.0, 56.0)
         );
+    }
+
+    #[test]
+    fn sign_out_and_connection_removal_preserve_sibling_host_sessions_in_shared_store() {
+        let db = Database::in_memory().unwrap();
+        let secrets = Arc::new(MemorySecretStore::default());
+        let dir = tempfile::tempdir().unwrap();
+        let service = GitLabService::new(db.clone(), secrets, dir.path()).unwrap();
+        let primary = service
+            .save_connection(GitLabConnectionInput {
+                id: Some("store-owner".into()),
+                display_name: "Primary".into(),
+                base_url: "https://gitlab.aiyou178.com".into(),
+                token: None,
+                enabled: Some(true),
+                use_web_session: true,
+            })
+            .unwrap();
+        let sibling = service
+            .confirm_detected_site(
+                &Url::parse("https://gitlab.idatatlas.com").unwrap(),
+                &primary.id,
+                &primary.id,
+            )
+            .unwrap();
+
+        save_persisted_session_cookies(
+            &service.web_sessions_root,
+            &primary.id,
+            &[
+                PersistedSessionCookie {
+                    name: "_gitlab_session".into(),
+                    value: "primary-session".into(),
+                    domain: "gitlab.aiyou178.com".into(),
+                    path: "/".into(),
+                    secure: true,
+                    http_only: true,
+                    same_site: Some("Lax".into()),
+                },
+                PersistedSessionCookie {
+                    name: "_gitlab_session".into(),
+                    value: "sibling-session".into(),
+                    domain: "gitlab.idatatlas.com".into(),
+                    path: "/".into(),
+                    secure: true,
+                    http_only: true,
+                    same_site: Some("Lax".into()),
+                },
+            ],
+        )
+        .unwrap();
+
+        service.record_web_session_page_load(
+            &primary.id,
+            &Url::parse("https://gitlab.aiyou178.com/users/sign_in").unwrap(),
+        );
+        let remaining = load_persisted_session_cookies(&service.web_sessions_root, &primary.id);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].domain, "gitlab.idatatlas.com");
+
+        service.delete_connection(&primary.id).unwrap();
+        let still_preserved =
+            load_persisted_session_cookies(&service.web_sessions_root, &primary.id);
+        assert_eq!(still_preserved.len(), 1);
+        assert_eq!(still_preserved[0].domain, "gitlab.idatatlas.com");
+
+        service.delete_connection(&sibling.id).unwrap();
+        assert!(load_persisted_session_cookies(&service.web_sessions_root, &primary.id).is_empty());
     }
 }

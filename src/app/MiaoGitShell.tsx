@@ -28,7 +28,10 @@ import type {
 } from "../features/gitlab/types";
 import { ThemeControl, useTheme } from "./ThemeControl";
 import type { GitLabPanelRouteResult } from "../features/gitlab/GitLabPanel";
-import { isGitLabCommitRoute } from "../features/gitlab/gitlabCommitRoute";
+import {
+  isGitLabCommitRoute,
+  isGitLabMergeRequestDiffRoute,
+} from "../features/gitlab/gitlabCommitRoute";
 const GitLabCommitDiffPanel = lazy(() =>
   import("../features/gitlab/GitLabCommitDiffPanel").then((m) => ({
     default: m.GitLabCommitDiffPanel,
@@ -63,8 +66,14 @@ export function MiaoGitShell() {
   const gitlabPageSites = useRef<Record<string, GitLabConnection>>({});
   const gitlabWebUrlsRef = useRef<Record<string, string>>({});
   const gitlabNavigationEpoch = useRef(0);
+  const restoredDiffRoutesTriggered = useRef(new Set<string>());
   const [gitlabRouteRequest, setGitlabRouteRequest] =
     useState<GitLabLocalDiffRequest | null>(null);
+  const [gitlabLocalDiffStatus, setGitlabLocalDiffStatus] = useState<{
+    requestId: string;
+    state: "loading" | "ready" | "error";
+    error?: string;
+  } | null>(null);
   const gitlabCommitRoute =
     gitlabRouteRequest && isGitLabCommitRoute(gitlabRouteRequest.url)
       ? gitlabRouteRequest
@@ -178,6 +187,7 @@ export function MiaoGitShell() {
         );
         setActiveGitLabWebPageId(pageId);
         setGitlabRouteRequest(null);
+        setGitlabLocalDiffStatus(null);
         setFailedGitlabDiffRequest(null);
         setGitlabSurfaceNotice(null);
         setReviewSurface("web");
@@ -297,6 +307,10 @@ export function MiaoGitShell() {
           setActiveGitLabWebPageId(request.pageId);
           setGitlabSurfaceNotice(null);
           setFailedGitlabDiffRequest(null);
+          setGitlabLocalDiffStatus({
+            requestId: request.requestId,
+            state: "loading",
+          });
           setGitlabRouteRequest(request);
           setReviewSurface("workspace");
         })();
@@ -310,15 +324,6 @@ export function MiaoGitShell() {
       unlisten?.();
     };
   }, [gitlabBrowserConnection?.id]);
-
-  useEffect(() => {
-    if (!gitlabSurfaceNotice) return;
-    const timeout = window.setTimeout(
-      () => setGitlabSurfaceNotice(null),
-      6_000,
-    );
-    return () => window.clearTimeout(timeout);
-  }, [gitlabSurfaceNotice]);
 
   const gitlabWebEligible = Boolean(gitlabBrowserConnection);
   const webPanelSuppressed = gitlabOverlayOpen;
@@ -485,6 +490,7 @@ export function MiaoGitShell() {
     if (!page) return false;
     gitlabNavigationEpoch.current += 1;
     setGitlabRouteRequest(null);
+    setGitlabLocalDiffStatus(null);
     setFailedGitlabDiffRequest(null);
     setGitlabSurfaceNotice(null);
     setActiveGitLabWebPageId(page.id);
@@ -585,6 +591,7 @@ export function MiaoGitShell() {
   const openGitLabWebUrl = useCallback(
     async (connectionId: string, url: string) => {
       setGitlabRouteRequest(null);
+      setGitlabLocalDiffStatus(null);
       setFailedGitlabDiffRequest(null);
       setGitlabSurfaceNotice(null);
       setReviewSurface("web");
@@ -641,6 +648,7 @@ export function MiaoGitShell() {
           "Enter a valid HTTP or HTTPS URL without embedded credentials.",
         );
       setGitlabRouteRequest(null);
+      setGitlabLocalDiffStatus(null);
       setFailedGitlabDiffRequest(null);
       setGitlabSurfaceNotice(null);
       setReviewSurface("web");
@@ -652,6 +660,7 @@ export function MiaoGitShell() {
   const handleGitLabWebLoginRequired = useCallback(
     (connection: GitLabConnection) => {
       setGitlabRouteRequest(null);
+      setGitlabLocalDiffStatus(null);
       setFailedGitlabDiffRequest(null);
       setGitlabSurfaceNotice(
         "Sign in to GitLab to load the aggregate workspace.",
@@ -677,10 +686,16 @@ export function MiaoGitShell() {
           : current,
       );
       if (result.ok) {
+        setGitlabLocalDiffStatus({ requestId: result.request.requestId, state: "ready" });
         setFailedGitlabDiffRequest(null);
         setGitlabSurfaceNotice(null);
         return;
       }
+      setGitlabLocalDiffStatus({
+        requestId: result.request.requestId,
+        state: "error",
+        error: result.error ?? "The local diff could not be loaded.",
+      });
       setFailedGitlabDiffRequest(result.request);
       setGitlabSurfaceNotice(
         "Local diff unavailable. Opening GitLab; you can retry the local diff.",
@@ -708,6 +723,7 @@ export function MiaoGitShell() {
       requestId: crypto.randomUUID(),
     };
     setFailedGitlabDiffRequest(null);
+    setGitlabLocalDiffStatus({ requestId: request.requestId, state: "loading" });
     setGitlabSurfaceNotice(null);
     setActiveGitLabWebPageId(request.pageId);
     setGitlabRouteRequest(request);
@@ -734,6 +750,51 @@ export function MiaoGitShell() {
   const activeGitLabInitialUrl = gitlabWebPages.find(
     (page) => page.id === activeGitLabWebPageId,
   )?.initialUrl;
+
+  useEffect(() => {
+    if (
+      surface !== "web" ||
+      !gitlabBrowserConnection ||
+      !activeGitLabUrl ||
+      !isGitLabMergeRequestDiffRoute(activeGitLabUrl)
+    )
+      return;
+    let target: URL;
+    let base: URL;
+    try {
+      target = new URL(activeGitLabUrl);
+      base = new URL(gitlabBrowserConnection.baseUrl);
+    } catch {
+      return;
+    }
+    if (target.origin !== base.origin) return;
+    const key = JSON.stringify([
+      gitlabBrowserConnection.id,
+      activeGitLabWebPageId,
+      target.toString(),
+    ]);
+    if (restoredDiffRoutesTriggered.current.has(key)) return;
+    restoredDiffRoutesTriggered.current.add(key);
+    const request: GitLabLocalDiffRequest = {
+      requestId: crypto.randomUUID(),
+      connectionId: gitlabBrowserConnection.id,
+      browserConnectionId: gitlabBrowserConnection.id,
+      pageId: activeGitLabWebPageId,
+      url: target.toString(),
+      versionId: target.searchParams.get("diff_id"),
+    };
+    void gitlabClient
+      .hideGitLabWebPanel(gitlabBrowserConnection.id, activeGitLabWebPageId)
+      .catch(() => undefined);
+    setGitlabLocalDiffStatus({ requestId: request.requestId, state: "loading" });
+    setGitlabRouteRequest(request);
+    setReviewSurface("workspace");
+  }, [
+    activeGitLabUrl,
+    activeGitLabWebPageId,
+    gitlabBrowserConnection,
+    surface,
+  ]);
 
   useEffect(() => {
     const shouldShow =
@@ -857,6 +918,7 @@ export function MiaoGitShell() {
               className="secondary-button h-8 text-xs"
               onClick={() => {
                 setGitlabRouteRequest(null);
+                setGitlabLocalDiffStatus(null);
                 setReviewSurface("web");
               }}
             >
@@ -880,6 +942,26 @@ export function MiaoGitShell() {
               title={gitlabSurfaceNotice}
             >
               {gitlabSurfaceNotice}
+            </span>
+          )}
+          {surface === "web" &&
+            gitlabWebLoading[
+              JSON.stringify([
+                gitlabBrowserConnection?.id,
+                activeGitLabWebPageId,
+              ])
+            ] && (
+              <span className="text-xs text-muted-foreground" role="status">
+                Loading GitLab…
+              </span>
+            )}
+          {gitlabLocalDiffStatus?.state === "error" && (
+            <span
+              className="max-w-[30vw] truncate text-xs text-destructive"
+              role="alert"
+              title={gitlabLocalDiffStatus.error}
+            >
+              Local diff failed: {gitlabLocalDiffStatus.error}
             </span>
           )}
           {failedGitlabDiffRequest && surface === "web" && (
@@ -924,6 +1006,16 @@ export function MiaoGitShell() {
             className="absolute inset-y-0 right-0 h-full"
             style={{ left: GITLAB_PAGE_RAIL_COLLAPSED_WIDTH }}
           >
+            {surface === "workspace" &&
+              !gitlabCommitRoute &&
+              gitlabLocalDiffStatus?.state === "loading" && (
+                <div
+                  className="absolute inset-0 z-30 grid place-items-center bg-[color:var(--diff-background)] text-sm text-[color:var(--diff-muted)]"
+                  role="status"
+                >
+                  Loading local diff…
+                </div>
+              )}
             <Suspense
               fallback={
                 <div className="grid h-full place-items-center">
@@ -944,6 +1036,7 @@ export function MiaoGitShell() {
                 onOverlayChange={setGitlabOverlayOpen}
                 onExitLocalDiff={() => {
                   setGitlabRouteRequest(null);
+                  setGitlabLocalDiffStatus(null);
                   setReviewSurface("web");
                 }}
                 webLayout={{
@@ -961,6 +1054,7 @@ export function MiaoGitShell() {
                   onRouteHandled={handleGitLabRouteResult}
                   onExit={() => {
                     setGitlabRouteRequest(null);
+                    setGitlabLocalDiffStatus(null);
                     setReviewSurface("web");
                   }}
                 />
@@ -989,6 +1083,7 @@ export function MiaoGitShell() {
               gitlabNavigationEpoch.current += 1;
               setActiveGitLabWebPageId(pageId);
               setGitlabRouteRequest(null);
+              setGitlabLocalDiffStatus(null);
               setFailedGitlabDiffRequest(null);
               setReviewSurface("web");
             }}

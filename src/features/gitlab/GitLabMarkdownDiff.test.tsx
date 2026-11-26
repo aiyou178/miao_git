@@ -1,6 +1,15 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+
+const mermaidMock = vi.hoisted(() => ({
+  initialize: vi.fn(),
+  render: vi.fn().mockResolvedValue({
+    svg: '<svg data-testid="mermaid-svg" viewBox="0 0 10 10"><path /></svg>',
+  }),
+}));
+
+vi.mock("mermaid", () => ({ default: mermaidMock }));
 
 import {
   diffMarkdown,
@@ -131,5 +140,83 @@ describe("markdown rendered diff", () => {
     );
     expect(container.querySelector(".md-rendered-partial")).toBeNull();
     expect(loadPatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders Mermaid fenced blocks as diagrams", async () => {
+    const loadPatch = vi.fn().mockResolvedValue(
+      [
+        "diff --git a/docs/diagram.md b/docs/diagram.md",
+        "--- a/docs/diagram.md",
+        "+++ b/docs/diagram.md",
+        "@@ -1,4 +1,4 @@",
+        " # Flow",
+        " ",
+        " ```mermaid",
+        " graph TD",
+        "     A[Start] --> B[Done]",
+        " ```",
+        "",
+      ].join("\n"),
+    );
+
+    render(
+      <MarkdownRenderedDiff
+        cacheKey="mermaid-test"
+        oldPath="docs/diagram.md"
+        newPath="docs/diagram.md"
+        loadPatch={loadPatch}
+      />,
+    );
+
+    expect(await screen.findByRole("img", { name: "Mermaid diagram" })).toBeInTheDocument();
+    expect(screen.getByTestId("mermaid-svg")).toBeInTheDocument();
+    expect(mermaidMock.initialize).toHaveBeenCalledWith(
+      expect.objectContaining({ securityLevel: "strict", startOnLoad: false }),
+    );
+    expect(mermaidMock.render).toHaveBeenCalledWith(
+      expect.stringMatching(/^miaogit-mermaid-/),
+      expect.stringContaining("graph TD"),
+    );
+
+    const viewport = screen.getByTestId("mermaid-svg").parentElement?.parentElement;
+    expect(viewport).toHaveAttribute("data-zoom", "1");
+    await userEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(viewport).toHaveAttribute("data-zoom", "1.25");
+    fireEvent.wheel(viewport!, { ctrlKey: true, deltaY: -40 });
+    expect(Number(viewport?.getAttribute("data-zoom"))).toBeGreaterThan(1.25);
+    await userEvent.click(screen.getByRole("button", { name: "Reset zoom" }));
+    expect(viewport).toHaveAttribute("data-zoom", "1");
+  });
+
+  it("shows a Mermaid rendering error instead of leaving a blank block", async () => {
+    mermaidMock.render.mockRejectedValueOnce(new Error("invalid diagram"));
+    const loadPatch = vi.fn().mockResolvedValue(
+      [
+        "diff --git a/docs/diagram.md b/docs/diagram.md",
+        "--- a/docs/diagram.md",
+        "+++ b/docs/diagram.md",
+        "@@ -1,2 +1,5 @@",
+        " # Flow",
+        " ",
+        "+```mermaid",
+        "+this is invalid",
+        "+```",
+        "",
+      ].join("\n"),
+    );
+
+    render(
+      <MarkdownRenderedDiff
+        cacheKey="mermaid-error-test"
+        oldPath="docs/diagram.md"
+        newPath="docs/diagram.md"
+        loadPatch={loadPatch}
+      />,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Mermaid diagram failed to render: invalid diagram",
+    );
+    expect(screen.getByText("this is invalid")).toBeInTheDocument();
   });
 });

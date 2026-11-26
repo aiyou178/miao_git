@@ -1,6 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Children,
+  isValidElement,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { diffArrays } from "diff";
-import { BookOpen } from "lucide-react";
+import { BookOpen, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
@@ -11,9 +19,161 @@ export const RENDERED_MARKDOWN_CONTEXT_LINES = 10_000;
 const MARKDOWN_PATH = /\.(md|markdown|mdown|mkd|mkdn)$/i;
 const PATCH_CACHE_LIMIT = 32;
 const IMAGE_CACHE_LIMIT = 128;
+const MERMAID_MIN_ZOOM = 1;
+const MERMAID_MAX_ZOOM = 3;
+const MERMAID_ZOOM_STEP = 0.25;
 const patchCache = new Map<string, Promise<string>>();
 const imageCache = new Map<string, Promise<string>>();
 const parser = unified().use(remarkParse).use(remarkGfm);
+
+type MermaidRenderState =
+  | { status: "loading" }
+  | { status: "ready"; svg: string }
+  | { status: "error"; message: string };
+
+function mermaidTheme() {
+  return document.documentElement.classList.contains("dark") ? "dark" : "default";
+}
+
+function clampMermaidZoom(value: number) {
+  return Math.min(MERMAID_MAX_ZOOM, Math.max(MERMAID_MIN_ZOOM, value));
+}
+
+function MermaidDiagram({ source }: { source: string }) {
+  const generatedId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const renderId = useRef(`miaogit-mermaid-${generatedId}`).current;
+  const [dark, setDark] = useState(() => mermaidTheme() === "dark");
+  const [zoom, setZoom] = useState(MERMAID_MIN_ZOOM);
+  const [state, setState] = useState<MermaidRenderState>({ status: "loading" });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const observer = new MutationObserver(() => {
+      setDark(mermaidTheme() === "dark");
+    });
+    observer.observe(root, { attributes: true, attributeFilter: ["class"] });
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    let stopped = false;
+    setState({ status: "loading" });
+    void (async () => {
+      try {
+        const { default: mermaid } = await import("mermaid");
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+          theme: dark ? "dark" : "default",
+        });
+        const rendered = await mermaid.render(renderId, source.trim());
+        if (!stopped) setState({ status: "ready", svg: rendered.svg });
+      } catch (reason) {
+        if (!stopped) {
+          setState({
+            status: "error",
+            message: reason instanceof Error ? reason.message : String(reason),
+          });
+        }
+      }
+    })();
+    return () => {
+      stopped = true;
+    };
+  }, [dark, renderId, source]);
+
+  useEffect(() => {
+    setZoom(MERMAID_MIN_ZOOM);
+  }, [source]);
+
+  const zoomIn = () => setZoom((value) => clampMermaidZoom(value + MERMAID_ZOOM_STEP));
+  const zoomOut = () => setZoom((value) => clampMermaidZoom(value - MERMAID_ZOOM_STEP));
+  const resetZoom = () => setZoom(MERMAID_MIN_ZOOM);
+  const handleWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    if (!event.ctrlKey && !event.metaKey) return;
+    event.preventDefault();
+    setZoom((value) => clampMermaidZoom(value * Math.exp(-event.deltaY * 0.01)));
+  };
+
+  if (state.status === "loading") {
+    return (
+      <div className="md-mermaid md-mermaid-loading" role="status">
+        Rendering Mermaid diagram…
+      </div>
+    );
+  }
+  if (state.status === "error") {
+    return (
+      <div className="md-mermaid md-mermaid-error" role="alert">
+        <span>Mermaid diagram failed to render: {state.message}</span>
+        <pre>{source}</pre>
+      </div>
+    );
+  }
+  return (
+    <div className="md-mermaid" data-mermaid="true">
+      <div className="md-mermaid-toolbar" aria-label="Mermaid diagram controls">
+        <button
+          type="button"
+          aria-label="Zoom out"
+          title="Zoom out"
+          disabled={zoom <= MERMAID_MIN_ZOOM}
+          onClick={zoomOut}
+        >
+          <ZoomOut aria-hidden="true" />
+        </button>
+        <span aria-live="polite">{Math.round(zoom * 100)}%</span>
+        <button
+          type="button"
+          aria-label="Zoom in"
+          title="Zoom in"
+          disabled={zoom >= MERMAID_MAX_ZOOM}
+          onClick={zoomIn}
+        >
+          <ZoomIn aria-hidden="true" />
+        </button>
+        <button type="button" aria-label="Reset zoom" title="Reset zoom" onClick={resetZoom}>
+          <RotateCcw aria-hidden="true" />
+        </button>
+      </div>
+      <div
+        className="md-mermaid-viewport"
+        data-zoom={zoom}
+        onDoubleClick={() => setZoom((value) => (value === MERMAID_MIN_ZOOM ? 2 : MERMAID_MIN_ZOOM))}
+        onWheel={handleWheel}
+      >
+        <div
+          className="md-mermaid-canvas"
+          role="img"
+          aria-label="Mermaid diagram"
+          style={{ transform: `scale(${zoom})`, transformOrigin: "top left" }}
+          dangerouslySetInnerHTML={{ __html: state.svg }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function MarkdownCode({
+  className,
+  children,
+  ...props
+}: React.HTMLAttributes<HTMLElement>) {
+  const language = className?.match(/(?:^|\s)language-([^\s]+)/)?.[1]?.toLowerCase();
+  const source = String(children).replace(/\n$/, "");
+  if (language === "mermaid") return <MermaidDiagram source={source} />;
+  return (
+    <code className={className} {...props}>
+      {children}
+    </code>
+  );
+}
+
+function MarkdownPre({ children, ...props }: React.HTMLAttributes<HTMLPreElement>) {
+  const child = Children.toArray(children).find((value) => isValidElement(value));
+  if (isValidElement(child) && child.props["data-mermaid"] === "true") return child;
+  return <pre {...props}>{children}</pre>;
+}
 
 export type RenderedMarkdownSide = "old" | "new";
 export type RenderedMarkdownKind = "same" | "added" | "removed";
@@ -402,6 +562,8 @@ export function MarkdownRenderedDiff({
             loadImage={loadImage}
           />
         ),
+        code: MarkdownCode,
+        pre: MarkdownPre,
       };
     };
     return { old: build("old"), new: build("new") };

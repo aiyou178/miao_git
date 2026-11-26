@@ -9,7 +9,10 @@ import { describe, expect, it, vi } from "vitest";
 
 import { FakeGitLabClient } from "../../test/fakeGitLabClient";
 import { GitLabCommitDiffPanel } from "./GitLabCommitDiffPanel";
-import { isGitLabCommitRoute } from "./gitlabCommitRoute";
+import {
+  isGitLabCommitRoute,
+  isGitLabMergeRequestDiffRoute,
+} from "./gitlabCommitRoute";
 
 const request = {
   requestId: "history-commit",
@@ -186,5 +189,23 @@ describe("repository commit diffs", () => {
       "https://gitlab.example.test/team/app/-/merge_requests/2/diffs",
     ])
       expect(isGitLabCommitRoute(url)).toBe(false);
+  });
+
+  it("recognizes merge request diff pages for restored local routes", () => {
+    expect(
+      isGitLabMergeRequestDiffRoute(
+        "https://gitlab.example.test/team/app/-/merge_requests/2/diffs?diff_id=44",
+      ),
+    ).toBe(true);
+    expect(
+      isGitLabMergeRequestDiffRoute(
+        "https://gitlab.example.test/team/app/-/merge_requests/2/changes",
+      ),
+    ).toBe(true);
+    expect(
+      isGitLabMergeRequestDiffRoute(
+        "https://gitlab.example.test/team/app/-/merge_requests/2",
+      ),
+    ).toBe(false);
   });
 });
