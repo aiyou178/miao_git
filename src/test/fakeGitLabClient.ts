@@ -14,6 +14,7 @@ import type {
   GitLabMergeRequest,
   GitLabUser,
   GitLabDiff,
+  GitLabMarkdownDiff,
   GitLabDiscussion,
   GitLabApprovalState,
   GitLabPipelineReport,
@@ -30,6 +31,34 @@ type GitLabClient = typeof gitlabClient;
 export class FakeGitLabClient implements GitLabClient {
   constructor() {
     useFakeGitLabClient(this);
+  }
+  gitlabMarkdownDiff: GitLabMarkdownDiff = {
+    blocks: [{
+      kind: "same", side: "new", source: "# Guide",
+      oldRange: { startLine: 1, endLine: 1 },
+      newRange: { startLine: 1, endLine: 1 },
+      anchor: { side: "new", oldLine: 1, newLine: 1 },
+    }],
+  };
+  async getGitLabDiffFileMarkdown(
+    _connectionId: string,
+    _projectId: string,
+    _mergeRequestIid: string,
+    _oldPath: string,
+    _newPath: string,
+    _selection?: GitLabDiffSelection,
+    _refs?: GitLabDiffRefs,
+  ): Promise<GitLabMarkdownDiff> {
+    return structuredClone(this.gitlabMarkdownDiff);
+  }
+  async getGitLabCommitFileMarkdown(
+    _connectionId: string,
+    _projectId: string,
+    _commitSha: string,
+    _oldPath: string,
+    _newPath: string,
+  ): Promise<GitLabMarkdownDiff> {
+    return structuredClone(this.gitlabMarkdownDiff);
   }
   async getGitLabCommitDiff(
     _connectionId: string,

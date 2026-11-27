@@ -98,7 +98,6 @@ import { GitLabFileTree, orderedDiffFiles } from "./GitLabFileTree";
 import {
   isMarkdownDiffFile,
   MarkdownRenderedDiff,
-  RENDERED_MARKDOWN_CONTEXT_LINES,
   RenderedMarkdownToggle,
   type RenderedMarkdownSide,
 } from "./GitLabMarkdownDiff";
@@ -8024,6 +8023,31 @@ function Changes({
                       detail={detail}
                       diff={diff}
                       file={selectedFile}
+                      commentable={diff.commentable}
+                      selection={commentPosition}
+                      onSelectLine={
+                        diff.commentable
+                          ? (point, extend) =>
+                              setCommentPosition((current) =>
+                                extend && current?.start.side === point.side
+                                  ? { start: current.start, end: point }
+                                  : { start: point, end: point },
+                              )
+                          : undefined
+                      }
+                      inlineThreads={diff.commentable ? inlineThreads : []}
+                      inlineEditor={
+                        diff.commentable && commentPosition != null ? (
+                          <InlineCommentComposer
+                            detail={detail}
+                            diff={diff}
+                            file={selectedFile}
+                            selection={commentPosition}
+                            onPublished={onPublished}
+                            onCancel={() => setCommentPosition(null)}
+                          />
+                        ) : undefined
+                      }
                     />
                   </div>
                 ) : viewMode === "side-by-side" ? (
@@ -8370,7 +8394,36 @@ function ContinuousDiffFile({
               <BinaryDiffPreview blobs={blobs} error={error} />
             </div>
           ) : renderedMarkdown && isMarkdownDiffFile(file) ? (
-            <MergeRequestMarkdownDiff detail={detail} diff={diff} file={file} />
+            <MergeRequestMarkdownDiff
+              detail={detail}
+              diff={diff}
+              file={file}
+              commentable={diff.commentable}
+              selection={position}
+              onSelectLine={
+                diff.commentable
+                  ? (point, extend) =>
+                      setPosition((current) =>
+                        extend && current?.start.side === point.side
+                          ? { start: current.start, end: point }
+                          : { start: point, end: point },
+                      )
+                  : undefined
+              }
+              inlineThreads={diff.commentable ? threads : []}
+              inlineEditor={
+                diff.commentable && position ? (
+                  <InlineCommentComposer
+                    detail={detail}
+                    diff={diff}
+                    file={file}
+                    selection={position}
+                    onPublished={onPublished}
+                    onCancel={() => setPosition(null)}
+                  />
+                ) : undefined
+              }
+            />
           ) : patch == null ? (
             <div className="h-32 p-4 text-sm">
               {busy ? "Loading exact local file…" : "File patch unavailable."}
@@ -8431,22 +8484,31 @@ function MergeRequestMarkdownDiff({
   detail,
   diff,
   file,
+  commentable = false,
+  selection,
+  onSelectLine,
+  inlineEditor,
+  inlineThreads,
 }: {
   detail: GitLabMergeRequest;
   diff: GitLabDiff;
   file: GitLabDiffFile;
+  commentable?: boolean;
+  selection?: SplitDiffLineSelection | null;
+  onSelectLine?: (point: SplitDiffLinePoint, extend: boolean) => void;
+  inlineEditor?: ReactNode;
+  inlineThreads?: SplitDiffInlineThread[];
 }) {
   const { connectionId, projectId, iid, webUrl } = detail;
-  const loadPatch = useCallback(
+  const loadMarkdown = useCallback(
     () =>
-      gitlabClient.getGitLabDiffFilePatch(
+      gitlabClient.getGitLabDiffFileMarkdown(
         connectionId,
         projectId,
         iid,
         file.oldPath,
         file.newPath,
-        RENDERED_MARKDOWN_CONTEXT_LINES,
-        { ...diff.selection, ignoreWhitespace: false },
+        diff.selection,
         diff.refs,
       ),
     [connectionId, projectId, iid, file.oldPath, file.newPath, diff],
@@ -8485,10 +8547,18 @@ function MergeRequestMarkdownDiff({
       ])}
       oldPath={file.oldPath}
       newPath={file.newPath}
-      loadPatch={loadPatch}
+      loadDiff={loadMarkdown}
       loadImage={loadImage}
-      repoLinkBase={project ? `${project}/-/blob/${diff.refs.headSha}/` : null}
+      repoLinkBase={project ? {
+        old: `${project}/-/blob/${diff.refs.baseSha}/`,
+        new: `${project}/-/blob/${diff.refs.headSha}/`,
+      } : null}
       onOpenLink={openLink}
+      commentable={commentable}
+      selection={selection}
+      onSelectLine={onSelectLine}
+      inlineEditor={inlineEditor}
+      inlineThreads={inlineThreads}
     />
   );
 }

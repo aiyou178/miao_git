@@ -70,6 +70,19 @@ describe("repository commit diffs", () => {
     expect(exit).toHaveBeenCalledOnce();
   });
 
+  it("requests a native Markdown model for a repository commit without enabling MR comments", async () => {
+    const client = new FakeGitLabClient();
+    const data = await client.getGitLabCommitDiff("site", request.url);
+    data.diff.files = [{ ...data.diff.files[0], oldPath: "docs/old.md", newPath: "docs/guide.md", patch: "@@ -1 +1 @@\n-old\n+new" }];
+    vi.spyOn(client, "getGitLabCommitDiff").mockResolvedValue(data);
+    const markdown = vi.spyOn(client, "getGitLabCommitFileMarkdown");
+    render(<GitLabCommitDiffPanel request={request} onRouteHandled={vi.fn()} onExit={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Rendered markdown" }));
+    expect(await screen.findByRole("heading", { name: "Guide" })).toBeVisible();
+    expect(markdown).toHaveBeenCalledWith("site", "42", data.commit.id, "docs/old.md", "docs/guide.md");
+    expect(screen.queryByRole("button", { name: /Comment on/ })).not.toBeInTheDocument();
+  });
+
   it("reports initial loading failures so the shell can fall back to GitLab", async () => {
     const client = new FakeGitLabClient();
     vi.spyOn(client, "getGitLabCommitDiff").mockRejectedValue(

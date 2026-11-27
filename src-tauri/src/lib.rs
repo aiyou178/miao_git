@@ -59,6 +59,8 @@ pub fn run() {
             commands::gitlab_commit_file_patch,
             commands::gitlab_commit_file_blob,
             commands::gitlab_diff_file_patch,
+            commands::gitlab_diff_file_markdown,
+            commands::gitlab_commit_file_markdown,
             commands::gitlab_diff_file_blob,
             commands::gitlab_commit_list,
             commands::gitlab_context_commit_list,

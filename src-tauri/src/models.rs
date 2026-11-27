@@ -312,6 +312,40 @@ pub struct GitLabDiffBlobDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct GitLabDiffLinePointDto {
+    pub side: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_line: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLabMarkdownRangeDto {
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLabMarkdownBlockDto {
+    pub kind: String,
+    pub side: String,
+    pub source: String,
+    pub old_range: Option<GitLabMarkdownRangeDto>,
+    pub new_range: Option<GitLabMarkdownRangeDto>,
+    pub anchor: Option<GitLabDiffLinePointDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLabMarkdownDiffDto {
+    pub blocks: Vec<GitLabMarkdownBlockDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct GitLabReferenceSuggestionDto {
     pub kind: String,
     pub iid: String,

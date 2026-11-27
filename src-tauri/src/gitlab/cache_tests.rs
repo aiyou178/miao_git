@@ -2,7 +2,7 @@ use super::*;
 use crate::crypto::MemorySecretStore;
 use tokio::net::TcpListener;
 
-fn git(directory: &Path, args: &[&str]) -> String {
+pub(super) fn git(directory: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .current_dir(directory)
         .args([
@@ -22,7 +22,7 @@ fn git(directory: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-fn fixture() -> (
+pub(super) fn fixture() -> (
     GitLabService,
     tempfile::TempDir,
     GitLabConnectionDto,

@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod cache_tests;
 mod diff_cache;
+mod markdown;
 mod web_session_store;
 
 use diff_cache::DiffCache;

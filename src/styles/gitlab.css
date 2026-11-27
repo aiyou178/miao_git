@@ -275,6 +275,8 @@
 }
 
 .md-rendered-diff {
+  display: flex;
+  flex-direction: column;
   padding: 12px 0;
   color: var(--diff-code);
 }
@@ -289,7 +291,11 @@
   padding: 4px 24px 4px 8px;
   border-left: 3px solid transparent;
 }
-.md-rendered-block + .md-rendered-block {
+.md-rendered-block.is-selected {
+  outline: 2px solid var(--diff-focus);
+  outline-offset: -2px;
+}
+.md-rendered-diff > div + div {
   margin-top: 2px;
 }
 .md-rendered-added {
@@ -310,6 +316,39 @@
   font-size: 12px;
   line-height: 1.65;
   user-select: none;
+}
+.md-rendered-comment {
+  display: grid;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  place-items: center;
+  align-self: flex-start;
+  border: 0;
+  border-radius: 4px;
+  color: var(--diff-muted);
+  background: transparent;
+}
+.md-rendered-comment:hover,
+.md-rendered-comment:focus-visible {
+  color: var(--diff-focus);
+  background: var(--diff-hover);
+}
+.md-rendered-comment svg {
+  width: 14px;
+  height: 14px;
+}
+.md-rendered-inline-editor,
+.md-rendered-inline-thread {
+  margin-left: 35px;
+  border-left: 3px solid var(--diff-focus);
+}
+.md-rendered-inline-editor {
+  flex-shrink: 0;
+  height: 252px;
+}
+.md-rendered-inline-thread {
+  min-height: 164px;
 }
 .md-rendered-added .md-rendered-marker {
   color: var(--diff-added);
@@ -383,14 +422,12 @@
   cursor: grab;
 }
 .md-mermaid-canvas {
-  width: max-content;
-  min-width: 100%;
   padding: 4px;
-  transition: transform 120ms ease-out;
 }
 .md-mermaid-canvas svg {
   display: block;
-  max-width: none;
+  width: 100%;
+  max-width: none !important;
   height: auto;
   margin: 0 auto;
 }
