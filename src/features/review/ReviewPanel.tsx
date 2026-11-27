@@ -7302,7 +7302,7 @@ export function Changes({
               <div className="flex h-11 flex-shrink-0 items-center gap-3 border-b border-[color:var(--diff-border)] bg-[color:var(--diff-surface)] px-3">
                 <FileCode2 className="h-4 w-4 text-[color:var(--diff-muted)]" />
                 <span
-                  className="min-w-0 flex-1 truncate font-mono text-xs"
+                  className="min-w-0 flex-1 cursor-text select-text truncate font-mono text-xs"
                   title={selectedFile ? diffFileLabel(selectedFile) : undefined}
                 >
                   {selectedFile
@@ -7420,13 +7420,13 @@ export function Changes({
                 ) && (
                   <div className="grid h-8 flex-shrink-0 grid-cols-2 border-b border-[color:var(--diff-border)] bg-[color:var(--diff-background)] font-mono text-[11px] text-[color:var(--diff-muted)]">
                     <div
-                      className="truncate border-r border-[color:var(--diff-border)] px-3 py-2"
+                      className="cursor-text select-text truncate border-r border-[color:var(--diff-border)] px-3 py-2"
                       title={selectedFile?.oldPath}
                     >
                       − {selectedFile?.oldPath ?? "Old file"}
                     </div>
                     <div
-                      className="truncate px-3 py-2"
+                      className="cursor-text select-text truncate px-3 py-2"
                       title={selectedFile?.newPath}
                     >
                       + {selectedFile?.newPath ?? "New file"}
@@ -7765,13 +7765,20 @@ function ContinuousDiffFile({
     >
       <header className="sticky top-0 z-20 flex min-h-11 items-center gap-2 border-b border-[color:var(--diff-border)] bg-[color:var(--diff-surface)] px-3 py-2">
         <button
-          className="min-w-0 flex-1 truncate text-left font-mono text-xs"
-          title={diffFileLabel(file)}
+          className="flex h-6 w-5 shrink-0 select-none items-center justify-center rounded text-xs hover:bg-[color:var(--diff-hover)]"
+          aria-label={`${collapsed ? "Expand" : "Collapse"} diff for ${file.newPath}`}
+          title={`${collapsed ? "Expand" : "Collapse"} diff for ${file.newPath}`}
           aria-expanded={!collapsed}
           onClick={() => setCollapsed((value) => !value)}
         >
-          {collapsed ? "▸" : "▾"} {diffFileLabel(file)}
+          <span aria-hidden="true">{collapsed ? "▸" : "▾"}</span>
         </button>
+        <span
+          className="min-w-0 flex-1 cursor-text select-text truncate font-mono text-xs"
+          title={diffFileLabel(file)}
+        >
+          {diffFileLabel(file)}
+        </span>
         <FileChangeBadge file={file} />
         {!isUnchangedRename(file) && (
           <>

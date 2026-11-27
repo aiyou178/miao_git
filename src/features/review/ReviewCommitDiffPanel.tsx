@@ -152,7 +152,7 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit }: {
       </aside>
       <main className="flex min-w-0 flex-1 flex-col bg-[color:var(--diff-background)] text-[color:var(--diff-code)]">
         {selected && <header className="flex min-w-0 items-center gap-2 border-b border-[color:var(--diff-border)] px-3 py-2">
-          <span className="min-w-0 flex-1 truncate font-mono text-xs" title={diffFileLabel(selected)}>{diffFileLabel(selected)}</span><FileChangeBadge file={selected} />
+          <span className="min-w-0 flex-1 cursor-text select-text truncate font-mono text-xs" title={diffFileLabel(selected)}>{diffFileLabel(selected)}</span><FileChangeBadge file={selected} />
           {!selected.binary && !selected.tooLarge && !isUnchangedRename(selected) && <button className="secondary-button h-7 text-xs" disabled={busy || context >= 10_000} onClick={() => setContext((value) => Math.min(10_000, value + 20))}>More context</button>}
           {isImageDiffFile(selected) && !selected.binary && <ImagePreviewToggle active={renderedImage} onToggle={()=>setRenderedImage(v=>!v)} /> }
           {isMarkdownDiffFile(selected) && !isUnchangedRename(selected) && <RenderedMarkdownToggle active={renderedMarkdown} onToggle={() => setRenderedMarkdown((value) => !value)} />}
