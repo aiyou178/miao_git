@@ -386,6 +386,54 @@ pub async fn gitlab_diff_file_patch(
 }
 
 #[tauri::command]
+pub async fn gitlab_diff_file_markdown(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+    project_id: String,
+    merge_request_iid: String,
+    old_path: String,
+    new_path: String,
+    selection: Option<GitLabDiffSelectionDto>,
+    refs: Option<GitLabDiffRefsDto>,
+) -> Result<GitLabMarkdownDiffDto, String> {
+    state
+        .gitlab
+        .file_markdown(
+            &connection_id,
+            parse_gitlab_id(&project_id, "project")?,
+            parse_gitlab_id(&merge_request_iid, "merge request")?,
+            &old_path,
+            &new_path,
+            selection,
+            refs,
+        )
+        .await
+        .map_err(command_error)
+}
+
+#[tauri::command]
+pub async fn gitlab_commit_file_markdown(
+    state: State<'_, Arc<AppState>>,
+    connection_id: String,
+    project_id: String,
+    commit_sha: String,
+    old_path: String,
+    new_path: String,
+) -> Result<GitLabMarkdownDiffDto, String> {
+    state
+        .gitlab
+        .commit_file_markdown(
+            &connection_id,
+            parse_gitlab_id(&project_id, "project")?,
+            &commit_sha,
+            &old_path,
+            &new_path,
+        )
+        .await
+        .map_err(command_error)
+}
+
+#[tauri::command]
 pub async fn gitlab_diff_file_blob(
     state: State<'_, Arc<AppState>>,
     connection_id: String,

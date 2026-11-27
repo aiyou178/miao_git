@@ -8,7 +8,7 @@ import { BinaryDiffPreview, UnifiedDiff, type GitLabPanelRouteResult } from './G
 import { GitLabSplitDiff } from './GitLabSplitDiff';
 import { diffFileLabel, FileChangeBadge, isUnchangedRename } from './gitlabFileChange';
 import {
-  isMarkdownDiffFile, MarkdownRenderedDiff, RENDERED_MARKDOWN_CONTEXT_LINES, RenderedMarkdownToggle,
+  isMarkdownDiffFile, MarkdownRenderedDiff, RenderedMarkdownToggle,
   type RenderedMarkdownSide,
 } from './GitLabMarkdownDiff';
 
@@ -105,11 +105,10 @@ export function GitLabCommitDiffPanel({ request, onRouteHandled, onExit }: {
     return () => window.removeEventListener('keydown', keydown);
   }, [onExit]);
 
-  const loadMarkdownPatch = useCallback(() => {
+  const loadMarkdown = useCallback(() => {
     if (!data || !selected) return Promise.reject(new Error('No file selected'));
-    return gitlabClient.getGitLabCommitFilePatch(
+    return gitlabClient.getGitLabCommitFileMarkdown(
       request.connectionId, data.projectId, data.commit.id, selected.oldPath, selected.newPath,
-      RENDERED_MARKDOWN_CONTEXT_LINES, false,
     );
   }, [request.connectionId, data, selected]);
   const loadMarkdownImage = useCallback(async (path: string, side: RenderedMarkdownSide) => {
@@ -158,9 +157,12 @@ export function GitLabCommitDiffPanel({ request, onRouteHandled, onExit }: {
                 cacheKey={JSON.stringify(['commit', request.connectionId, data.projectId, data.commit.id, selected.oldPath, selected.newPath])}
                 oldPath={selected.oldPath}
                 newPath={selected.newPath}
-                loadPatch={loadMarkdownPatch}
+                loadDiff={loadMarkdown}
                 loadImage={loadMarkdownImage}
-                repoLinkBase={request.url.includes('/-/') ? `${request.url.split('/-/')[0]}/-/blob/${data.commit.id}/` : null}
+                repoLinkBase={request.url.includes('/-/') ? {
+                  old: `${request.url.split('/-/')[0]}/-/blob/${data.diff.refs.baseSha}/`,
+                  new: `${request.url.split('/-/')[0]}/-/blob/${data.diff.refs.headSha}/`,
+                } : null}
                 onOpenLink={openMarkdownLink}
               />
             </div>

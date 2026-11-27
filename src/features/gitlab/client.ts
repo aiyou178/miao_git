@@ -23,6 +23,7 @@ import type {
   GitLabDiff,
   GitLabCommitDiff,
   GitLabDiffBlob,
+  GitLabMarkdownDiff,
   GitLabReferenceSuggestion,
   GitLabTodoState,
   GitLabDiscussion,
@@ -478,6 +479,28 @@ export const gitlabClient = {
       side,
       selection,
       refs,
+    }),
+  getGitLabDiffFileMarkdown: (
+    connectionId: string,
+    projectId: string,
+    mergeRequestIid: string,
+    oldPath: string,
+    newPath: string,
+    selection?: GitLabDiffSelection,
+    refs?: GitLabDiffRefs,
+  ): Promise<GitLabMarkdownDiff> =>
+    invoke("gitlab_diff_file_markdown", {
+      connectionId, projectId, mergeRequestIid, oldPath, newPath, selection, refs,
+    }),
+  getGitLabCommitFileMarkdown: (
+    connectionId: string,
+    projectId: string,
+    commitSha: string,
+    oldPath: string,
+    newPath: string,
+  ): Promise<GitLabMarkdownDiff> =>
+    invoke("gitlab_commit_file_markdown", {
+      connectionId, projectId, commitSha, oldPath, newPath,
     }),
   listGitLabDiscussions: (
     connectionId: string,

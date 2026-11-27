@@ -296,6 +296,30 @@ export interface GitLabDiffBlob {
   dataUrl: string;
 }
 
+export interface GitLabDiffLinePoint {
+  side: "old" | "new";
+  oldLine?: number;
+  newLine?: number;
+}
+
+export interface GitLabMarkdownRange {
+  startLine: number;
+  endLine: number;
+}
+
+export interface GitLabMarkdownBlock {
+  kind: "same" | "added" | "removed";
+  side: "old" | "new";
+  source: string;
+  oldRange: GitLabMarkdownRange | null;
+  newRange: GitLabMarkdownRange | null;
+  anchor: GitLabDiffLinePoint | null;
+}
+
+export interface GitLabMarkdownDiff {
+  blocks: GitLabMarkdownBlock[];
+}
+
 export interface GitLabReferenceSuggestion {
   kind: "issue" | "merge_request";
   iid: string;

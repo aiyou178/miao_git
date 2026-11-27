@@ -1618,6 +1618,41 @@ describe("GitLabPanel", () => {
     ).toHaveTextContent("Please keep this behavior.");
   });
 
+  it.each([false, true])("publishes Markdown context comments at native coordinates (continuous: %s)", async (continuous) => {
+    const client = configuredClient();
+    const exactDiff = await client.getGitLabDiff("gitlab-1", "42", "7", { mode: "target" });
+    exactDiff.files = [{ ...exactDiff.files[0], oldPath: "docs/old.md", newPath: "docs/guide.md", patch: "@@ -99 +101 @@\n context\n" }];
+    client.gitlabMarkdownDiff = { blocks: [{
+      kind: "same", side: "new", source: "# Review paragraph",
+      oldRange: { startLine: 99, endLine: 99 }, newRange: { startLine: 101, endLine: 101 },
+      anchor: { side: "new", oldLine: 99, newLine: 101 },
+    }] };
+    vi.spyOn(client, "getGitLabDiff").mockResolvedValue(exactDiff);
+    const markdown = vi.spyOn(client, "getGitLabDiffFileMarkdown");
+    const create = vi.spyOn(client, "createGitLabComment");
+    if (continuous) {
+      render(<GitLabPanel routeRequest={{ requestId: "markdown-comments", connectionId: connection.id, pageId: "main", url: `${mergeRequest.webUrl}/diffs` }} webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0 }} />);
+    } else {
+      render(<GitLabPanel />);
+      await screen.findByRole("heading", { name: mergeRequest.title });
+      await userEvent.click(screen.getByRole("tab", { name: "Changes" }));
+    }
+    await userEvent.click(await screen.findByRole("button", { name: "Rendered markdown" }));
+    expect(await screen.findByRole("heading", { name: "Review paragraph" })).toBeVisible();
+    expect(markdown).toHaveBeenCalledWith("gitlab-1", "42", "7", "docs/old.md", "docs/guide.md", { mode: "target" }, exactDiff.refs);
+    await userEvent.click(screen.getByRole("button", { name: "Comment on new line 101" }));
+    await userEvent.type(screen.getByLabelText("Inline comment"), "Rendered Markdown review.");
+    await userEvent.click(screen.getByRole("button", { name: "Add comment now" }));
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      body: "Rendered Markdown review.",
+      position: expect.objectContaining({
+        old_line: 99, new_line: 101, old_path: "docs/old.md", new_path: "docs/guide.md",
+        base_sha: exactDiff.refs.baseSha, start_sha: exactDiff.refs.startSha, head_sha: exactDiff.refs.headSha,
+      }),
+    })));
+    expect(await screen.findByRole("region", { name: "Discussion on new line 101" })).toHaveTextContent("Rendered Markdown review.");
+  });
+
   it("keeps both rename paths so unchanged lines publish both GitLab coordinates", async () => {
     const client = configuredClient();
     const exactDiff = await client.getGitLabDiff("gitlab-1", "42", "7", {
