@@ -113,6 +113,24 @@ describe("MiaoGit shell", () => {
     } finally { rect.mockRestore(); localStorage.removeItem("miaogit.web-pages"); }
   });
 
+  it("renders website image diffs even when one side fails", async () => {
+    const client=new FakeReviewClient();client.gitlabConnections=[connection];
+    const review:WebsiteReview={history:["web:image"],links:null,detail:{...githubRequest,connectionId:"site"},diff:{source:"github_website",completeness:"complete",commentable:false,refs:{baseSha:"",startSha:"",headSha:""},selection:{mode:"target",versionId:"web:image"},files:[{oldPath:"old.png",newPath:"new.png",binary:true,tooLarge:false,changeKind:"renamed"}]}};
+    vi.spyOn(client,"websitePatch").mockResolvedValue(review);
+    const load=vi.spyOn(client,"websiteResource").mockImplementation(async (_snapshot,kind,args)=>{
+      if(kind!=="image")throw Error("unexpected resource");
+      if((args as {side:string}).side==="old")throw Error("Previous image is unavailable");
+      return {side:"new",path:"new.png",mediaType:"image/png",size:4,dataUrl:"data:image/png;base64,AA=="} as never;
+    });
+    const rect=vi.spyOn(HTMLElement.prototype,"getBoundingClientRect").mockReturnValue(new DOMRect(0,56,1024,740));
+    const show=vi.spyOn(client,"showReviewWebPanel");
+    try{render(<MiaoGitShell/>);await waitFor(()=>expect(show).toHaveBeenCalled());
+      act(()=>client.gitlabWebPanelListeners.forEach(report=>report({kind:"location",connectionId:"site",pageId:"main",url:"https://github.com/owner/repo/pull/7/changes"})));
+      expect(await screen.findByRole("img",{name:"new version of new.png"},{timeout:3000})).toBeVisible();
+      expect(screen.getByText("Previous image is unavailable")).toBeVisible();expect(load).toHaveBeenCalledTimes(2);
+    }finally{rect.mockRestore();localStorage.removeItem("miaogit.web-pages");}
+  });
+
   it("opens the current website explicitly in the system browser", async () => {
     const client = new FakeReviewClient();
     client.gitlabConnections = [connection];

@@ -27,6 +27,10 @@ async fn common_engine_handles_markdown_renames_deletions_images_and_cached_read
     std::fs::create_dir(&source).unwrap();
     git(&source, &["init", "--initial-branch=main"]);
     std::fs::write(source.join("guide.md"), "# Guide\n\nBefore\n").unwrap();
+    let preview = include_bytes!("../fixtures/images/preview.svg");
+    let png = include_bytes!("../fixtures/images/preview.png");
+    std::fs::write(source.join("preview.svg"), preview).unwrap();
+    std::fs::write(source.join("deleted.png"), png).unwrap();
     std::fs::write(source.join("gone.txt"), "gone\n").unwrap();
     git(&source, &["add", "."]);
     git(&source, &["commit", "-m", "before"]);
@@ -34,6 +38,12 @@ async fn common_engine_handles_markdown_renames_deletions_images_and_cached_read
     std::fs::rename(source.join("guide.md"), source.join("README.md")).unwrap();
     std::fs::write(source.join("README.md"), "# Guide\n\nAfter\n").unwrap();
     std::fs::remove_file(source.join("gone.txt")).unwrap();
+    std::fs::remove_file(source.join("deleted.png")).unwrap();
+    std::fs::write(
+        source.join("preview.svg"),
+        String::from_utf8_lossy(preview).replace("#2496ed", "#e63946"),
+    )
+    .unwrap();
     std::fs::write(source.join("image.png"), STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7ZrWsAAAAASUVORK5CYII=").unwrap()).unwrap();
     git(&source, &["add", "-A"]);
     git(&source, &["commit", "-m", "after"]);
@@ -82,6 +92,30 @@ async fn common_engine_handles_markdown_renames_deletions_images_and_cached_read
             .media_type,
         "image/png"
     );
+    let old = engine
+        .image(&cache, &refs, "preview.svg", "old")
+        .await
+        .unwrap();
+    let new = engine
+        .image(&cache, &refs, "preview.svg", "new")
+        .await
+        .unwrap();
+    assert_eq!(new.media_type, "image/svg+xml");
+    assert_ne!(old.data_url, new.data_url);
+    assert_eq!(
+        STANDARD
+            .decode(old.data_url.split_once(',').unwrap().1)
+            .unwrap(),
+        preview
+    );
+    assert!(engine
+        .image(&cache, &refs, "deleted.png", "old")
+        .await
+        .is_ok());
+    assert!(engine
+        .image(&cache, &refs, "deleted.png", "new")
+        .await
+        .is_err());
     let count = std::fs::read_dir(cache.join("miaogit-diffs-v1"))
         .unwrap()
         .count();

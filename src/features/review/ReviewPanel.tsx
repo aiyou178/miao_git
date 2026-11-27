@@ -39,7 +39,6 @@ import {
   GitBranch,
   GitMerge,
   Italic,
-  ImageOff,
   Link2,
   List,
   ListFilter,
@@ -70,6 +69,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import { reviewClient } from "./client";
+import { ImageDiffPreview as BinaryDiffPreview, ImagePreviewToggle, imageDiffSides, isImageDiffFile, type ImageErrors } from "./ImageDiffPreview";
 import type {
   ReviewApprovalState,
   ReviewApprovalRuleInput,
@@ -6308,6 +6308,9 @@ export function Changes({
     | "unviewed"
   >("all");
   const [fileContentCollapsed, setFileContentCollapsed] = useState(false);
+  const [renderedImage, setRenderedImage] = useState(true);
+  const [binaryErrors, setBinaryErrors] = useState<ImageErrors>({});
+  const [binaryRevision, setBinaryRevision] = useState(0);
   const [renderedMarkdown, setRenderedMarkdown] = useState(false);
   const [commentPosition, setCommentPosition] =
     useState<SplitDiffLineSelection | null>(null);
@@ -6360,7 +6363,8 @@ export function Changes({
     let active = true;
     setBinaryBlobs({});
     setBinaryError(null);
-    if (continuous || !selectedFile?.binary)
+    setBinaryErrors({});
+    if (continuous || !selectedFile || !(selectedFile.binary || (renderedImage && isImageDiffFile(selectedFile))))
       return () => {
         active = false;
       };
@@ -6393,12 +6397,15 @@ export function Changes({
       if (!active) return;
       const next: { old?: ReviewDiffBlob; new?: ReviewDiffBlob } = {};
       const errors: string[] = [];
-      for (const result of results) {
+      const perSide: ImageErrors = {};
+      const sides = imageDiffSides(selectedFile);
+      for (const [index,result] of results.entries()) {
         if (result.status === "fulfilled")
           next[result.value.side] = result.value;
-        else errors.push(formatError(result.reason));
+        else { const message=formatError(result.reason); errors.push(message); perSide[sides[index]]=message; }
       }
       setBinaryBlobs(next);
+      setBinaryErrors(perSide);
       if (!next.old && !next.new)
         setBinaryError(
           errors[0] ?? "This binary format has no safe local preview.",
@@ -6412,6 +6419,7 @@ export function Changes({
     detail.iid,
     detail.projectId,
     selectedFile,
+    continuous, renderedImage, binaryRevision,
     selection,
     diff?.refs,
   ]);
@@ -7391,6 +7399,7 @@ export function Changes({
                       : "Mark viewed"}
                   </button>
                 )}
+                {selectedFile && isImageDiffFile(selectedFile) && !selectedFile.binary && <ImagePreviewToggle active={renderedImage} onToggle={() => setRenderedImage(v=>!v)} />}
                 {selectedFile &&
                   isMarkdownDiffFile(selectedFile) &&
                   !isUnchangedRename(selectedFile) && (
@@ -7435,10 +7444,10 @@ export function Changes({
                   <div className="grid h-full place-items-center text-sm text-[color:var(--diff-muted)]">
                     No changed files.
                   </div>
-                ) : isUnchangedRename(selectedFile) ? (
+                ) : isUnchangedRename(selectedFile) && !(renderedImage && isImageDiffFile(selectedFile)) ? (
                   <RenameNotice file={selectedFile} />
-                ) : selectedFile.binary ? (
-                  <BinaryDiffPreview blobs={binaryBlobs} error={binaryError} />
+                ) : selectedFile.binary || (renderedImage && isImageDiffFile(selectedFile)) ? (
+                  <BinaryDiffPreview key={diffSnapshotKey(diff)+selectedFile.newPath+binaryRevision} blobs={binaryBlobs} error={binaryError} errors={binaryErrors} sides={imageDiffSides(selectedFile)} onRetry={()=>setBinaryRevision(v=>v+1)} />
                 ) : selectedFile.tooLarge ? (
                   <div className="p-6 text-sm">
                     This file exceeds the display limit and the exact local
@@ -7598,6 +7607,8 @@ function ContinuousDiffFile({
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
   const [viewedBusy, setViewedBusy] = useState(false);
+  const [renderedImage, setRenderedImage] = useState(true);
+  const [imageErrors, setImageErrors] = useState<ImageErrors>({});
   const [renderedMarkdown, setRenderedMarkdown] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [blobs, setBlobs] = useState<{
@@ -7640,7 +7651,7 @@ function ContinuousDiffFile({
   useEffect(() => {
     if (!visible || collapsed || file.tooLarge) return;
     if (
-      !file.binary &&
+      !file.binary && !(renderedImage && isImageDiffFile(file)) &&
       (file.patch != null || indexedPatch != null) &&
       context === DEFAULT_DIFF_CONTEXT_LINES &&
       revision === 0
@@ -7650,13 +7661,14 @@ function ContinuousDiffFile({
     setBusy(true);
     setError(null);
     const load = async () => {
-      if (file.binary) {
+      if (file.binary || (renderedImage && isImageDiffFile(file))) {
+        setBlobs({}); setImageErrors({});
         const sides = (["old", "new"] as const).filter((side) =>
           side === "old"
             ? file.changeKind !== "added"
             : file.changeKind !== "deleted",
         );
-        const values = await Promise.all(
+        const values = await Promise.allSettled(
           sides.map((side) => website ? reviewClient.websiteResource(website.snapshot, "image", {path: file.newPath, side}) :
             reviewClient.getReviewDiffFileBlob(
               detail.connectionId,
@@ -7669,8 +7681,12 @@ function ContinuousDiffFile({
             ),
           ),
         );
-        if (!stopped)
-          setBlobs(Object.fromEntries(values.map((blob) => [blob.side, blob])));
+        if (!stopped) {
+          const next: {old?:ReviewDiffBlob;new?:ReviewDiffBlob} = {};
+          const errors:ImageErrors = {};
+          values.forEach((result,index)=>{if(result.status==="fulfilled")next[result.value.side]=result.value;else errors[sides[index]]=formatError(result.reason);});
+          setBlobs(next);setImageErrors(errors);
+        }
       } else {
         const next = website ? await reviewClient.websiteResource(website.snapshot, "context", {path:file.newPath, lines:context, ignore:!!diff.selection.ignoreWhitespace}) : await reviewClient.getReviewDiffFilePatch(
           detail.connectionId,
@@ -7697,6 +7713,7 @@ function ContinuousDiffFile({
     };
   }, [
     visible,
+    renderedImage,
     collapsed,
     context,
     revision,
@@ -7790,6 +7807,7 @@ function ContinuousDiffFile({
         >
           {viewed ? "Viewed locally" : "Mark viewed"}
         </button>
+        {isImageDiffFile(file) && !file.binary && <ImagePreviewToggle active={renderedImage} onToggle={()=>{setRenderedImage(v=>!v);setVisible(true);setCollapsed(false);}} />}
         {isMarkdownDiffFile(file) && !isUnchangedRename(file) && (
           <RenderedMarkdownToggle
             active={renderedMarkdown}
@@ -7817,7 +7835,7 @@ function ContinuousDiffFile({
               </button>
             </div>
           )}
-          {isUnchangedRename(file) ? (
+          {isUnchangedRename(file) && !(renderedImage && isImageDiffFile(file)) ? (
             <RenameNotice file={file} />
           ) : !visible ? (
             <div className="h-48 p-4 text-xs text-[color:var(--diff-muted)]">
@@ -7825,9 +7843,9 @@ function ContinuousDiffFile({
             </div>
           ) : file.tooLarge ? (
             <p className="p-6 text-sm">This file exceeds the display limit.</p>
-          ) : file.binary ? (
+          ) : file.binary || (renderedImage && isImageDiffFile(file)) ? (
             <div className="h-80">
-              <BinaryDiffPreview blobs={blobs} error={error} />
+              <BinaryDiffPreview key={revision} blobs={blobs} error={error} errors={imageErrors} sides={imageDiffSides(file)} onRetry={()=>setRevision(v=>v+1)} />
             </div>
           ) : website && renderedMarkdown && isMarkdownDiffFile(file) ? (
             <MarkdownRenderedDiff cacheKey={JSON.stringify([website.snapshot,file.newPath])} oldPath={file.oldPath} newPath={file.newPath}
@@ -8014,75 +8032,6 @@ function MergeRequestMarkdownDiff({
       inlineThreads={inlineThreads}
     />
   );
-}
-
-export function BinaryDiffPreview({
-  blobs,
-  error,
-}: {
-  blobs: { old?: ReviewDiffBlob; new?: ReviewDiffBlob };
-  error: string | null;
-}) {
-  const visible = [blobs.old, blobs.new].filter(
-    (blob): blob is ReviewDiffBlob => blob != null,
-  );
-  if (visible.length === 0 && !error) {
-    return <Loading label="Loading exact local image…" />;
-  }
-  if (visible.length === 0) {
-    return (
-      <div className="grid h-full place-items-center p-6 text-center text-sm text-[color:var(--diff-muted)]">
-        <div>
-          <ImageOff className="mx-auto mb-3 h-8 w-8" />
-          {error ?? "This binary format has no safe local preview."}
-        </div>
-      </div>
-    );
-  }
-  return (
-    <div
-      className={`grid h-full min-h-0 ${visible.length === 2 ? "grid-cols-2" : "grid-cols-1"}`}
-    >
-      {visible.map((blob, index) => (
-        <figure
-          key={`${blob.side}:${blob.path}`}
-          className={`flex min-h-0 min-w-0 flex-col ${index > 0 ? "border-l border-[color:var(--diff-border)]" : ""}`}
-        >
-          <figcaption className="flex h-9 flex-shrink-0 items-center gap-2 border-b border-[color:var(--diff-border)] px-3 text-[11px] text-[color:var(--diff-muted)]">
-            <span className="font-medium capitalize text-[color:var(--diff-code)]">
-              {blob.side}
-            </span>
-            <span className="min-w-0 flex-1 truncate" title={blob.path}>
-              {blob.path}
-            </span>
-            <span>{formatBinaryBytes(blob.size)}</span>
-          </figcaption>
-          <div
-            className="grid min-h-0 flex-1 place-items-center overflow-auto p-4"
-            style={{
-              backgroundColor: "var(--diff-background)",
-              backgroundImage:
-                "linear-gradient(45deg,var(--diff-surface) 25%,transparent 25%),linear-gradient(-45deg,var(--diff-surface) 25%,transparent 25%),linear-gradient(45deg,transparent 75%,var(--diff-surface) 75%),linear-gradient(-45deg,transparent 75%,var(--diff-surface) 75%)",
-              backgroundPosition: "0 0,0 8px,8px -8px,-8px 0",
-              backgroundSize: "16px 16px",
-            }}
-          >
-            <img
-              src={blob.dataUrl}
-              alt={`${blob.side} version of ${blob.path}`}
-              className="max-h-full max-w-full object-contain shadow-2xl"
-            />
-          </div>
-        </figure>
-      ))}
-    </div>
-  );
-}
-
-function formatBinaryBytes(size: number) {
-  if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KiB`;
-  return `${(size / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
 function Discussions({

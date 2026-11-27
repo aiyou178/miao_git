@@ -4,7 +4,8 @@ import { Loader2, X } from 'lucide-react';
 import { reviewClient } from "./client";
 import type { ReviewCommitDiff, ReviewDiffBlob, DiffFile, ReviewLocalDiffRequest } from './types';
 import { ReviewFileTree } from './ReviewFileTree';
-import { BinaryDiffPreview, UnifiedDiff, type ReviewPanelRouteResult } from './ReviewPanel';
+import { UnifiedDiff, type ReviewPanelRouteResult } from './ReviewPanel';
+import { ImageDiffPreview as BinaryDiffPreview, ImagePreviewToggle, imageDiffSides, isImageDiffFile, type ImageErrors } from "./ImageDiffPreview";
 import { ReviewSplitDiff } from './ReviewSplitDiff';
 import { diffFileLabel, FileChangeBadge, isUnchangedRename } from './reviewFileChange';
 import {
@@ -30,6 +31,8 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
+  const [renderedImage, setRenderedImage] = useState(true);
+  const [imageErrors, setImageErrors] = useState<ImageErrors>({});
   const [renderedMarkdown, setRenderedMarkdown] = useState(false);
   const patchCache = useRef(new Map<string, string>());
   const keyFor = (value: ReviewCommitDiff, file: DiffFile, lines: number) => JSON.stringify([
@@ -69,20 +72,25 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit }: {
     let stopped = false;
     setPatch('');
     setBlobs({});
+    setImageErrors({});
     setError(null);
     setBusy(false);
-    if (!data || !selected || selected.tooLarge || isUnchangedRename(selected)) return;
+    if (!data || !selected || selected.tooLarge || (isUnchangedRename(selected) && !(renderedImage && isImageDiffFile(selected)))) return;
     setBusy(true);
     void (async () => {
       try {
-        if (selected.binary) {
+        if (selected.binary || (renderedImage && isImageDiffFile(selected))) {
           const sides = (['old', 'new'] as const).filter((side) => side === 'old'
             ? selected.changeKind !== 'added' : selected.changeKind !== 'deleted');
-          const values = await Promise.all(sides.map((side) => reviewClient.getReviewCommitFileBlob(
+          const values = await Promise.allSettled(sides.map((side) => reviewClient.getReviewCommitFileBlob(
             request.connectionId, data.projectId, data.commit.id,
             side === 'old' ? selected.oldPath : selected.newPath, side,
           )));
-          if (!stopped) setBlobs(Object.fromEntries(values.map((value) => [value.side, value])));
+          if (!stopped) {
+            const next:{old?:ReviewDiffBlob;new?:ReviewDiffBlob}={};const errors:ImageErrors={};
+            values.forEach((result,index)=>{if(result.status==="fulfilled")next[result.value.side]=result.value;else errors[sides[index]]=String(result.reason);});
+            setBlobs(next);setImageErrors(errors);
+          }
         } else {
           const key = keyFor(data, selected, context);
           const text = patchCache.current.get(key) ?? (context === 3 ? selected.patch : null) ?? await reviewClient.getReviewCommitFilePatch(
@@ -97,7 +105,7 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit }: {
       }
     })();
     return () => { stopped = true; };
-  }, [request.connectionId, data, selected, context, ignoreWhitespace, revision]);
+  }, [request.connectionId, data, selected, context, ignoreWhitespace, revision, renderedImage]);
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
@@ -146,14 +154,15 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit }: {
         {selected && <header className="flex min-w-0 items-center gap-2 border-b border-[color:var(--diff-border)] px-3 py-2">
           <span className="min-w-0 flex-1 truncate font-mono text-xs" title={diffFileLabel(selected)}>{diffFileLabel(selected)}</span><FileChangeBadge file={selected} />
           {!selected.binary && !selected.tooLarge && !isUnchangedRename(selected) && <button className="secondary-button h-7 text-xs" disabled={busy || context >= 10_000} onClick={() => setContext((value) => Math.min(10_000, value + 20))}>More context</button>}
+          {isImageDiffFile(selected) && !selected.binary && <ImagePreviewToggle active={renderedImage} onToggle={()=>setRenderedImage(v=>!v)} /> }
           {isMarkdownDiffFile(selected) && !isUnchangedRename(selected) && <RenderedMarkdownToggle active={renderedMarkdown} onToggle={() => setRenderedMarkdown((value) => !value)} />}
         </header>}
         {error && <div role="alert" className="flex gap-2 p-3 text-sm text-destructive"><span>{error}</span><button className="underline" onClick={() => setRevision((value) => value + 1)}>Retry</button></div>}
         <div className="min-h-0 flex-1">
           {!selected ? <p className="p-6 text-sm text-muted-foreground">No changed files.</p>
-            : isUnchangedRename(selected) ? <p className="p-6 text-sm text-muted-foreground">File renamed without content changes.</p>
+            : isUnchangedRename(selected) && !(renderedImage && isImageDiffFile(selected)) ? <p className="p-6 text-sm text-muted-foreground">File renamed without content changes.</p>
             : selected.tooLarge ? <p className="p-6 text-sm text-muted-foreground">This file exceeds the display limit.</p>
-            : selected.binary ? <BinaryDiffPreview blobs={blobs} error={error} />
+            : selected.binary || (renderedImage && isImageDiffFile(selected)) ? <BinaryDiffPreview key={selected.newPath+revision} blobs={blobs} error={error} errors={imageErrors} sides={imageDiffSides(selected)} onRetry={()=>setRevision(v=>v+1)} />
             : renderedMarkdown && isMarkdownDiffFile(selected) ? <div className="scrollbar-thin h-full overflow-auto">
               <MarkdownRenderedDiff
                 cacheKey={JSON.stringify(['commit', request.connectionId, data.projectId, data.commit.id, selected.oldPath, selected.newPath])}

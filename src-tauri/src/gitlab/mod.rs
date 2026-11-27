@@ -2782,16 +2782,7 @@ impl GitLabService {
         let output = self
             .git_output(&cache, &connection, ["show", object.as_str()])
             .await?;
-        let media_type = supported_image_media_type(&output).ok_or_else(|| {
-            AppError::InvalidInput("Binary diff preview supports PNG, JPEG, GIF, and WebP".into())
-        })?;
-        Ok(ReviewDiffBlob {
-            side: side.into(),
-            path: path.into(),
-            media_type: media_type.into(),
-            size: output.len() as u64,
-            data_url: format!("data:{media_type};base64,{}", STANDARD.encode(output)),
-        })
+        crate::review::image::preview(&output, path, side)
     }
 
     async fn diff_merge_request(
@@ -7560,20 +7551,6 @@ fn validate_diff_context_lines(value: Option<u32>) -> AppResult<u32> {
         )))
     } else {
         Ok(value)
-    }
-}
-
-fn supported_image_media_type(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
     }
 }
 

@@ -515,10 +515,9 @@ pub async fn resource(
 
 #[cfg(target_os = "macos")]
 fn image_response(bytes: &[u8], path: &str, side: &str) -> Result<Value, String> {
-    let mime = supported_image_media_type(bytes).ok_or("Unsupported image format")?;
-    Ok(
-        json!({"side":side,"path":path,"mediaType":mime,"size":bytes.len(),"dataUrl":format!("data:{mime};base64,{}",STANDARD.encode(bytes))}),
-    )
+    crate::review::image::preview(bytes, path, side)
+        .map(|v| json!(v))
+        .map_err(|e| e.to_string())
 }
 #[cfg(target_os = "macos")]
 async fn raw_file(

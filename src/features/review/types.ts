@@ -354,7 +354,7 @@ export interface ReviewCommitDiff {
 export interface ReviewDiffBlob {
   side: "old" | "new";
   path: string;
-  mediaType: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+  mediaType: "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml" | "image/bmp" | "image/x-icon" | "image/avif";
   size: number;
   dataUrl: string;
 }

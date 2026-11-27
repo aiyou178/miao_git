@@ -11,6 +11,7 @@ MiaoGit (喵叽) is a desktop app for reviewing GitLab and GitHub code locally.
 - Connect to GitHub.com, GitLab.com and self-hosted GitLab instances.
 - Review pull requests, merge requests and commits with split or unified diffs, syntax highlighting, a file tree, search and expandable context.
 - Review rendered Markdown changes, comment on changed blocks and zoom or pan Mermaid diagrams.
+- Preview image changes side by side, with fit, actual size, zoom and pan. Switch SVG files between image and source views.
 - Refresh a review to check the remote revision. If it is unchanged, reuse the cached diff and keep your place.
 - Comment on code, reply to discussions, mention users and add GitLab attachments.
 - Submit reviews and manage requests, pipelines and GitHub Actions.

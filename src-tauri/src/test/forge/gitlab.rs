@@ -1,5 +1,6 @@
 use super::*;
 use crate::crypto::MemorySecretStore;
+use crate::review::image::media_type as supported_image_media_type;
 use tokio::net::TcpListener;
 
 fn repository_commit_fixture() -> (GitLabService, tempfile::TempDir, Connection) {
