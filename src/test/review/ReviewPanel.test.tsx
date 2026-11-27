@@ -131,11 +131,100 @@ describe("ReviewPanel", () => {
       expect(handled).toHaveBeenCalledWith({ request, ok: true }),
     );
     expect(
-      screen.getByRole("dialog", { name: "Expanded side-by-side diff" }),
+      await screen.findByRole("dialog", { name: "Expanded side-by-side diff" }),
     ).toBeVisible();
     expect(
       screen.getByRole("heading", { name: detectedMr.title }),
     ).toBeVisible();
+  });
+
+  it.each([
+    "success-before-diff",
+    "success-after-diff",
+    "failure-after-diff",
+  ] as const)("ignores a previous connection's late list result (%s)", async (order) => {
+    const client = configuredClient();
+    const detected: Connection = {
+      ...connection,
+      id: "detected-gitlab",
+      displayName: "Detected Review",
+      baseUrl: "https://gitlab.second.test/company",
+      apiBaseUrl: "https://gitlab.second.test/company/api/v4/",
+      normalizedOrigin: "https://gitlab.second.test",
+    };
+    const detectedMr = {
+      ...mergeRequest,
+      connectionId: detected.id,
+      title: "Detected-site diff",
+      webUrl: `${detected.baseUrl}/team/miaogit/-/merge_requests/7`,
+    };
+    const oldPage = await client.listReviewMergeRequestPage(connection.id, {});
+    oldPage.items[0].title = "Late previous-connection item";
+    let finishList!: (value: typeof oldPage) => void;
+    let failList!: (reason: Error) => void;
+    const pendingList = new Promise<typeof oldPage>((resolve, reject) => {
+      finishList = resolve;
+      failList = reject;
+    });
+    const fixtureDiff = await client.getReviewDiff();
+    let finishDiff!: (value: typeof fixtureDiff) => void;
+    const pendingDiff = new Promise<typeof fixtureDiff>((resolve) => {
+      finishDiff = resolve;
+    });
+    const getDiff = vi.spyOn(client, "getReviewDiff").mockReturnValue(pendingDiff);
+    const page = client.listReviewMergeRequestPage.bind(client);
+    let delayOldList = false;
+    let pendingRequests = 0;
+    vi.spyOn(client, "listReviewMergeRequestPage").mockImplementation((id, query) => {
+      if (delayOldList && id === connection.id) {
+        pendingRequests += 1;
+        return pendingList;
+      }
+      return page(id, query);
+    });
+    const handled = vi.fn();
+    const view = render(<ReviewPanel onRouteHandled={handled} />);
+    await screen.findByRole("heading", { name: mergeRequest.title });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled(),
+    );
+    delayOldList = true;
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(pendingRequests).toBeGreaterThan(0));
+
+    client.gitlabConnections.push(detected);
+    client.gitlabMergeRequests.push(detectedMr);
+    const request = {
+      requestId: "discovered-during-list-refresh",
+      connectionId: detected.id,
+      pageId: "main",
+      url: `${detectedMr.webUrl}/diffs`,
+    };
+    view.rerender(
+      <ReviewPanel preferredConnection={detected} connectionRevision={1}
+        routeRequest={request} onRouteHandled={handled} />,
+    );
+    await waitFor(() => expect(getDiff).toHaveBeenCalledWith(
+      detected.id, detectedMr.projectId, detectedMr.iid, { mode: "target" },
+    ));
+    const completeDiff = async () => {
+      await act(async () => { finishDiff(fixtureDiff); });
+      await screen.findByRole("dialog", { name: "Expanded side-by-side diff" });
+    };
+    if (order !== "success-before-diff") await completeDiff();
+    await act(async () => {
+      if (order === "failure-after-diff") failList(new Error("previous site unavailable"));
+      else finishList(oldPage);
+    });
+    if (order === "success-before-diff") await completeDiff();
+
+    expect(screen.getByRole("combobox", { name: "Review connection" })).toHaveValue(detected.id);
+    expect(screen.getByRole("heading", { name: detectedMr.title })).toBeVisible();
+    expect(screen.getByRole("dialog", { name: "Expanded side-by-side diff" })).toBeVisible();
+    expect(screen.queryByText("Late previous-connection item")).not.toBeInTheDocument();
+    expect(screen.queryByText("previous site unavailable")).not.toBeInTheDocument();
+    expect(handled).toHaveBeenCalledExactlyOnceWith({ request, ok: true });
+    expect(getDiff).toHaveBeenCalledOnce();
   });
 
   it("clears a previous MR's network error when selecting another MR", async () => {

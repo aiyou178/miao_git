@@ -277,6 +277,8 @@ export function ReviewPanel({
   const [connectionId, setConnectionId] = useState(
     restoredWorkspaceLocation?.connectionId ?? "",
   );
+  const currentConnectionId = useRef(connectionId);
+  currentConnectionId.current = connectionId;
   const [mergeRequests, setMergeRequests] = useState<ReviewRequest[]>([]);
   const [pageInfo, setPageInfo] = useState<ReviewPageInfo>({
     page: 1,
@@ -518,6 +520,7 @@ export function ReviewPanel({
 
   const refreshMergeRequests = useCallback(
     async (id: string, requestedPage = 1) => {
+      if (id !== currentConnectionId.current) return;
       if (!id) {
         setMergeRequests([]);
         return;
@@ -554,11 +557,15 @@ export function ReviewPanel({
                 ...items.filter((item) => mrKey(item) !== restoreKey),
               ];
             } catch {
+              if (id !== currentConnectionId.current) return;
               restoredTab.current = null;
               setDirectKey(null);
             }
           }
         }
+        // A site discovered while this list was loading can already have
+        // opened its routed diff. The previous site's response is obsolete.
+        if (id !== currentConnectionId.current) return;
         setMergeRequests(items);
         setLoginRequiredConnectionId((current) =>
           current === id ? null : current,
@@ -568,6 +575,7 @@ export function ReviewPanel({
         setListFreshness(result.freshness);
         setSelectedKey((current) =>
           localDiffActive.current ||
+          latestRouteRequestId.current ||
           (current && items.some((item) => mrKey(item) === current))
             ? current
             : items[0]
@@ -575,6 +583,7 @@ export function ReviewPanel({
               : null,
         );
       } catch (reason) {
+        if (id !== currentConnectionId.current) return;
         const message = formatError(reason);
         const connection = connections.find((item) => item.id === id);
         if (
@@ -595,7 +604,7 @@ export function ReviewPanel({
           setError(message);
         }
       } finally {
-        setBusy(null);
+        if (id === currentConnectionId.current) setBusy(null);
       }
     },
     [
@@ -618,6 +627,7 @@ export function ReviewPanel({
       }
       try {
         const cached = await reviewClient.listCachedReviewMergeRequests(id);
+        if (id !== currentConnectionId.current) return;
         if (cached.length) {
           setMergeRequests(cached);
           setSelectedKey((current) =>
