@@ -251,14 +251,18 @@ function ImagePane({
       >
         {blob && !decodeError ? (
           <div
-            className="grid min-h-full min-w-full place-items-center p-4"
+            className={
+              zoom === null
+                ? "absolute inset-0 p-4"
+                : "grid min-h-full min-w-full place-items-center p-4"
+            }
             style={
               zoom !== null && dimensions.width
                 ? {
                     width: dimensions.width * zoom + 32,
                     height: dimensions.height * zoom + 32,
                   }
-                : { height: "100%" }
+                : undefined
             }
           >
             <img
@@ -274,7 +278,7 @@ function ImagePane({
               onError={() => setDecodeError(true)}
               className={
                 zoom === null
-                  ? "max-h-full max-w-full object-contain shadow-lg"
+                  ? "h-full w-full object-scale-down"
                   : "max-w-none shadow-lg"
               }
               style={

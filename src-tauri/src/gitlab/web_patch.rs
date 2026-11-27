@@ -404,7 +404,15 @@ pub async fn resource(
             {
                 return Err("Image revision unavailable".into());
             }
-            let bytes = raw_file(&entry, &panel, path, index).await?;
+            let mut bytes = raw_file(&entry, &panel, path, index).await?;
+            if let Some(pointer) =
+                crate::review::image::LfsPointer::parse(&bytes).map_err(|e| e.to_string())?
+            {
+                bytes = download::media(&panel, raw_route(&entry, path, index)?, entry.url.clone())
+                    .await
+                    .ok_or("GitHub could not supply the Git LFS image")?;
+                pointer.verify(&bytes).map_err(|e| e.to_string())?;
+            }
             return image_response(&bytes, path, side);
         }
     }
@@ -454,7 +462,9 @@ pub async fn resource(
         if let Some(hit) = entry.blobs.lock().get(&key).cloned() {
             return Ok(hit);
         }
-        let bytes = if !f.diff.binary && !old && f.diff.change_kind == "added" {
+        let bytes = if let Some(bytes) = web_sources::complete_blob(patch, oid, old) {
+            bytes
+        } else if !f.diff.binary && !old && f.diff.change_kind == "added" {
             web_sources::created_text(patch).into_bytes()
         } else if !f.diff.binary && old && f.diff.change_kind == "deleted" {
             web_sources::reverse("", patch)
@@ -479,6 +489,38 @@ pub async fn resource(
             return Err("Invalid image side".into());
         }
         let bytes = fetch(side == "old").await?;
+        if let Some(pointer) =
+            crate::review::image::LfsPointer::parse(&bytes).map_err(|e| e.to_string())?
+        {
+            let index = usize::from(side == "new");
+            let file_path = if index == 0 {
+                &f.diff.old_path
+            } else {
+                &f.diff.new_path
+            };
+            let key = format!("lfs:{}", pointer.oid);
+            if let Some(hit) = entry.blobs.lock().get(&key).cloned() {
+                pointer.verify(&hit).map_err(|e| e.to_string())?;
+                return image_response(&hit, path, side);
+            }
+            let route = raw_route(&entry, file_path, index)?;
+            let body = download::bytes(&panel, route.clone(), entry.url.clone()).await;
+            let body = if body.as_ref().is_some_and(|b| pointer.verify(b).is_ok()) {
+                body.unwrap()
+            } else {
+                download::media(&panel, route, entry.url.clone())
+                    .await
+                    .ok_or("GitHub could not supply the Git LFS image")?
+            };
+            pointer.verify(&body).map_err(|e| e.to_string())?;
+            let result = image_response(&body, path, side)?;
+            let mut cache = entry.blobs.lock();
+            if cache.values().map(|v| v.len()).sum::<usize>() + body.len() > 16 * 1024 * 1024 {
+                cache.clear();
+            }
+            cache.insert(key, Arc::new(body));
+            return Ok(result);
+        }
         return image_response(&bytes, path, side);
     }
     let new = fetch(false).await?;
@@ -526,6 +568,13 @@ async fn raw_file(
     path: &str,
     side: usize,
 ) -> Result<Vec<u8>, String> {
+    let route = raw_route(entry, path, side)?;
+    download::bytes(panel, route, entry.url.clone())
+        .await
+        .ok_or_else(|| "GitHub could not supply the exact file".into())
+}
+#[cfg(target_os = "macos")]
+fn raw_route(entry: &Captured, path: &str, side: usize) -> Result<String, String> {
     let tree = entry.trees.get(side).and_then(|v| v.split_once("/tree/"));
     let (repo, branch) = tree.ok_or("Website does not expose this revision")?;
     let reference = entry
@@ -547,7 +596,5 @@ async fn raw_file(
     u.path_segments_mut()
         .map_err(|_| "Invalid path")?
         .extend(path.split('/'));
-    download::bytes(panel, u.path().into(), entry.url.clone())
-        .await
-        .ok_or_else(|| "GitHub could not supply the exact file".into())
+    Ok(u.path().into())
 }

@@ -425,13 +425,18 @@ impl GitEngine {
             )
             .await
     }
-    pub async fn image(
+    pub async fn image<F, Fut>(
         &self,
         path: &Path,
         refs: &DiffRefs,
         file: &str,
         side: &str,
-    ) -> AppResult<ReviewDiffBlob> {
+        resolve_lfs: F,
+    ) -> AppResult<ReviewDiffBlob>
+    where
+        F: FnOnce(crate::review::image::LfsPointer) -> Fut,
+        Fut: std::future::Future<Output = AppResult<Vec<u8>>>,
+    {
         if !matches!(side, "old" | "new") {
             return Err(AppError::InvalidInput("Invalid diff side".into()));
         }
@@ -440,7 +445,7 @@ impl GitEngine {
                 path,
                 json!(["image", refs.base_sha, refs.head_sha, file, side]),
                 || async {
-                    let bytes = self
+                    let mut bytes = self
                         .blob(
                             path,
                             if side == "old" {
@@ -453,6 +458,10 @@ impl GitEngine {
                         )
                         .await?
                         .ok_or_else(|| AppError::NotFound("Image".into()))?;
+                    if let Some(pointer) = crate::review::image::LfsPointer::parse(&bytes)? {
+                        bytes = resolve_lfs(pointer.clone()).await?;
+                        pointer.verify(&bytes)?;
+                    }
                     crate::review::image::preview(&bytes, file, side)
                 },
             )

@@ -2779,10 +2779,41 @@ impl GitLabService {
             &refs.head_sha
         };
         let object = format!("{sha}:{path}");
-        let output = self
+        let mut output = self
             .git_output(&cache, &connection, ["show", object.as_str()])
             .await?;
+        if let Some(pointer) = crate::review::image::LfsPointer::parse(&output)? {
+            output = self
+                .lfs_image(&connection.id, &project_id.to_string(), sha, path, &pointer)
+                .await?;
+        }
         crate::review::image::preview(&output, path, side)
+    }
+
+    pub(crate) async fn lfs_image(
+        &self,
+        id: &str,
+        project: &str,
+        sha: &str,
+        path: &str,
+        pointer: &crate::review::image::LfsPointer,
+    ) -> AppResult<Vec<u8>> {
+        let project = project
+            .parse::<i64>()
+            .map_err(|_| AppError::InvalidInput("Invalid GitLab project".into()))?;
+        validate_sha(sha)?;
+        validate_diff_path(path)?;
+        let connection = self.db.gitlab_connection_get(id)?;
+        let encoded: String = url::form_urlencoded::byte_serialize(path.as_bytes()).collect();
+        let response = self
+            .artifact_response(
+                &connection,
+                &format!("projects/{project}/repository/files/{encoded}/raw?ref={sha}&lfs=true"),
+            )
+            .await?;
+        let bytes = crate::review::image::read_body(response, pointer.size as usize).await?;
+        pointer.verify(&bytes)?;
+        Ok(bytes)
     }
 
     async fn diff_merge_request(

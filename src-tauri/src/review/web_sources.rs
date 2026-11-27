@@ -14,6 +14,58 @@ pub fn matches_blob(bytes: &[u8], oid: &str) -> bool {
     hash.update(bytes);
     format!("{:x}", hash.finalize()).starts_with(oid)
 }
+// Small complete files (including LFS pointers) can be verified directly from the
+// patch. Missing context, disjoint hunks or a changed revision fail the Git hash.
+pub fn complete_blob(patch: &str, oid: &str, old: bool) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut lines = patch.split_inclusive('\n').peekable();
+    while lines.peek().is_some_and(|l| !l.starts_with("@@ ")) {
+        lines.next();
+    }
+    while let Some(line) = lines.next() {
+        if line.starts_with("@@ ") {
+            continue;
+        }
+        let include = line.starts_with(' ') || line.starts_with(if old { '-' } else { '+' });
+        if include {
+            bytes.extend_from_slice(line.get(1..)?.as_bytes());
+            if lines.peek().is_some_and(|s| s.starts_with("\\ No newline")) {
+                if bytes.last() == Some(&b'\n') {
+                    bytes.pop();
+                }
+            }
+            if bytes.len() > 1024 {
+                return None;
+            }
+        }
+    }
+    matches_blob(&bytes, oid).then_some(bytes)
+}
+
+pub fn allows_download(route: &str, url: &url::Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && match url.host_str() {
+            Some("github.com") => url.path() == route,
+            Some("patch-diff.githubusercontent.com") => {
+                url.path().strip_prefix("/raw") == Some(route)
+            }
+            Some(host @ ("raw.githubusercontent.com" | "media.githubusercontent.com")) => {
+                route.split_once("/raw/").is_some_and(|(repo, tail)| {
+                    let prefix = if host == "media.githubusercontent.com" {
+                        "/media"
+                    } else {
+                        ""
+                    };
+                    url.path() == format!("{prefix}{repo}/{tail}")
+                        || url.path() == format!("{prefix}{repo}/refs/heads/{tail}")
+                })
+            }
+            _ => false,
+        }
+}
 // Reconstruct the other side without applying an untrusted patch to the filesystem.
 pub fn reverse(new: &str, patch: &str) -> Option<String> {
     let lines: Vec<_> = new.split_inclusive('\n').collect();

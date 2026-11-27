@@ -40,6 +40,8 @@ File patches, images and Markdown use the displayed immutable SHAs. Missing obje
 
 Each repository's derived cache has a 64 MiB budget and 8 MiB per-entry cap; repository storage shares a 5 GiB pruning budget. Metadata caching is bounded to 64 MiB per connection. Corrupt/disposable derived entries are recomputed. GitHub REST uses API version `2026-03-10`, ETags and server rate-limit waiting periods. Mutation requests are not automatically retried, and credentials are not forwarded through cross-origin artifact redirects.
 
+Git LFS image pointers are parsed in Rust with an 8 MiB preview limit. Native GitHub uses the repository's LFS download batch API; GitLab resolves the pinned raw-file API with `lfs=true`. Website-only GitHub uses its originating WebKit profile and exact repository/ref/path redirects, without exporting credentials. Resolved image bodies must match both the pointer's SHA-256 and size before preview or caching; a moved branch cannot silently replace the reviewed image. Download credentials stay scoped to their origin.
+
 Markdown supports at most 1 MiB per source, 4,096 output blocks and 4 MiB of rendered source. Native preparation has a global two-worker bound. React defers offscreen blocks and preserves one comment editor through selection changes.
 
 ## Tests and packaging

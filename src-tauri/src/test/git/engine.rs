@@ -1,6 +1,9 @@
 use super::*;
 use crate::db::Database;
 use crate::test_support::{auth, connection};
+async fn reject_lfs(_: crate::review::image::LfsPointer) -> AppResult<Vec<u8>> {
+    panic!("ordinary image or cached LFS preview must not fetch LFS")
+}
 fn git(path: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .current_dir(path)
@@ -31,6 +34,12 @@ async fn common_engine_handles_markdown_renames_deletions_images_and_cached_read
     let png = include_bytes!("../fixtures/images/preview.png");
     std::fs::write(source.join("preview.svg"), preview).unwrap();
     std::fs::write(source.join("deleted.png"), png).unwrap();
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{:x}\nsize {}\n",
+        Sha256::digest(png),
+        png.len()
+    );
+    std::fs::write(source.join("lfs.png"), pointer).unwrap();
     std::fs::write(source.join("gone.txt"), "gone\n").unwrap();
     git(&source, &["add", "."]);
     git(&source, &["commit", "-m", "before"]);
@@ -86,18 +95,18 @@ async fn common_engine_handles_markdown_renames_deletions_images_and_cached_read
     assert!(md.blocks.iter().any(|b| b.source.contains("After")));
     assert_eq!(
         engine
-            .image(&cache, &refs, "image.png", "new")
+            .image(&cache, &refs, "image.png", "new", reject_lfs)
             .await
             .unwrap()
             .media_type,
         "image/png"
     );
     let old = engine
-        .image(&cache, &refs, "preview.svg", "old")
+        .image(&cache, &refs, "preview.svg", "old", reject_lfs)
         .await
         .unwrap();
     let new = engine
-        .image(&cache, &refs, "preview.svg", "new")
+        .image(&cache, &refs, "preview.svg", "new", reject_lfs)
         .await
         .unwrap();
     assert_eq!(new.media_type, "image/svg+xml");
@@ -109,13 +118,36 @@ async fn common_engine_handles_markdown_renames_deletions_images_and_cached_read
         preview
     );
     assert!(engine
-        .image(&cache, &refs, "deleted.png", "old")
+        .image(&cache, &refs, "deleted.png", "old", reject_lfs)
         .await
         .is_ok());
     assert!(engine
-        .image(&cache, &refs, "deleted.png", "new")
+        .image(&cache, &refs, "deleted.png", "new", reject_lfs)
         .await
         .is_err());
+    assert!(engine
+        .image(&cache, &refs, "lfs.png", "old", |_| async {
+            Ok(b"wrong".to_vec())
+        })
+        .await
+        .is_err());
+    let lfs = engine
+        .image(&cache, &refs, "lfs.png", "old", |pointer| async move {
+            assert_eq!(pointer.oid, format!("{:x}", Sha256::digest(png)));
+            assert_eq!(pointer.size, png.len() as u64);
+            Ok(png.to_vec())
+        })
+        .await
+        .unwrap();
+    assert_eq!(lfs.media_type, "image/png");
+    assert_eq!(lfs.size, png.len() as u64);
+    assert_eq!(
+        engine
+            .image(&cache, &refs, "lfs.png", "old", reject_lfs)
+            .await
+            .unwrap(),
+        lfs
+    );
     let count = std::fs::read_dir(cache.join("miaogit-diffs-v1"))
         .unwrap()
         .count();

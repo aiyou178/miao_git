@@ -5,6 +5,88 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use quick_xml::{events::Event, Reader};
+use sha2::{Digest, Sha256};
+
+pub(crate) const LIMIT: usize = 8 * 1024 * 1024;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LfsPointer {
+    pub oid: String,
+    pub size: u64,
+}
+impl LfsPointer {
+    pub fn parse(bytes: &[u8]) -> AppResult<Option<Self>> {
+        if !bytes.starts_with(b"version https://git-lfs.github.com/spec/") {
+            return Ok(None);
+        }
+        let invalid = || AppError::InvalidInput("Invalid Git LFS image pointer".into());
+        if bytes.len() > 1024 {
+            return Err(invalid());
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+        let mut lines = text.lines();
+        if lines.next() != Some("version https://git-lfs.github.com/spec/v1") {
+            return Err(invalid());
+        }
+        let oid = lines
+            .next()
+            .and_then(|v| v.strip_prefix("oid sha256:"))
+            .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(invalid)?;
+        let size = lines
+            .next()
+            .and_then(|v| v.strip_prefix("size "))
+            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(invalid)?;
+        if lines.next().is_some() {
+            return Err(invalid());
+        }
+        if size > LIMIT as u64 {
+            return Err(AppError::InvalidInput(
+                "Image exceeds the 8 MiB preview limit".into(),
+            ));
+        }
+        Ok(Some(Self {
+            oid: oid.to_ascii_lowercase(),
+            size,
+        }))
+    }
+    pub fn verify(&self, bytes: &[u8]) -> AppResult<()> {
+        if bytes.len() as u64 != self.size || format!("{:x}", Sha256::digest(bytes)) != self.oid {
+            return Err(AppError::InvalidInput(
+                "Git LFS image does not match the reviewed revision".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn read_body(response: reqwest::Response, limit: usize) -> AppResult<Vec<u8>> {
+    use futures_util::StreamExt;
+    if !response.status().is_success() {
+        return Err(AppError::Runtime(format!(
+            "Image download failed ({})",
+            response.status()
+        )));
+    }
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(AppError::InvalidInput(
+            "Image download exceeds the size limit".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| AppError::Runtime("Image download interrupted".into()))?;
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err(AppError::InvalidInput(
+                "Image download exceeds the size limit".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
 
 pub(crate) fn media_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {

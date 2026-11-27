@@ -1,5 +1,32 @@
 use super::*;
 #[test]
+fn lfs_images_are_bounded_and_bound_to_the_pointer_digest_and_size() {
+    let body = include_bytes!("../fixtures/images/preview.png");
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{:x}\nsize {}\n",
+        Sha256::digest(body),
+        body.len()
+    );
+    let parsed = LfsPointer::parse(pointer.as_bytes()).unwrap().unwrap();
+    parsed.verify(body).unwrap();
+    let mut corrupt = body.to_vec();
+    corrupt[100] ^= 1;
+    assert!(parsed.verify(&corrupt).is_err());
+    assert!(parsed.verify(&body[..body.len() - 1]).is_err());
+    assert!(LfsPointer::parse(body).unwrap().is_none());
+    for bad in [
+        pointer.replace("spec/v1", "spec/v2"),
+        pointer.replace("sha256:", "sha1:"),
+        pointer.replace(&parsed.oid, "ab"),
+        pointer.replace(&parsed.oid, &"z".repeat(64)),
+        pointer.replace(&format!("size {}", body.len()), "size -1"),
+        pointer.replace(&format!("size {}", body.len()), "size 8388609"),
+        format!("{pointer}size 1\n"),
+    ] {
+        assert!(LfsPointer::parse(bad.as_bytes()).is_err());
+    }
+}
+#[test]
 fn identifies_common_image_formats_and_encodes_without_inserting_html() {
     for (bytes, mime) in [
         (b"\x89PNG\r\n\x1a\n".as_slice(), "image/png"),

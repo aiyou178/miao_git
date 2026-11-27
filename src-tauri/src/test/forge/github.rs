@@ -1,6 +1,24 @@
 use super::*;
 use crate::test_support::{auth, connection, Server};
 #[test]
+fn lfs_downloads_reject_unrelated_origins_and_embedded_credentials() {
+    for value in [
+        "https://github-cloud.githubusercontent.com/a?token=fixture",
+        "https://media.githubusercontent.com/media/a/b/c.png",
+    ] {
+        validate_lfs_download(&Url::parse(value).unwrap()).unwrap();
+    }
+    for value in [
+        "http://github.com/a",
+        "https://github.com.evil.test/a",
+        "https://user:token@github.com/a",
+        "https://127.0.0.1/a",
+        "https://media.githubusercontent.com:444/a",
+    ] {
+        assert!(validate_lfs_download(&Url::parse(value).unwrap()).is_err());
+    }
+}
+#[test]
 fn routes_and_opaque_comment_ids_reject_cross_site_and_traversal() {
     assert_eq!(
         parse_review_url("https://github.com/a/b/pull/42/files").unwrap(),

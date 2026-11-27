@@ -196,6 +196,90 @@ impl GitHub {
     pub async fn user(&self, id: &str) -> AppResult<Value> {
         self.request(id, Method::GET, "user", None).await
     }
+    pub(crate) async fn lfs_image(
+        &self,
+        id: &str,
+        repo: &str,
+        pointer: &crate::review::image::LfsPointer,
+    ) -> AppResult<Vec<u8>> {
+        use crate::review::image::read_body;
+        validate_repo(repo)?;
+        let _permit = self
+            .workers
+            .acquire()
+            .await
+            .map_err(|_| AppError::Runtime("Image request queue unavailable".into()))?;
+        let token = self.oauth.token(id).await?;
+        let response = self.client
+            .post(format!("https://github.com/{repo}.git/info/lfs/objects/batch"))
+            .basic_auth("x-access-token", Some(token.as_str()))
+            .header("Accept", "application/vnd.git-lfs+json")
+            .json(&json!({"operation":"download","transfers":["basic"],"objects":[{"oid":pointer.oid,"size":pointer.size}]}))
+            .header("Content-Type", "application/vnd.git-lfs+json")
+            .send().await.map_err(|_| AppError::Runtime("GitHub LFS request failed".into()))?;
+        let body = read_body(response, 64 * 1024).await?;
+        let batch: Value = serde_json::from_slice(&body)
+            .map_err(|_| AppError::Runtime("Invalid GitHub LFS response".into()))?;
+        let object = batch["objects"]
+            .as_array()
+            .and_then(|v| {
+                v.iter().find(|v| {
+                    v["oid"].as_str() == Some(&pointer.oid)
+                        && v["size"].as_u64() == Some(pointer.size)
+                })
+            })
+            .ok_or_else(|| {
+                AppError::Runtime("GitHub did not provide the requested LFS image".into())
+            })?;
+        let action = &object["actions"]["download"];
+        let mut url = action["href"]
+            .as_str()
+            .and_then(|v| Url::parse(v).ok())
+            .ok_or_else(|| AppError::Runtime("GitHub LFS image is unavailable".into()))?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(values) = action["header"].as_object() {
+            for (name, value) in values {
+                // Only the LFS service's scoped download authorization is accepted.
+                if !name.eq_ignore_ascii_case("authorization") {
+                    continue;
+                }
+                let value = value
+                    .as_str()
+                    .and_then(|v| reqwest::header::HeaderValue::from_str(v).ok())
+                    .ok_or_else(|| {
+                        AppError::Runtime("Invalid GitHub LFS download authorization".into())
+                    })?;
+                headers.insert(reqwest::header::AUTHORIZATION, value);
+            }
+        }
+        for _ in 0..=3 {
+            validate_lfs_download(&url)?;
+            let response = self
+                .client
+                .get(url.clone())
+                .headers(headers.clone())
+                .send()
+                .await
+                .map_err(|_| AppError::Runtime("GitHub LFS image download failed".into()))?;
+            if response.status().is_redirection() {
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| url.join(v).ok())
+                    .ok_or_else(|| AppError::Runtime("Invalid GitHub LFS redirect".into()))?;
+                if location.origin() != url.origin() {
+                    headers.clear();
+                }
+                url = location;
+                continue;
+            }
+            let bytes = read_body(response, pointer.size as usize).await?;
+            pointer.verify(&bytes)?;
+            return Ok(bytes);
+        }
+        Err(AppError::Runtime("Too many GitHub LFS redirects".into()))
+    }
     pub async fn repository(&self, id: &str, repo: &str) -> AppResult<RepositoryRef> {
         validate_repo(repo)?;
         let value = self
@@ -2014,6 +2098,27 @@ fn reaction_name(value: &str) -> &str {
         "smile" => "laugh",
         other => other,
     }
+}
+fn validate_lfs_download(url: &Url) -> AppResult<()> {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || !matches!(
+            url.host_str(),
+            Some(
+                "github.com"
+                    | "github-cloud.githubusercontent.com"
+                    | "media.githubusercontent.com"
+                    | "objects.githubusercontent.com"
+            )
+        )
+    {
+        return Err(AppError::Security(
+            "GitHub LFS download is outside GitHub storage".into(),
+        ));
+    }
+    Ok(())
 }
 async fn read_response(response: reqwest::Response, limit: usize) -> AppResult<Vec<u8>> {
     let mut stream = response.bytes_stream();

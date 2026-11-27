@@ -396,6 +396,31 @@ impl ForgeService {
             diff.selection.ignore_whitespace,
         ))
     }
+    pub async fn image(
+        &self,
+        id: &str,
+        repo: &str,
+        refs: &DiffRefs,
+        file: &str,
+        side: &str,
+    ) -> AppResult<ReviewDiffBlob> {
+        let connection = self.db.forge_connection(id)?;
+        let path = self.git.path(&connection, repo);
+        let sha = if side == "old" {
+            &refs.base_sha
+        } else {
+            &refs.head_sha
+        };
+        self.git
+            .image(&path, refs, file, side, |pointer| async move {
+                if connection.forge == ForgeKind::Github {
+                    self.github.lfs_image(id, repo, &pointer).await
+                } else {
+                    self.gitlab.lfs_image(id, repo, sha, file, &pointer).await
+                }
+            })
+            .await
+    }
     pub async fn commit_diff(
         &self,
         id: &str,
