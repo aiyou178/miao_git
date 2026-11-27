@@ -6170,7 +6170,7 @@ function Commits({
   );
 }
 
-export interface WebsiteDiffSession { historical:boolean; links: {old:string;new:string}|null; snapshot: import("./types").WebsiteSnapshot; open: (url: string) => void }
+export interface WebsiteDiffSession { historical:boolean; links: {old:string;new:string}|null; snapshot: import("./types").WebsiteSnapshot; open: (url: string) => void; drafts: Map<string, string>; requests: Map<string,{key:string;id:string}> }
 export function Changes({
   website,
   onExit,
@@ -6913,7 +6913,7 @@ export function Changes({
             </select>
           )}
           <span className="ml-auto text-[10px] text-muted-foreground">
-            {website ? "Read-only" : diff.commentable
+            {website ? (website.historical ? "Historical comparison · comments disabled" : diff.commentable ? "Website session · comments enabled" : "Read-only") : diff.commentable
               ? diff.selection.mode === "commit"
                 ? "Selected commit · comments enabled"
                 : "Current MR version · comments enabled"
@@ -7746,11 +7746,11 @@ function ContinuousDiffFile({
   );
   const selectWebLine = (point: SplitDiffLinePoint, extend: boolean) => setPosition(current =>
     extend && current?.start.side === point.side ? {start: current.start, end: point} : {start:point,end:point});
-  const webEditor = website && position && <button className="secondary-button m-2 text-xs" onClick={async () => {
+  const webEditor = website && position && !website.historical && (diff.commentable ? <InlineCommentComposer website={website} detail={detail} diff={diff} file={file} selection={position} onPublished={onPublished} onCancel={() => setPosition(null)} /> : <button className="secondary-button m-2 text-xs" onClick={async () => {
     const [start,end] = orderedDiffSelection(position);
     try { website.open(await reviewClient.websiteResource(website.snapshot, "location", {path:file.newPath, side:start.side, start:diffPointCoordinate(start), end:diffPointCoordinate(end)})); }
     catch (reason) { setError(formatError(reason)); }
-  }}>Comment on GitHub</button>;
+  }}>Comment on GitHub</button>);
   return (
     <section
       ref={(element) => {
@@ -7851,7 +7851,7 @@ function ContinuousDiffFile({
             <MarkdownRenderedDiff cacheKey={JSON.stringify([website.snapshot,file.newPath])} oldPath={file.oldPath} newPath={file.newPath}
               loadDiff={() => reviewClient.websiteResource(website.snapshot, "markdown", {path:file.newPath})}
               loadImage={async (path,side) => (await reviewClient.websiteResource(website.snapshot, "image", {path,side})).dataUrl}
-              repoLinkBase={website.links} onOpenLink={website.open} commentable={!website.historical} selection={position} onSelectLine={website.historical ? undefined : selectWebLine} inlineEditor={webEditor} />
+              repoLinkBase={website.links} onOpenLink={website.open} commentable={!website.historical} selection={position} onSelectLine={website.historical ? undefined : selectWebLine} inlineThreads={diff.commentable ? threads : []} inlineEditor={webEditor} />
           ) : renderedMarkdown && isMarkdownDiffFile(file) ? (
             <MergeRequestMarkdownDiff
               detail={detail}
@@ -7892,6 +7892,10 @@ function ContinuousDiffFile({
               patch={patch}
               findQuery={findQuery}
               findMatch={findMatch}
+              onSelectLine={website && !website.historical ? selectWebLine : undefined}
+              inlineEditor={webEditor}
+              inlineThreads={website && diff.commentable ? threads : []}
+              selection={position}
             />
           ) : (
             <ReviewSplitDiff
@@ -7920,7 +7924,7 @@ function ContinuousDiffFile({
                 )
               }
               inlineEditor={
-                diff.commentable && position ? (
+                website ? webEditor : diff.commentable && position ? (
                   <InlineCommentComposer
                     detail={detail}
                     diff={diff}
@@ -8550,10 +8554,18 @@ export function UnifiedDiff({
   patch,
   findQuery = "",
   findMatch,
+  onSelectLine,
+  selection,
+  inlineEditor,
+  inlineThreads,
 }: {
   patch: string;
   findQuery?: string;
   findMatch?: ReviewDiffFindMatch | null;
+  onSelectLine?: (point: SplitDiffLinePoint, extend: boolean) => void;
+  selection?: SplitDiffLineSelection | null;
+  inlineEditor?: ReactNode;
+  inlineThreads?: SplitDiffInlineThread[];
 }) {
   const rows = useMemo(() => parseUnifiedDiff(patch), [patch]);
   const root = useRef<HTMLDivElement>(null);
@@ -8587,6 +8599,7 @@ export function UnifiedDiff({
           return [
             <UnifiedLine
               key={`${row.key}:old`}
+              onSelectLine={onSelectLine} selection={selection} inlineEditor={inlineEditor} inlineThreads={inlineThreads}
               prefix="−"
               line={row.oldLine}
               text={row.oldText}
@@ -8596,6 +8609,7 @@ export function UnifiedDiff({
             />,
             <UnifiedLine
               key={`${row.key}:new`}
+              onSelectLine={onSelectLine} selection={selection} inlineEditor={inlineEditor} inlineThreads={inlineThreads}
               prefix="+"
               line={row.newLine}
               text={row.newText}
@@ -8608,6 +8622,7 @@ export function UnifiedDiff({
           return [
             <UnifiedLine
               key={row.key}
+              onSelectLine={onSelectLine} selection={selection} inlineEditor={inlineEditor} inlineThreads={inlineThreads}
               prefix="−"
               line={row.oldLine}
               text={row.oldText}
@@ -8620,6 +8635,7 @@ export function UnifiedDiff({
           return [
             <UnifiedLine
               key={row.key}
+              onSelectLine={onSelectLine} selection={selection} inlineEditor={inlineEditor} inlineThreads={inlineThreads}
               prefix="+"
               line={row.newLine}
               text={row.newText}
@@ -8631,6 +8647,7 @@ export function UnifiedDiff({
         return [
           <UnifiedLine
             key={row.key}
+            onSelectLine={onSelectLine} selection={selection} inlineEditor={inlineEditor} inlineThreads={inlineThreads}
             prefix=" "
             line={row.newLine ?? row.oldLine}
             text={row.newText || row.oldText}
@@ -8651,6 +8668,10 @@ function UnifiedLine({
   kind,
   findQuery,
   activeFindStart,
+  onSelectLine,
+  selection,
+  inlineEditor,
+  inlineThreads = [],
 }: {
   prefix: string;
   line: number | null;
@@ -8658,7 +8679,14 @@ function UnifiedLine({
   kind: "added" | "removed" | "context";
   findQuery: string;
   activeFindStart: number | null;
+  onSelectLine?: (point: SplitDiffLinePoint, extend: boolean) => void;
+  selection?: SplitDiffLineSelection | null;
+  inlineEditor?: ReactNode;
+  inlineThreads?: SplitDiffInlineThread[];
 }) {
+  const side = kind === "removed" ? "old" : "new";
+  const point: SplitDiffLinePoint = side === "old" ? {side,oldLine:line ?? undefined} : {side,newLine:line ?? undefined};
+  const selected = selection?.end.side === side && diffPointCoordinate(selection.end) === line;
   const colors =
     kind === "added"
       ? "bg-[color:var(--diff-added-line)] text-[color:var(--diff-added-code)]"
@@ -8666,12 +8694,13 @@ function UnifiedLine({
         ? "bg-[color:var(--diff-removed-bg)] text-[color:var(--diff-removed-code)]"
         : "text-[color:var(--diff-code)]";
   return (
+    <>
     <div
       className={`grid min-w-max grid-cols-[3rem_1.25rem_minmax(40rem,1fr)] leading-6 ${colors}`}
     >
-      <span className="select-none border-r border-[color:var(--diff-border)] px-2 text-right text-[color:var(--diff-gutter)]">
+      {onSelectLine && line ? <button className={`select-none border-r border-[color:var(--diff-border)] px-2 text-right ${selected ? "bg-[color:var(--diff-selected-background)]" : "text-[color:var(--diff-gutter)]"}`} aria-label={`Comment on ${side} line ${line}`} onClick={event => onSelectLine(point,event.shiftKey)}>{line}</button> : <span className="select-none border-r border-[color:var(--diff-border)] px-2 text-right text-[color:var(--diff-gutter)]">
         {line ?? ""}
-      </span>
+      </span>}
       <span className="select-none text-center">{prefix}</span>
       <code
         className="whitespace-pre pr-4"
@@ -8685,6 +8714,9 @@ function UnifiedLine({
         />
       </code>
     </div>
+    {inlineThreads.filter(thread=>thread.side===side&&thread.line===line).map(thread=><div key={thread.key} className="max-h-96 overflow-auto font-sans">{thread.content}</div>)}
+    {selected && inlineEditor && <div className="h-80 font-sans">{inlineEditor}</div>}
+    </>
   );
 }
 
@@ -8805,6 +8837,7 @@ function InlineCommentComposer({
   selection,
   onPublished,
   onCancel,
+  website,
 }: {
   detail: ReviewRequest;
   diff: DiffSnapshot;
@@ -8812,8 +8845,17 @@ function InlineCommentComposer({
   selection: SplitDiffLineSelection;
   onPublished: (discussion: ReviewThread) => void;
   onCancel?: () => void;
+  website?: WebsiteDiffSession;
 }) {
-  const [body, setBody] = useState("");
+  const draftKey = JSON.stringify([detail.connectionId, detail.projectId, detail.iid, file.newPath]);
+  const [body, setBody] = useState(() => website?.drafts.get(draftKey) ?? "");
+  const request = useRef({ key:"", id:"" });
+  useEffect(() => {
+    if (website) {
+      if (body) website.drafts.set(draftKey, body);
+      else website.drafts.delete(draftKey);
+    }
+  }, [body, draftKey, website?.drafts]);
   const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -8858,7 +8900,10 @@ function InlineCommentComposer({
     try {
       setBusy(true);
       setError(null);
-      const discussion = await reviewClient.createReviewComment({
+      const key = JSON.stringify([body,draft,rangeStart,rangeEnd,website?.snapshot.version]);
+      if (request.current.key !== key) request.current = website?.requests.get(draftKey)?.key === key ? website.requests.get(draftKey)! : {key,id:crypto.randomUUID()};
+      website?.requests.set(draftKey,request.current);
+      const discussion = website ? await reviewClient.websiteResource(website.snapshot, "comment", {input:{path:file.newPath,side:rangeStart.side,start:diffPointCoordinate(rangeStart),end:diffPointCoordinate(rangeEnd),body,draft,requestId:request.current.id}}) : await reviewClient.createReviewComment({
         connectionId: detail.connectionId,
         projectId: detail.projectId,
         mergeRequestIid: detail.iid,
@@ -8876,6 +8921,7 @@ function InlineCommentComposer({
         },
       });
       onPublished(discussion);
+      website?.requests.delete(draftKey);
       setBody("");
       onCancel?.();
     } catch (reason) {
@@ -8945,7 +8991,7 @@ function InlineCommentComposer({
         >
           <Link2 className="h-3.5 w-3.5" />
         </MarkdownButton>
-        {detail.capabilities?.attachments !== false && (
+        {!website && detail.capabilities?.attachments !== false && (
           <MarkdownButton
             label="Attach a file"
             disabled={preview || busy}
@@ -9001,6 +9047,7 @@ function InlineCommentComposer({
             <ReviewCommentTextarea
               connectionId={detail.connectionId}
               projectId={detail.projectId}
+              suggestionsEnabled={!website}
               ref={textarea}
               autoFocus
               className="scrollbar-thin min-h-0 w-full flex-1 resize-none rounded-md border border-[color:var(--diff-border)] bg-[color:var(--diff-background)] px-3 py-2 text-xs leading-5 text-[color:var(--diff-code)] outline-none placeholder:text-[color:var(--diff-gutter)] focus:border-[color:var(--diff-focus)] focus:ring-1 focus:ring-[color:var(--diff-focus)]"
@@ -9073,6 +9120,11 @@ function InlineCommentComposer({
           )}
           Add comment now
         </button>
+        {website && <button className="secondary-button h-8 text-xs" disabled={busy} onClick={async () => {
+          try {
+            website.open(await reviewClient.websiteResource(website.snapshot,"location",{path:file.newPath,side:rangeStart.side,start:diffPointCoordinate(rangeStart),end:diffPointCoordinate(rangeEnd)}));
+          } catch (reason) { setError(formatError(reason)); }
+        }}>View on GitHub</button>}
       </div>
     </div>
   );

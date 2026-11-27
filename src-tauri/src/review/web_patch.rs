@@ -1,4 +1,4 @@
-//! A website patch carries no API authority and cannot create comment coordinates.
+//! Website snapshots and comment coordinates share the same validated patch.
 use crate::models::DiffFile;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,8 @@ pub(crate) struct Source {
     pub(crate) trees: Vec<String>,
     #[serde(default)]
     pub(crate) commits: Vec<String>,
+    #[serde(default)]
+    pub(crate) commentable: bool,
     count: usize,
     added: usize,
     removed: usize,
@@ -22,6 +24,19 @@ pub struct File {
     pub diff: DiffFile,
     #[serde(skip)]
     pub oids: Option<(String, String)>,
+}
+pub(crate) fn snapshot_id(url: &str, source: &Source) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    Some(format!(
+        "web:{:x}",
+        Sha256::new()
+            .chain_update(url.as_bytes())
+            .chain_update([0])
+            .chain_update(serde_json::to_vec(&source.commits).ok()?)
+            .chain_update([0])
+            .chain_update(source.patch.as_bytes())
+            .finalize()
+    ))
 }
 static HUNK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@(?: |$)").unwrap());

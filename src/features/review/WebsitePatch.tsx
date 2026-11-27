@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { reviewClient } from "./client";
 import { Changes } from "./ReviewPanel";
-import type { ReviewDiffSelection, WebsiteReview } from "./types";
+import type { ReviewDiffSelection, ReviewThread, WebsiteReview } from "./types";
 
 export function WebsitePatch({ review: initial, pageId, onExit, onWebsite }: {
   review: WebsiteReview; pageId: string; onExit: () => void; onWebsite: (url: string) => void;
@@ -11,6 +11,9 @@ export function WebsitePatch({ review: initial, pageId, onExit, onWebsite }: {
   const [busy, setBusy] = useState<"refresh" | "selection" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const generation = useRef(0);
+  const drafts = useRef(new Map<string, string>());
+  const requests = useRef(new Map<string, {key:string;id:string}>());
+  const [threads, setThreads] = useState<ReviewThread[]>([]);
   useEffect(() => () => { generation.current++; }, []);
   const version = review.diff.selection.versionId!;
   const snapshot = {connectionId: review.detail.connectionId, pageId, version};
@@ -24,7 +27,11 @@ export function WebsitePatch({ review: initial, pageId, onExit, onWebsite }: {
         wanted === version ? review : await reviewClient.websiteResource({...snapshot, version:wanted}, "version", {});
       if (generation.current !== id) return;
       // Retain the actual React file objects and view state on an unchanged refresh.
-      if (refresh && source.diff.selection.versionId === version && !historical) return;
+      if (refresh && source.diff.selection.versionId === version && !historical) {
+        setReview(source);
+        if (source.diff.commentable !== diff.commentable) setDiff(value=>({...value,commentable:source.diff.commentable}));
+        return;
+      }
       const files = selection.ignoreWhitespace ? await reviewClient.websiteResource({...snapshot,version:source.diff.selection.versionId!}, "files", {ignore:true}) : source.diff.files;
       if (generation.current !== id) return;
       setReview(source); setDiff({...source.diff, files, selection:{...source.diff.selection, ignoreWhitespace:!!selection.ignoreWhitespace,
@@ -32,10 +39,10 @@ export function WebsitePatch({ review: initial, pageId, onExit, onWebsite }: {
     } catch (reason) { if (generation.current === id) setError(String(reason)); }
     finally { if (generation.current === id) setBusy(null); }
   };
-  return <Changes website={{snapshot, historical, links:review.links, open:onWebsite}} continuous detail={review.detail} diff={diff}
+  return <Changes website={{snapshot, historical, links:review.links, open:onWebsite, drafts:drafts.current,requests:requests.current}} continuous detail={review.detail} diff={diff}
     selection={diff.selection} selectedFile={diff.files[0] ?? null} patch={diff.files[0]?.patch ?? ""}
-    discussions={[]} commits={[]} versions={review.history.slice(1).map(id => ({id, headCommitSha:id.replace(/^web:/,""), baseCommitSha:"", startCommitSha:"", current:false}))}
+    discussions={threads} commits={[]} versions={review.history.slice(1).map(id => ({id, headCommitSha:id.replace(/^web:/,""), baseCommitSha:"", startCommitSha:"", current:false}))}
     expandRequestId={null} canExpandContext={false} busy={busy ? "diff" : null} refreshing={busy === "refresh"} refreshEnabled refreshError={error}
     onRefresh={() => void change(diff.selection,true)} onExit={onExit} onSelectionChange={selection => void change(selection)}
-    onExpandContext={() => {}} onSelect={() => {}} onPublished={() => {}} />;
+    onExpandContext={() => {}} onSelect={() => {}} onPublished={thread => setThreads(values => [...values.filter(v => v.id !== thread.id), thread])} />;
 }

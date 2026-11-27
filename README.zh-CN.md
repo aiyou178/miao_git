@@ -20,7 +20,7 @@
 
 喵叽保留两种工作区：网页标签用于真实的 GitLab/GitHub 网站，聚合审查用于跨站点的原生审查数据、操作和通知。进入支持的 Changes/Files changed 路由时可以打开共享本地 Diff，并返回原来的网页标签。
 
-在 macOS 上，登录 GitHub 网页标签后即可使用与 GitLab 相同的本地 Diff 工作区：浏览文件树、搜索、展开上下文、比较渲染后的 Markdown、标记已读，也可选中行范围跳转到 GitHub 评论。若无法取得完整差异，标签会保留在 GitHub 的 Files changed 页面；原生审查操作仍使用 OAuth。
+在 macOS 上，登录 GitHub 网页标签后即可使用与 GitLab 相同的本地 Diff 工作区：浏览文件树、搜索、展开上下文、比较渲染后的 Markdown、标记已读，也可选中行范围，使用现有网页登录态内联评论或加入待提交 Review。若无法取得完整差异，标签会保留在 GitHub 的 Files changed 页面；完整的原生审查管理仍使用 OAuth。
 
 ## 参与开发
 

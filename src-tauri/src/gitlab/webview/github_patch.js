@@ -21,7 +21,8 @@ function stats() {
       if (pr) {commits=[sha(data?.comparison?.mergeBaseOid ?? pr.mergeBaseOid),sha(pr.headOid ?? pr.headRefOid)]; break;}
     } catch {}
   }
-  return count && totals ? {trees,commits,count:val(count), added:val(totals[1]), removed:val(totals[2])} : null;
+  const commentable = Boolean(document.querySelector('meta[name="user-login"]')?.content);
+  return count && totals ? {trees,commits,commentable,count:val(count), added:val(totals[1]), removed:val(totals[2])} : null;
 }
 let expected;
 for (let i=0; i<24 && location.href === here && !(expected=stats()); i++) await new Promise(r=>setTimeout(r,250));

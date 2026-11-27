@@ -8,10 +8,11 @@ type Props = Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "onChan
   projectId: string;
   value: string;
   onValueChange: (value: string) => void;
+  suggestionsEnabled?: boolean;
 };
 
 export const ReviewCommentTextarea = forwardRef<HTMLTextAreaElement, Props>(function ReviewCommentTextarea(
-  { connectionId, projectId, value, onValueChange, onKeyDown, onSelect, onBlur, onFocus, onCompositionStart, onCompositionEnd, ...props }, forwardedRef,
+  { connectionId, projectId, value, onValueChange, suggestionsEnabled = true, onKeyDown, onSelect, onBlur, onFocus, onCompositionStart, onCompositionEnd, ...props }, forwardedRef,
 ) {
   const input = useRef<HTMLTextAreaElement | null>(null);
   const pendingCaret = useRef<number | null>(null);
@@ -27,7 +28,7 @@ export const ReviewCommentTextarea = forwardRef<HTMLTextAreaElement, Props>(func
   const [selected, setSelected] = useState(0);
   const [position, setPosition] = useState({ left: 0, top: 0, width: 300 });
   const prefix = value.slice(0, caret);
-  const match = focused && !isComposing ? prefix.match(/(?:^|[\s(\[])([@~#!])([^\s@~#!]{0,80})$/) : null;
+  const match = suggestionsEnabled && focused && !isComposing ? prefix.match(/(?:^|[\s(\[])([@~#!])([^\s@~#!]{0,80})$/) : null;
   const marker = match?.[1];
   const query = match?.[2] ?? "";
   const key = marker ? `${connectionId}:${projectId}:${caret}:${prefix}` : "";

@@ -19,10 +19,12 @@ struct Captured {
     commits: Vec<String>,
     files: Vec<File>,
     blobs: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    commentable: bool,
+    comments: tokio::sync::Mutex<HashMap<String, (String, Result<Value, String>)>>,
 }
 impl Captured {
     fn review(&self) -> Review {
-        let history = SNAPSHOTS
+        let history: Vec<String> = SNAPSHOTS
             .lock()
             .iter()
             .filter(|v| v.label == self.label && v.url == self.url)
@@ -42,7 +44,7 @@ impl Captured {
                 ..Default::default()
             },
             files: self.files.iter().map(|v| v.diff.clone()).collect(),
-            commentable: false,
+            commentable: self.commentable && history.first() == Some(&self.version),
         };
         Review {
             detail: self.detail.clone(),
@@ -165,16 +167,10 @@ async fn read_snapshot(
     let url = expected.to_owned();
     let connection_id = id.to_owned();
     tokio::task::spawn_blocking(move || {
-        let version = format!(
-            "web:{:x}",
-            Sha256::new()
-                .chain_update(url.as_bytes())
-                .chain_update([0])
-                .chain_update(source.patch.as_bytes())
-                .finalize()
-        );
+        let version = crate::review::web_patch::snapshot_id(&url, &source)?;
         let trees = std::mem::take(&mut source.trees);
         let commits = std::mem::take(&mut source.commits);
+        let commentable = source.commentable;
         let files = crate::review::web_patch::parse(source)?;
         let branch = |n: usize| {
             trees
@@ -223,6 +219,8 @@ async fn read_snapshot(
             commits,
             files,
             blobs: Default::default(),
+            commentable,
+            comments: Default::default(),
         });
         let mut cache = SNAPSHOTS.lock();
         cache.retain(|v| v.label != label || v.url != entry.url || v.version != entry.version);
@@ -235,6 +233,9 @@ async fn read_snapshot(
     .ok()?
 }
 
+#[cfg(target_os = "macos")]
+#[path = "web_comment.rs"]
+mod comment;
 #[cfg(target_os = "macos")]
 #[path = "web_patch_download.rs"]
 mod download;
@@ -290,6 +291,9 @@ async fn stats(panel: &tauri::Webview, expected: &str) -> Option<String> {
 pub enum Resource {
     Refresh,
     Version,
+    Comment {
+        input: crate::forge::github_website::WebsiteComment,
+    },
     Location {
         path: String,
         side: String,
@@ -351,6 +355,9 @@ pub async fn resource(
         return Err("Website tab navigated away".into());
     }
     match request {
+        Resource::Comment { input } => {
+            return comment::publish(service, id, page, &entry, &panel, input).await
+        }
         Resource::Refresh => {
             return read_snapshot(service, id, page, &entry.url, Some(&entry))
                 .await

@@ -1,6 +1,7 @@
 pub mod commands;
 mod contracts;
 pub mod github;
+pub(crate) mod github_website;
 pub mod oauth;
 pub mod types;
 pub(crate) mod website;

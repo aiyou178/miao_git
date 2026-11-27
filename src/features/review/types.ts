@@ -89,6 +89,7 @@ export interface WebsiteResources {
   markdown: [ { path: string }, MarkdownDiff ];
   image: [ { path: string; side: "old" | "new" }, ReviewDiffBlob ];
   location: [ { path: string; side: "old" | "new"; start: number; end: number }, string ];
+  comment: [{ input: { path: string; side: "old" | "new"; start: number; end: number; body: string; draft: boolean; requestId: string } }, ReviewThread];
 }
 
 export interface ReviewLocalDiffRequest {

@@ -1,5 +1,21 @@
 use super::*;
 #[test]
+fn snapshot_identity_changes_when_a_force_push_preserves_the_patch() {
+    let mut source = source(PATCH);
+    source.commits = vec!["a".repeat(40), "b".repeat(40)];
+    let before = snapshot_id("https://github.com/a/b/pull/1/changes", &source).unwrap();
+    assert_eq!(
+        snapshot_id("https://github.com/a/b/pull/1/changes", &source).unwrap(),
+        before
+    );
+    source.commits[1] = "c".repeat(40);
+    assert_ne!(
+        snapshot_id("https://github.com/a/b/pull/1/changes", &source).unwrap(),
+        before
+    );
+}
+
+#[test]
 fn complete_lfs_pointer_sides_are_reconstructed_and_git_verified() {
     use crate::review::web_sources::*;
     use sha1::{Digest, Sha1};
@@ -73,6 +89,7 @@ fn source(patch: &str) -> Source {
     Source {
         trees: vec![],
         commits: vec![],
+        commentable: false,
         count: 2,
         added: 1,
         removed: 1,
