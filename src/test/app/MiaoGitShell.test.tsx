@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { FakeReviewClient } from "../support/fakeReviewClient";
 import type { Connection } from "../../features/review/types";
@@ -67,6 +67,36 @@ describe("MiaoGit shell", () => {
     } finally {
       rect.mockRestore();
     }
+  });
+
+  it.each([false, true])("reads the GitHub tab without native auth and discards stale results (navigated: %s)", async (navigated) => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection]; // The Github tab lives in a legacy GitLab profile.
+    const url = "https://github.com/owner/repo/pull/4/changes";
+    const files = [{path: "example", patch: "@@ -1 +1 @@\n-old\n+new\n", added: 1, removed: 1}];
+    let resolve!: (value: typeof files) => void;
+    const load = vi.spyOn(client, "websitePatch").mockImplementation(() => new Promise(r => {resolve = r;}));
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 56, 1024, 740));
+    const show = vi.spyOn(client, "showReviewWebPanel");
+    const navigate = vi.spyOn(client, "navigateReviewWebPanel");
+    const location = (url: string) => act(() => client.gitlabWebPanelListeners.forEach(report => report({kind: "location", pageId: "main", connectionId: connection.id, url})));
+    try {
+      render(<MiaoGitShell />);
+      await waitFor(() => expect(show).toHaveBeenCalled());
+      location(url);
+      await waitFor(() => expect(load).toHaveBeenCalledWith(connection.id, "main", url), {timeout: 3000});
+      if (navigated) location(connection.baseUrl);
+      await act(async () => resolve(files));
+      if (navigated) {
+        expect(screen.queryByLabelText("Local GitHub diff")).not.toBeInTheDocument();
+        expect(screen.getByLabelText("Website address")).toHaveValue(connection.baseUrl + "/");
+      } else {
+        expect(await screen.findByLabelText("Local GitHub diff")).toHaveTextContent("Read-only");
+        fireEvent.click(screen.getByLabelText("View diff on website"));
+        await waitFor(() => expect(navigate).toHaveBeenCalledWith(connection.id, "main", url, true));
+        expect(screen.queryByLabelText("Local GitHub diff")).not.toBeInTheDocument();
+      }
+    } finally { rect.mockRestore(); localStorage.removeItem("miaogit.web-pages"); }
   });
 
   it("opens the current website explicitly in the system browser", async () => {

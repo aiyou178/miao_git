@@ -140,8 +140,7 @@ export function parseUnifiedDiff(patch: string): SplitDiffRow[] {
       !rows.length ||
       rawLine.startsWith("diff --git ") ||
       rawLine.startsWith("index ") ||
-      rawLine.startsWith("--- ") ||
-      rawLine.startsWith("+++ ") ||
+      rawLine === "" ||
       rawLine === "\\ No newline at end of file"
     )
       continue;

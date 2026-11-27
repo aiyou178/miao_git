@@ -196,6 +196,8 @@ export const reviewClient = {
     invoke<Connection[]>("gitlab_connection_list"),
   saveReviewConnection: (input: ConnectionInput): Promise<Connection> =>
     invoke<Connection>("gitlab_connection_save", { input }),
+  websitePatch: (connectionId: string, pageId: string, url: string) =>
+    invoke<import("./types").WebsitePatchFile[] | null>("github_website_patch", { connectionId, pageId, url }),
   startReviewWebLogin: (connectionId: string): Promise<void> =>
     invoke<void>("gitlab_web_login_start", { connectionId }),
   showReviewWebPanel: (

@@ -22,6 +22,8 @@ Classify the top-level destination against the tab's connection, including its e
 | GitLab `/<group>/<project>/-/commit/<sha>` or GitHub `/owner/repo/commit/<sha>` | Local commit diff, pinned to that commit and read-only. Preserve the GitLab MR commit selection when opened in its MR context. |
 | Commit **lists**, trees, blobs, CI/Actions, Web IDEs (including `github.dev`), unsupported comparisons and other site URLs | Website. No native diff fetch. |
 
+On macOS, a GitHub website tab without native credentials can display a read-only PR patch. WebKit reads the website diff in that same tab; Rust checks file count, change totals and complete hunk lengths before rendering. Unsupported or incomplete patches stay on the website. Commenting and full-file context require the website or an authorized native connection.
+
 A route matches only if the adapter can identify the project, request or commit **and the requested revision**. A range, historical revision, file or line link the viewer cannot reproduce stays on the website rather than silently showing the latest diff or losing the anchor. Recognizing a URL pasted into the optional native review list is not permission to intercept every URL that resolver accepts.
 
 ## Browser, identity and native boundaries
@@ -40,7 +42,7 @@ A route matches only if the adapter can identify the project, request or commit 
 | From a self-managed GitLab under `/gitlab`, open an MR overview, its Changes tab at a specific version, then Back. | The overview is the site's own page; only the requested comparison opens locally. Back reveals the same tab at its previous position. |
 | On GitHub, go from PR conversation to Checks, then Files changed, then View on website and reload. | Only Files changed opens a local diff. Choosing the website shows GitHub's actual diff and reload does not bounce back to native. |
 | Repeat via a pasted URL, a same-document transition and a new tab. Switch tabs while a diff is loading. | Each supported navigation opens once, in its own account/tab. An old completion cannot replace the active page. |
-| Visit a private PR using a website login but no native authorization, or open a deep link the local viewer cannot represent. | The full original web URL remains usable. No OAuth prompt or local error blocks website review. |
+| Visit a private PR using a website login but no native authorization, or open a deep link the local viewer cannot represent. | A complete, supported website patch opens read-only on macOS. Otherwise the full original web URL remains usable. |
 | Visit a lookalike host, load a diff URL in an iframe, or use two profiles for the same host. | No untrusted navigation starts a native fetch and one profile never borrows another account's credentials. |
 | Switch Web tabs → Aggregated reviews → Web tabs. | The website tab/session returns unchanged; the aggregate selection and native state remain available when that workspace is selected again. |
 

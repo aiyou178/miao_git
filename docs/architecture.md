@@ -22,6 +22,8 @@ Rust validates the verification origin and PKCE state, opens the default browser
 
 OAuth API authentication uses Bearer, while GitLab PAT compatibility retains its prior authentication. Git HTTPS requests use native credentials. The system browser and embedded site use separate sessions. Changing native API credentials must not clear or reassign a website profile; website cookies are neither exported to the system browser nor substituted for OAuth tokens.
 
+For a GitHub PR without native OAuth, WebKit downloads the website’s text patch through the active macOS tab’s profile. An isolated script reads only comparison totals from the page. Rust validates the active tab, URL, hunk lengths and independent page totals before displaying a read-only diff. This path has no API credentials, write actions or persistent patch cache.
+
 ## Storage and migration
 
 The bundle ID remains `app.aiyou178.miaogit`. SQLite uses WAL and transactions. A version-1 database is backed up to `miaogit.pre-forge-v1.sqlite` using SQLite's consistent `VACUUM INTO` before upgrading.

@@ -340,6 +340,7 @@ export class FakeReviewClient implements ReviewClient {
     ];
     return structuredClone(connection);
   }
+  async websitePatch(_id:string,_page:string,_url:string):Promise<import("../../features/review/types").WebsitePatchFile[] | null>{return null;}
   async startReviewWebLogin(_connectionId: string) {}
   async showReviewWebPanel(
     connectionId: string,

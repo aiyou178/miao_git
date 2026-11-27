@@ -111,6 +111,11 @@ describe("ReviewSplitDiff", () => {
     fireEvent.scroll(root);
     expect(screen.getByRole('button', { name: 'Comment on new line 1' })).toBeInTheDocument();
   });
+  it("keeps header-like source lines inside hunks and ignores the trailing delimiter", () => {
+    const rows = parseUnifiedDiff("--- a/a\n+++ b/a\n@@ -1 +1 @@\n--- old\n+++ new\n");
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({oldLine: 1, newLine: 1, oldText: "-- old", newText: "++ new"});
+  });
   it("aligns removal and addition blocks into side-by-side rows", () => {
     const rows = parseUnifiedDiff(
       "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -9,3 +9,4 @@\n keep\n-old name\n-old value\n+new name\n+new value\n+extra\n tail",

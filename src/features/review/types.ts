@@ -80,6 +80,8 @@ export interface ReviewWebPanelBounds {
   height: number;
 }
 
+export interface WebsitePatchFile { path: string; patch: string; added: number; removed: number }
+
 export interface ReviewLocalDiffRequest {
   requestId: string;
   connectionId: string;

@@ -25,6 +25,11 @@ pub enum ReviewOperation {
     WebLoginStart {
         connection_id: String,
     },
+    GithubWebsitePatch {
+        connection_id: String,
+        page_id: String,
+        url: String,
+    },
     WebPanelShow {
         connection_id: String,
         page_id: String,
@@ -494,6 +499,16 @@ pub async fn review_invoke(
     use ReviewOperation::*;
     let forge = &state.forge;
     match &input {
+        GithubWebsitePatch {
+            connection_id,
+            page_id,
+            url,
+        } => {
+            return serde_json::to_value(
+                crate::gitlab::web_patch::read(&state.gitlab, connection_id, page_id, url).await,
+            )
+            .map_err(command_error)
+        }
         ResolveLocation { url, connection_id } => {
             let parsed = url::Url::parse(url).map_err(command_error)?;
             if parsed.scheme() != "https"

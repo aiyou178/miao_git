@@ -19,6 +19,8 @@ MiaoGit (喵叽) is a desktop app for reviewing GitLab and GitHub code locally.
 
 MiaoGit keeps two workspaces: Web tabs for the real GitLab/GitHub websites and Aggregated reviews for cross-site native review data, actions and notifications. Supported Changes/Files changed routes can open the shared local diff and return to the originating tab.
 
+On macOS, signing in to the GitHub tab is enough to read a complete text diff locally. If GitHub cannot provide the full comparison, the tab stays on Files changed. Native review actions still use OAuth.
+
 ## Contributing
 
 Install Node.js and Rust, then run:

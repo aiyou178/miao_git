@@ -1,3 +1,5 @@
+pub(crate) mod web_patch;
+
 use crate::git::metadata::{apply_numstat, parse_name_status};
 #[cfg(test)]
 #[path = "../test/git/cache.rs"]
