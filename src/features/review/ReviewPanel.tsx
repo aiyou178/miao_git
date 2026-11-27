@@ -6160,7 +6160,9 @@ function Commits({
   );
 }
 
-function Changes({
+export interface WebsiteDiffSession { historical:boolean; links: {old:string;new:string}|null; snapshot: import("./types").WebsiteSnapshot; open: (url: string) => void }
+export function Changes({
+  website,
   onExit,
   continuous = false,
   refreshEnabled,
@@ -6184,6 +6186,7 @@ function Changes({
   onPublished,
 }: {
   onExit?: () => void;
+  website?: WebsiteDiffSession;
   continuous?: boolean;
   refreshEnabled: boolean;
   refreshing: boolean;
@@ -6347,7 +6350,7 @@ function Changes({
     let active = true;
     setBinaryBlobs({});
     setBinaryError(null);
-    if (!selectedFile?.binary)
+    if (continuous || !selectedFile?.binary)
       return () => {
         active = false;
       };
@@ -6797,22 +6800,22 @@ function Changes({
   if (!diff) return <Loading label="Computing the exact local diff…" />;
   return (
     <>
-      {expanded && (
+      {expanded && !website && (
         <div
           className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm"
           aria-hidden="true"
         />
       )}
       <div
-        className={`gitlab-local-workspace flex min-h-0 flex-col bg-card shadow-2xl ${expanded ? "fixed inset-3 z-[60] overflow-hidden rounded-xl border" : "relative flex-1"}`}
-        role={expanded ? "dialog" : undefined}
-        aria-modal={expanded ? true : undefined}
-        aria-label={expanded ? "Expanded side-by-side diff" : undefined}
+        className={`gitlab-local-workspace flex min-h-0 flex-col bg-card shadow-2xl ${website ? "absolute inset-0 overflow-hidden" : expanded ? "fixed inset-3 z-[60] overflow-hidden rounded-xl border" : "relative flex-1"}`}
+        role={website ? "region" : expanded ? "dialog" : undefined}
+        aria-modal={expanded && !website ? true : undefined}
+        aria-label={website ? "Local GitHub diff" : expanded ? "Expanded side-by-side diff" : undefined}
       >
         <div className="flex flex-wrap items-center gap-2 border-b bg-card px-3 py-2">
           <span className="text-xs text-muted-foreground">Compare</span>
           <span className="rounded-md border bg-muted/30 px-2 py-1 font-mono text-xs">
-            {detail.targetBranch}
+            {detail.targetBranch || detail.projectPath}
           </span>
           <span className="text-xs text-muted-foreground">and</span>
           <select
@@ -6825,9 +6828,10 @@ function Changes({
                   ? selection.commitSha
                   : ""
             }
-            disabled={busy === "diff"}
+            disabled={busy === "diff" || refreshing || (!!website && !versions.length)}
             onChange={(event) => {
-              const [kind, id] = event.target.value.split(":");
+              const [kind, ...parts] = event.target.value.split(":");
+              const id = parts.join(":");
               onSelectionChange(
                 kind === "version"
                   ? {
@@ -6854,10 +6858,10 @@ function Changes({
               );
             }}
           >
-            <option value="">Latest version</option>
+            <option value="">{website ? (detail.sourceBranch || `PR #${detail.iid}`) : "Latest version"}</option>
             {versions.map((version, index) => (
               <option key={version.id} value={`version:${version.id}`}>
-                Version {versions.length - index} ·{" "}
+                {website ? "Snapshot" : "Version"} {versions.length - index} ·{" "}
                 {version.headCommitSha.slice(0, 8)}
                 {version.current ? " · current" : ""}
               </option>
@@ -6891,7 +6895,7 @@ function Changes({
             </select>
           )}
           <span className="ml-auto text-[10px] text-muted-foreground">
-            {diff.commentable
+            {website ? "Read-only" : diff.commentable
               ? diff.selection.mode === "commit"
                 ? "Selected commit · comments enabled"
                 : "Current MR version · comments enabled"
@@ -7062,7 +7066,7 @@ function Changes({
                   </span>
                   <span className="flex-1" />
                   <span className="text-[10px] text-muted-foreground">
-                    {diff.source === "local_git" ? "local Git" : "Review API"} ·{" "}
+                    {diff.source === "local_git" ? "local Git" : diff.source === "github_website" ? "GitHub website" : "Review API"} ·{" "}
                     <span
                       className={
                         diff.completeness === "complete"
@@ -7223,6 +7227,7 @@ function Changes({
               {filteredFiles.map((file, index) => (
                 <ContinuousDiffFile
                   key={`${diffSnapshotKey(diff)}:${diffFileKey(file)}`}
+                  website={website}
                   detail={detail}
                   diff={diff}
                   file={file}
@@ -7541,6 +7546,7 @@ function Changes({
 }
 
 function ContinuousDiffFile({
+  website,
   detail,
   diff,
   file,
@@ -7556,6 +7562,7 @@ function ContinuousDiffFile({
   viewed,
   onViewed,
 }: {
+  website?: WebsiteDiffSession;
   detail: ReviewRequest;
   diff: DiffSnapshot;
   file: DiffFile;
@@ -7640,7 +7647,7 @@ function ContinuousDiffFile({
             : file.changeKind !== "deleted",
         );
         const values = await Promise.all(
-          sides.map((side) =>
+          sides.map((side) => website ? reviewClient.websiteResource(website.snapshot, "image", {path: file.newPath, side}) :
             reviewClient.getReviewDiffFileBlob(
               detail.connectionId,
               detail.projectId,
@@ -7655,7 +7662,7 @@ function ContinuousDiffFile({
         if (!stopped)
           setBlobs(Object.fromEntries(values.map((blob) => [blob.side, blob])));
       } else {
-        const next = await reviewClient.getReviewDiffFilePatch(
+        const next = website ? await reviewClient.websiteResource(website.snapshot, "context", {path:file.newPath, lines:context, ignore:!!diff.selection.ignoreWhitespace}) : await reviewClient.getReviewDiffFilePatch(
           detail.connectionId,
           detail.projectId,
           detail.iid,
@@ -7710,6 +7717,13 @@ function ContinuousDiffFile({
       })),
     [discussions, file, diff],
   );
+  const selectWebLine = (point: SplitDiffLinePoint, extend: boolean) => setPosition(current =>
+    extend && current?.start.side === point.side ? {start: current.start, end: point} : {start:point,end:point});
+  const webEditor = website && position && <button className="secondary-button m-2 text-xs" onClick={async () => {
+    const [start,end] = orderedDiffSelection(position);
+    try { website.open(await reviewClient.websiteResource(website.snapshot, "location", {path:file.newPath, side:start.side, start:diffPointCoordinate(start), end:diffPointCoordinate(end)})); }
+    catch (reason) { setError(formatError(reason)); }
+  }}>Comment on GitHub</button>;
   return (
     <section
       ref={(element) => {
@@ -7805,6 +7819,11 @@ function ContinuousDiffFile({
             <div className="h-80">
               <BinaryDiffPreview blobs={blobs} error={error} />
             </div>
+          ) : website && renderedMarkdown && isMarkdownDiffFile(file) ? (
+            <MarkdownRenderedDiff cacheKey={JSON.stringify([website.snapshot,file.newPath])} oldPath={file.oldPath} newPath={file.newPath}
+              loadDiff={() => reviewClient.websiteResource(website.snapshot, "markdown", {path:file.newPath})}
+              loadImage={async (path,side) => (await reviewClient.websiteResource(website.snapshot, "image", {path,side})).dataUrl}
+              repoLinkBase={website.links} onOpenLink={website.open} commentable={!website.historical} selection={position} onSelectLine={website.historical ? undefined : selectWebLine} inlineEditor={webEditor} />
           ) : renderedMarkdown && isMarkdownDiffFile(file) ? (
             <MergeRequestMarkdownDiff
               detail={detail}
@@ -7862,7 +7881,7 @@ function ContinuousDiffFile({
                           ? { start: current.start, end: point }
                           : { start: point, end: point },
                       )
-                  : undefined
+                  : website && !website.historical ? selectWebLine : undefined
               }
               inlineThreads={diff.commentable ? threads : []}
               canExpandContext={context < MAX_DIFF_CONTEXT_LINES}
@@ -7882,7 +7901,7 @@ function ContinuousDiffFile({
                     onPublished={onPublished}
                     onCancel={() => setPosition(null)}
                   />
-                ) : undefined
+                ) : webEditor
               }
             />
           )}

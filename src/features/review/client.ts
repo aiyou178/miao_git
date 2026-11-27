@@ -196,8 +196,10 @@ export const reviewClient = {
     invoke<Connection[]>("gitlab_connection_list"),
   saveReviewConnection: (input: ConnectionInput): Promise<Connection> =>
     invoke<Connection>("gitlab_connection_save", { input }),
+  websiteResource: <K extends keyof import("./types").WebsiteResources>(snapshot: import("./types").WebsiteSnapshot, kind: K, args: import("./types").WebsiteResources[K][0]) =>
+    invoke<import("./types").WebsiteResources[K][1]>("github_website_resource", { ...snapshot, request: { kind, ...args } }),
   websitePatch: (connectionId: string, pageId: string, url: string) =>
-    invoke<import("./types").WebsitePatchFile[] | null>("github_website_patch", { connectionId, pageId, url }),
+    invoke<import("./types").WebsiteReview | null>("github_website_patch", { connectionId, pageId, url }),
   startReviewWebLogin: (connectionId: string): Promise<void> =>
     invoke<void>("gitlab_web_login_start", { connectionId }),
   showReviewWebPanel: (

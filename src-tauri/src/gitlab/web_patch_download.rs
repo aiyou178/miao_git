@@ -40,6 +40,12 @@ impl State {
                 Some("patch-diff.githubusercontent.com") => {
                     url.path().strip_prefix("/raw") == Some(&self.route)
                 }
+                Some("raw.githubusercontent.com") => {
+                    self.route.split_once("/raw/").is_some_and(|(repo, tail)| {
+                        url.path() == format!("{repo}/{tail}")
+                            || url.path() == format!("{repo}/refs/heads/{tail}")
+                    })
+                }
                 _ => false,
             }
     }
@@ -109,11 +115,11 @@ define_class!(
 // completion, cancellation or deadline; late start callbacks see a closed receiver.
 type Entry = (Retained<MiaoGitPatchDownload>, Retained<WKDownload>);
 thread_local! {static ACTIVE: RefCell<HashMap<uuid::Uuid,Entry>> = RefCell::default();}
-pub(super) async fn patch(
+pub(super) async fn bytes(
     panel: &tauri::Webview,
     route: String,
     expected: String,
-) -> Option<String> {
+) -> Option<Vec<u8>> {
     let dir = tempfile::Builder::new()
         .prefix("miaogit-diff-")
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
@@ -209,7 +215,7 @@ pub(super) async fn patch(
     }
     tokio::task::spawn_blocking(move || {
         let _dir = dir;
-        std::fs::read_to_string(path).ok()
+        std::fs::read(path).ok()
     })
     .await
     .ok()?

@@ -1,3 +1,5 @@
+import { githubRequest } from "../fixtures/github";
+import type { WebsiteReview } from "../../features/review/types";
 import { useEffect } from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
@@ -18,7 +20,8 @@ const connection: Connection = {
   updatedAt: "",
 };
 
-vi.mock("../../features/review/ReviewPanel", () => ({
+vi.mock("../../features/review/ReviewPanel", async importOriginal => ({
+  ...await importOriginal<typeof import("../../features/review/ReviewPanel")>(),
   ReviewPanel: ({
     onConnectionChange,
   }: {
@@ -73,7 +76,8 @@ describe("MiaoGit shell", () => {
     const client = new FakeReviewClient();
     client.gitlabConnections = [connection]; // The Github tab lives in a legacy GitLab profile.
     const url = "https://github.com/owner/repo/pull/4/changes";
-    const files = [{path: "example", patch: "@@ -1 +1 @@\n-old\n+new\n", added: 1, removed: 1}];
+    HTMLElement.prototype.scrollIntoView ??= () => {};
+    const files: WebsiteReview = {history:["web:1"],links:null, detail:{...githubRequest,connectionId:"site",iid:"4",webUrl:url},diff:{source:"github_website",completeness:"complete",commentable:false,refs:{baseSha:"",headSha:"",startSha:""},selection:{mode:"target",versionId:"web:1"},files:[{oldPath:"docs/example.md",newPath:"docs/example.md",changeKind:"modified",binary:false,tooLarge:false,patch:"@@ -1 +1 @@\n-old\n+new\n",additions:1,deletions:1}]}};
     let resolve!: (value: typeof files) => void;
     const load = vi.spyOn(client, "websitePatch").mockImplementation(() => new Promise(r => {resolve = r;}));
     const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 56, 1024, 740));
@@ -92,6 +96,16 @@ describe("MiaoGit shell", () => {
         expect(screen.getByLabelText("Website address")).toHaveValue(connection.baseUrl + "/");
       } else {
         expect(await screen.findByLabelText("Local GitHub diff")).toHaveTextContent("Read-only");
+        expect(screen.getByLabelText("Continuous file diffs")).toBeInTheDocument();
+        expect(screen.getByLabelText("Rendered markdown")).toBeInTheDocument();
+        fireEvent.change(screen.getByLabelText("Diff view mode"), {target:{value:"unified"}});
+        fireEvent.click(screen.getByLabelText("Find in diff"));
+        fireEvent.change(screen.getByLabelText("Find text in diff"),{target:{value:"new"}});
+        expect(await screen.findByText("1/1")).toBeVisible();
+        const refresh = vi.spyOn(client, "websiteResource").mockResolvedValue(files);
+        fireEvent.click(screen.getByLabelText("Refresh diff"));
+        await waitFor(() => expect(refresh).toHaveBeenCalledWith({connectionId:"site",pageId:"main",version:"web:1"}, "refresh", {}));
+        expect(screen.getByLabelText("Find text in diff")).toHaveValue("new");
         fireEvent.click(screen.getByLabelText("View diff on website"));
         await waitFor(() => expect(navigate).toHaveBeenCalledWith(connection.id, "main", url, true));
         expect(screen.queryByLabelText("Local GitHub diff")).not.toBeInTheDocument();

@@ -1,8 +1,64 @@
 use super::*;
 use crate::review::web_patch::File;
+use crate::review::web_sources;
+#[derive(serde::Serialize)]
+pub struct Review {
+    detail: ReviewRequest,
+    diff: DiffSnapshot,
+    links: Value,
+    history: Vec<String>,
+}
+struct Captured {
+    detail: ReviewRequest,
+    links: Value,
+    stats: String,
+    label: String,
+    url: String,
+    version: String,
+    trees: Vec<String>,
+    commits: Vec<String>,
+    files: Vec<File>,
+    blobs: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+}
+impl Captured {
+    fn review(&self) -> Review {
+        let history = SNAPSHOTS
+            .lock()
+            .iter()
+            .filter(|v| v.label == self.label && v.url == self.url)
+            .map(|v| v.version.clone())
+            .collect();
+        let diff = DiffSnapshot {
+            source: "github_website".into(),
+            completeness: "complete".into(),
+            refs: DiffRefs {
+                base_sha: self.commits.first().cloned().unwrap_or_default(),
+                start_sha: String::new(),
+                head_sha: self.commits.get(1).cloned().unwrap_or_default(),
+            },
+            selection: ReviewDiffSelection {
+                mode: "target".into(),
+                version_id: Some(self.version.clone()),
+                ..Default::default()
+            },
+            files: self.files.iter().map(|v| v.diff.clone()).collect(),
+            commentable: false,
+        };
+        Review {
+            detail: self.detail.clone(),
+            diff,
+            links: self.links.clone(),
+            history,
+        }
+    }
+}
+// Only the four most recent tab snapshots can serve lazy file requests. Keys include
+// the browser profile and page; a GitLab-owned GitHub tab keeps its own session.
+static SNAPSHOTS: LazyLock<Mutex<std::collections::VecDeque<Arc<Captured>>>> =
+    LazyLock::new(Default::default);
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) async fn read(_: &GitLabService, _: &str, _: &str, _: &str) -> Option<Vec<File>> {
+pub(crate) async fn read(_: &GitLabService, _: &str, _: &str, _: &str) -> Option<Review> {
     None
 }
 #[cfg(target_os = "macos")]
@@ -11,7 +67,17 @@ pub(crate) async fn read(
     id: &str,
     page: &str,
     expected: &str,
-) -> Option<Vec<File>> {
+) -> Option<Review> {
+    read_snapshot(service, id, page, expected, None).await
+}
+#[cfg(target_os = "macos")]
+async fn read_snapshot(
+    service: &GitLabService,
+    id: &str,
+    page: &str,
+    expected: &str,
+    refresh: Option<&Captured>,
+) -> Option<Review> {
     let target = Url::parse(expected).ok()?;
     if website::github_diff(&target) != Some(false)
         || !website::supported_selection(&target, true, false)
@@ -24,7 +90,7 @@ pub(crate) async fn read(
             .web_panel_active_pages
             .lock()
             .get(id)
-            .is_some_and(|p| p == page)
+            .map_or(refresh.is_some(), |p| p == page)
     };
     if !active() {
         return None;
@@ -36,6 +102,26 @@ pub(crate) async fn read(
     if webview_current_url(&panel).ok()? != target {
         return None;
     }
+    if refresh.is_some() {
+        service.reload_web_panel(id, page).ok()?;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let (tx, rx) = oneshot::channel();
+                panel
+                    .with_webview(move |p| unsafe {
+                        let w = &*p.inner().cast::<objc2_web_kit::WKWebView>();
+                        let _ = tx.send(w.isLoading());
+                    })
+                    .ok()?;
+                if !rx.await.ok()? {
+                    return Some(());
+                }
+            }
+        })
+        .await
+        .ok()??;
+    }
     // A restored tab or full-page navigation can replace its JS world while
     // the first observation is running. Retry that observation once.
     let before = match stats(&panel, expected).await {
@@ -46,25 +132,107 @@ pub(crate) async fn read(
         None => return None,
     };
     let mut source: crate::review::web_patch::Source = serde_json::from_str(&before).ok()?;
+    if let Some(hit) = refresh.filter(|hit| {
+        hit.stats == before
+            && hit.commits.len() == 2
+            && hit
+                .commits
+                .iter()
+                .all(|s| crate::git::validate_sha(s).is_ok())
+    }) {
+        return Some(hit.review());
+    }
     let (repo, number) = crate::forge::github::parse_review_url(expected).ok()?;
     if !active() {
         return None;
     }
-    source.patch = download::patch(
-        &panel,
-        format!("/{repo}/pull/{number}.diff"),
-        expected.to_owned(),
+    source.patch = String::from_utf8(
+        download::bytes(
+            &panel,
+            format!("/{repo}/pull/{number}.diff"),
+            expected.to_owned(),
+        )
+        .await?,
     )
-    .await?;
+    .ok()?;
     if !active()
         || webview_current_url(&panel).ok()? != target
         || stats(&panel, expected).await? != before
     {
         return None;
     }
-    tokio::task::spawn_blocking(move || crate::review::web_patch::parse(source))
-        .await
-        .ok()?
+    let label = web_panel_label(id, page);
+    let url = expected.to_owned();
+    let connection_id = id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let version = format!(
+            "web:{:x}",
+            Sha256::new()
+                .chain_update(url.as_bytes())
+                .chain_update([0])
+                .chain_update(source.patch.as_bytes())
+                .finalize()
+        );
+        let trees = std::mem::take(&mut source.trees);
+        let commits = std::mem::take(&mut source.commits);
+        let files = crate::review::web_patch::parse(source)?;
+        let branch = |n: usize| {
+            trees
+                .get(n)
+                .and_then(|v| v.split_once("/tree/"))
+                .map(|(_, r)| r.to_owned())
+                .unwrap_or_default()
+        };
+        let detail = ReviewRequest {
+            connection_id,
+            project_id: format!("github.com/{repo}"),
+            project_path: repo,
+            iid: number,
+            target_branch: branch(0),
+            source_branch: branch(1),
+            web_url: url.clone(),
+            ..Default::default()
+        };
+        let link = |n: usize| {
+            trees
+                .get(n)
+                .and_then(|s| s.split_once("/tree/"))
+                .map(|(r, b)| {
+                    format!(
+                        "https://github.com{r}/blob/{}/",
+                        commits
+                            .get(n)
+                            .filter(|s| crate::git::validate_sha(s).is_ok())
+                            .map(String::as_str)
+                            .unwrap_or(b)
+                    )
+                })
+        };
+        let links = match (link(0), link(1)) {
+            (Some(old), Some(new)) => json!({"old":old,"new":new}),
+            _ => Value::Null,
+        };
+        let entry = Arc::new(Captured {
+            detail,
+            links,
+            stats: before,
+            label: label.clone(),
+            url,
+            version,
+            trees,
+            commits,
+            files,
+            blobs: Default::default(),
+        });
+        let mut cache = SNAPSHOTS.lock();
+        cache.retain(|v| v.label != label || v.url != entry.url || v.version != entry.version);
+        cache.push_front(entry.clone());
+        cache.truncate(4);
+        drop(cache);
+        Some(entry.review())
+    })
+    .await
+    .ok()?
 }
 
 #[cfg(target_os = "macos")]
@@ -92,7 +260,7 @@ async fn stats(panel: &tauri::Webview, expected: &str) -> Option<String> {
                 let text = result
                     .as_ref()
                     .and_then(|o| o.downcast_ref::<NSString>())
-                    .filter(|s| s.length() < 512)
+                    .filter(|s| s.length() < 8192)
                     .map(|s| s.to_string());
                 if let Some(s) = send.borrow_mut().take() {
                     let _ = s.send(text);
@@ -111,4 +279,276 @@ async fn stats(panel: &tauri::Webview, expected: &str) -> Option<String> {
         .await
         .ok()?
         .ok()?
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum Resource {
+    Refresh,
+    Version,
+    Location {
+        path: String,
+        side: String,
+        start: u32,
+        end: u32,
+    },
+    Files {
+        ignore: bool,
+    },
+    Context {
+        path: String,
+        lines: usize,
+        ignore: bool,
+    },
+    Markdown {
+        path: String,
+    },
+    Image {
+        path: String,
+        side: String,
+    },
+}
+
+#[cfg(not(target_os = "macos"))]
+pub async fn resource(
+    _: &GitLabService,
+    _: &str,
+    _: &str,
+    _: &str,
+    _: &Resource,
+) -> Result<Value, String> {
+    Err("Website patches require macOS".into())
+}
+#[cfg(target_os = "macos")]
+pub async fn resource(
+    service: &GitLabService,
+    id: &str,
+    page: &str,
+    version: &str,
+    request: &Resource,
+) -> Result<Value, String> {
+    let label = web_panel_label(id, page);
+    let entry = SNAPSHOTS
+        .lock()
+        .iter()
+        .find(|v| v.label == label && v.version == version)
+        .cloned()
+        .ok_or("Website snapshot expired; refresh the diff")?;
+    let panel = service
+        .app
+        .as_ref()
+        .and_then(|app| app.get_webview(&label))
+        .ok_or("Website tab closed")?;
+    if webview_current_url(&panel)
+        .map_err(|e| e.to_string())?
+        .as_str()
+        != entry.url
+    {
+        return Err("Website tab navigated away".into());
+    }
+    match request {
+        Resource::Refresh => {
+            return read_snapshot(service, id, page, &entry.url, Some(&entry))
+                .await
+                .map(|v| json!(v))
+                .ok_or_else(|| "Could not verify the refreshed GitHub comparison".into())
+        }
+        Resource::Version => return Ok(json!(entry.review())),
+        _ => {}
+    }
+    let _permit = crate::review::markdown::WORKERS
+        .acquire()
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Resource::Files { ignore } = *request {
+        return tokio::task::spawn_blocking(move || {
+            json!(entry
+                .files
+                .iter()
+                .filter_map(|f| if ignore {
+                    web_sources::without_whitespace(f)
+                } else {
+                    Some(f.diff.clone())
+                })
+                .collect::<Vec<_>>())
+        })
+        .await
+        .map_err(|e| e.to_string());
+    }
+    let path = match request {
+        Resource::Location { path, .. }
+        | Resource::Context { path, .. }
+        | Resource::Markdown { path }
+        | Resource::Image { path, .. } => path,
+        _ => unreachable!(),
+    };
+    if let Resource::Image { path, side } = request {
+        let index = match side.as_str() {
+            "old" => 0,
+            "new" => 1,
+            _ => return Err("Invalid image side".into()),
+        };
+        if !entry
+            .files
+            .iter()
+            .any(|f| &f.diff.new_path == path || &f.diff.old_path == path)
+        {
+            if !entry
+                .commits
+                .get(index)
+                .is_some_and(|s| crate::git::validate_sha(s).is_ok())
+            {
+                return Err("Image revision unavailable".into());
+            }
+            let bytes = raw_file(&entry, &panel, path, index).await?;
+            return image_response(&bytes, path, side);
+        }
+    }
+    let f = entry
+        .files
+        .iter()
+        .find(|f| &f.diff.new_path == path || matches!(request, Resource::Image{side,..} if side=="old" && &f.diff.old_path==path))
+        .ok_or("File is not in this snapshot")?;
+    if let Resource::Location {
+        side, start, end, ..
+    } = request
+    {
+        let letter = match side.as_str() {
+            "old" => "L",
+            "new" => "R",
+            _ => return Err("Invalid diff side".into()),
+        };
+        if *start == 0 || start > end {
+            return Err("Invalid line range".into());
+        }
+        let suffix = if start == end {
+            String::new()
+        } else {
+            format!("-{letter}{end}")
+        };
+        return Ok(Value::String(format!(
+            "{}#diff-{:x}{letter}{start}{suffix}",
+            entry.url,
+            Sha256::digest(f.diff.new_path.as_bytes())
+        )));
+    }
+    let patch = f.diff.patch.as_deref().unwrap_or_default();
+    let fetch = async |old: bool| -> Result<Arc<Vec<u8>>, String> {
+        let (a, b) = f
+            .oids
+            .as_ref()
+            .ok_or("GitHub did not provide a blob identity")?;
+        let (oid, path, side) = if old {
+            (a, &f.diff.old_path, 0)
+        } else {
+            (b, &f.diff.new_path, 1)
+        };
+        if oid.bytes().all(|c| c == b'0') {
+            return Ok(Arc::new(vec![]));
+        }
+        let key = format!("{side}:{path}");
+        if let Some(hit) = entry.blobs.lock().get(&key).cloned() {
+            return Ok(hit);
+        }
+        let bytes = if !f.diff.binary && !old && f.diff.change_kind == "added" {
+            web_sources::created_text(patch).into_bytes()
+        } else if !f.diff.binary && old && f.diff.change_kind == "deleted" {
+            web_sources::reverse("", patch)
+                .ok_or("Invalid deleted file patch")?
+                .into_bytes()
+        } else {
+            raw_file(&entry, &panel, path, side).await?
+        };
+        if !web_sources::matches_blob(&bytes, oid) {
+            return Err("File revision changed; refresh the diff".into());
+        }
+        let result = Arc::new(bytes);
+        let mut cache = entry.blobs.lock();
+        if cache.values().map(|v| v.len()).sum::<usize>() + result.len() > 16 * 1024 * 1024 {
+            cache.clear();
+        }
+        cache.insert(key, result.clone());
+        Ok(result)
+    };
+    if let Resource::Image { side, .. } = request {
+        if !matches!(side.as_str(), "old" | "new") {
+            return Err("Invalid image side".into());
+        }
+        let bytes = fetch(side == "old").await?;
+        return image_response(&bytes, path, side);
+    }
+    let new = fetch(false).await?;
+    let new = std::str::from_utf8(&new)
+        .map_err(|_| "Not a UTF-8 file")?
+        .to_owned();
+    let f = f.clone();
+    let request = request.clone();
+    tokio::task::spawn_blocking(move || {
+        let patch = f.diff.patch.as_deref().unwrap_or_default();
+        let old = web_sources::reverse(&new, patch).ok_or("Patch does not match the file")?;
+        if let Some((oid, _)) = &f.oids {
+            if !oid.bytes().all(|b| b == b'0') && !web_sources::matches_blob(old.as_bytes(), oid) {
+                return Err("Original file does not match the patch".to_owned());
+            }
+        }
+        match request {
+            Resource::Markdown { .. } => {
+                crate::review::markdown::prepare_markdown(&old, &new, patch)
+                    .map(|v| json!(v))
+                    .map_err(|e| e.to_string())
+            }
+            Resource::Context { lines, ignore, .. } if lines <= 10000 => {
+                web_sources::expanded(&f, &old, &new, lines, ignore)
+                    .map(Value::String)
+                    .ok_or_else(|| "Invalid context".into())
+            }
+            _ => Err("Invalid file request".into()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(target_os = "macos")]
+fn image_response(bytes: &[u8], path: &str, side: &str) -> Result<Value, String> {
+    let mime = supported_image_media_type(bytes).ok_or("Unsupported image format")?;
+    Ok(
+        json!({"side":side,"path":path,"mediaType":mime,"size":bytes.len(),"dataUrl":format!("data:{mime};base64,{}",STANDARD.encode(bytes))}),
+    )
+}
+#[cfg(target_os = "macos")]
+async fn raw_file(
+    entry: &Captured,
+    panel: &tauri::Webview,
+    path: &str,
+    side: usize,
+) -> Result<Vec<u8>, String> {
+    let tree = entry.trees.get(side).and_then(|v| v.split_once("/tree/"));
+    let (repo, branch) = tree.ok_or("Website does not expose this revision")?;
+    let reference = entry
+        .commits
+        .get(side)
+        .filter(|s| crate::git::validate_sha(s).is_ok())
+        .map(String::as_str)
+        .unwrap_or(branch);
+    crate::forge::github::validate_repo(repo.trim_start_matches('/')).map_err(|e| e.to_string())?;
+    crate::git::validate_path(path).map_err(|e| e.to_string())?;
+    if reference.is_empty()
+        || reference.contains(['?', '#', '\\', '%'])
+        || reference.split('/').any(|s| s == ".." || s == ".")
+    {
+        return Err("Invalid tree reference".into());
+    }
+    let mut u = Url::parse(&format!("https://github.com{repo}/raw/{reference}"))
+        .map_err(|e| e.to_string())?;
+    u.path_segments_mut()
+        .map_err(|_| "Invalid path")?
+        .extend(path.split('/'));
+    download::bytes(panel, u.path().into(), entry.url.clone())
+        .await
+        .ok_or_else(|| "GitHub could not supply the exact file".into())
 }

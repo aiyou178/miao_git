@@ -80,7 +80,16 @@ export interface ReviewWebPanelBounds {
   height: number;
 }
 
-export interface WebsitePatchFile { path: string; patch: string; added: number; removed: number }
+export interface WebsiteReview { history: string[]; links: {old:string;new:string}|null; detail: ReviewRequest; diff: DiffSnapshot }
+export interface WebsiteSnapshot { connectionId: string; pageId: string; version: string }
+export interface WebsiteResources {
+  refresh: [Record<string,never>, WebsiteReview]; version: [Record<string,never>, WebsiteReview];
+  files: [ { ignore: boolean }, DiffFile[] ];
+  context: [ { path: string; lines: number; ignore: boolean }, string ];
+  markdown: [ { path: string }, MarkdownDiff ];
+  image: [ { path: string; side: "old" | "new" }, ReviewDiffBlob ];
+  location: [ { path: string; side: "old" | "new"; start: number; end: number }, string ];
+}
 
 export interface ReviewLocalDiffRequest {
   requestId: string;
@@ -327,7 +336,7 @@ export interface DiffFile {
 }
 
 export interface DiffSnapshot {
-  source: "local_git";
+  source: "local_git" | "github_website";
   completeness: "complete";
   refs: DiffRefs;
   files: DiffFile[];

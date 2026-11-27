@@ -1,22 +1,27 @@
 //! A website patch carries no API authority and cannot create comment coordinates.
+use crate::models::DiffFile;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, sync::LazyLock};
 
 #[derive(Deserialize)]
 pub(crate) struct Source {
+    #[serde(default)]
+    pub(crate) trees: Vec<String>,
+    #[serde(default)]
+    pub(crate) commits: Vec<String>,
     count: usize,
     added: usize,
     removed: usize,
     #[serde(default)]
     pub(crate) patch: String,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct File {
-    path: String,
-    patch: String,
-    added: usize,
-    removed: usize,
+    #[serde(flatten)]
+    pub diff: DiffFile,
+    #[serde(skip)]
+    pub oids: Option<(String, String)>,
 }
 static HUNK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@(?: |$)").unwrap());
@@ -56,6 +61,9 @@ pub(crate) fn parse(source: Source) -> Option<Vec<File>> {
         let mut right = 0usize;
         let mut hunk = false;
         let mut metadata_change = false;
+        let mut kind = if old != new { "renamed" } else { "modified" };
+        let mut binary = false;
+        let mut oids = None;
         for line in lines {
             if left > 0 || right > 0 {
                 match line.as_bytes().first()? {
@@ -85,6 +93,16 @@ pub(crate) fn parse(source: Source) -> Option<Vec<File>> {
                 right = length(2)?;
                 hunk = true;
             } else if line == "\\ No newline at end of file" && hunk {
+            } else if !hunk && line.starts_with("Binary files ") && line.ends_with(" differ") {
+                binary = true;
+            } else if !hunk && line.starts_with("index ") {
+                let (a, b) = line.split_whitespace().nth(1)?.split_once("..")?;
+                if ![a, b].iter().all(|v| {
+                    (7..=40).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_hexdigit())
+                }) {
+                    return None;
+                }
+                oids = Some((a.to_owned(), b.to_owned()));
             } else if !hunk
                 && [
                     "old mode ",
@@ -100,6 +118,11 @@ pub(crate) fn parse(source: Source) -> Option<Vec<File>> {
                 .any(|s| line.starts_with(s))
             {
                 metadata_change = true;
+                if line.starts_with("new file mode ") {
+                    kind = "added";
+                } else if line.starts_with("deleted file mode ") {
+                    kind = "deleted";
+                }
             } else if hunk
                 || ![
                     "index ",
@@ -114,16 +137,23 @@ pub(crate) fn parse(source: Source) -> Option<Vec<File>> {
                 return None;
             }
         }
-        if left != 0 || right != 0 || !(hunk || metadata_change) {
+        if left != 0 || right != 0 || !(hunk || metadata_change || (binary && oids.is_some())) {
             return None;
         }
         totals.0 += added;
         totals.1 += removed;
         files.push(File {
-            path: new.into(),
-            patch: patch.into(),
-            added,
-            removed,
+            diff: DiffFile {
+                old_path: old.into(),
+                new_path: new.into(),
+                change_kind: kind.into(),
+                additions: Some(added as i64),
+                deletions: Some(removed as i64),
+                binary,
+                too_large: false,
+                patch: Some(patch.into()),
+            },
+            oids,
         });
     }
     (totals == (source.added, source.removed)).then_some(files)

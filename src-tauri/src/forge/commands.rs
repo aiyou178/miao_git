@@ -25,6 +25,12 @@ pub enum ReviewOperation {
     WebLoginStart {
         connection_id: String,
     },
+    GithubWebsiteResource {
+        connection_id: String,
+        page_id: String,
+        version: String,
+        request: crate::gitlab::web_patch::Resource,
+    },
     GithubWebsitePatch {
         connection_id: String,
         page_id: String,
@@ -499,6 +505,21 @@ pub async fn review_invoke(
     use ReviewOperation::*;
     let forge = &state.forge;
     match &input {
+        GithubWebsiteResource {
+            connection_id,
+            page_id,
+            version,
+            request,
+        } => {
+            return crate::gitlab::web_patch::resource(
+                &state.gitlab,
+                connection_id,
+                page_id,
+                version,
+                request,
+            )
+            .await
+        }
         GithubWebsitePatch {
             connection_id,
             page_id,

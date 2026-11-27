@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { ArrowLeft, ArrowRight, Copy, ExternalLink, Globe, Loader2, Plus, RotateCw, X } from "lucide-react";
 import { ConnectionDialog } from "../features/review/ConnectionDialog";
 import { reviewClient } from "../features/review/client";
-import type { Connection, ReviewLocalDiffRequest, ReviewWebPanelBounds, ReviewWebPanelEvent, WebsitePatchFile } from "../features/review/types";
+import type { Connection, ReviewLocalDiffRequest, ReviewWebPanelBounds, ReviewWebPanelEvent, WebsiteReview } from "../features/review/types";
 import { emptyTabs, persistTabs, restoreTabs, webAddress } from "./browserTabs";
 import { ShellHeader } from "./ShellHeader";
 
@@ -31,7 +31,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, ready, 
   const [error, setError] = useState("");
   const [dialog, setDialog] = useState(false);
   const [routes, setRoutes] = useState<Record<string, ReviewLocalDiffRequest | undefined>>({});
-  const [patchView, setPatchView] = useState<{ page: string; url: string; files: WebsitePatchFile[] } | null>(null);
+  const [patchView, setPatchView] = useState<{ page: string; url: string; review: WebsiteReview } | null>(null);
   const observed = useRef({ page: "", url: "" });
   const bypass = useRef(new Map<string, string>());
   const patch = patchView?.page === page && patchView.url === tab.initialUrl ? patchView : null;
@@ -165,9 +165,9 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, ready, 
         const location = observed.current;
         if (location.page === page && location !== attempted && bypass.current.get(page) !== location.url && location.url.startsWith("https://github.com/")) {
           attempted = location;
-          void reviewClient.websitePatch(ownerId, page, location.url).then(files => {
-            if (files?.length && !stopped && current.current.active && !current.current.route && current.current.page === page && observed.current === location && !pending.current && !bypass.current.has(page)) {
-              setPatchView({ page, url: location.url, files });
+          void reviewClient.websitePatch(ownerId, page, location.url).then(review => {
+            if (review && !stopped && current.current.active && !current.current.route && current.current.page === page && observed.current === location && !pending.current && !bypass.current.has(page)) {
+              setPatchView({ page, url: location.url, review });
             }
           }).catch(() => {}); // The original website stays available on failure.
         }
@@ -196,14 +196,13 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, ready, 
   useEffect(() => {
     if (!active || dialog || !ownerId) return;
     const keydown = (event: KeyboardEvent) => {
-      if (!event.metaKey && !event.ctrlKey || event.altKey || event.shiftKey) return;
+      if (event.defaultPrevented || !event.metaKey && !event.ctrlKey || event.altKey || event.shiftKey) return;
       if (/^[1-9]$/.test(event.key)) {
         const next = current.current.tabs.pages[Number(event.key) - 1];
         if (next) { event.preventDefault(); select(next.id); }
       } else if (!current.current.route && event.key.toLowerCase() === "r") {
         event.preventDefault();
-        if (current.current.patch) navigate(current.current.patch.url);
-        else void reviewClient.reloadReviewWebPanel(ownerId, current.current.page).catch(report);
+        if (!current.current.patch) void reviewClient.reloadReviewWebPanel(ownerId, current.current.page).catch(report);
       }
     };
     window.addEventListener("keydown", keydown);
@@ -252,7 +251,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, ready, 
       <section ref={content} className="relative min-h-0 min-w-0 flex-1" aria-label="Website workspace">
         {!owner && ready && <div className="grid h-full place-items-center"><button className="primary-button" onClick={() => setDialog(true)}>Add connection</button></div>}
         {catalogError && !owner && <button className="secondary-button" onClick={() => void onRefresh().catch(report)}>Retry</button>}
-        {patch && !route && <Suspense fallback={<Loader2 className="animate-spin"/>}><WebsitePatch files={patch.files}/></Suspense>}
+        {active && patch && !route && <Suspense fallback={<Loader2 className="animate-spin"/>}><WebsitePatch key={patch.review.diff.selection.versionId} review={patch.review} pageId={page} onExit={exit} onWebsite={target => navigate(target, true)} /></Suspense>}
         {route && routeSite && <Suspense fallback={<Loader2 className="animate-spin" />}>{route.commit ? <CommitPanel key={route.requestId} request={route} onExit={exit} onRouteHandled={result} /> :
           <ReviewPanel key={route.requestId} preferredConnection={connections.find(item => item.id === route.connectionId) ?? routeSite} routeRequest={route} webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0 }} onOpenWebUrl={openLink} onRouteHandled={result} onExitLocalDiff={exit} />}</Suspense>}
       </section>
