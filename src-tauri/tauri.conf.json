@@ -45,6 +45,15 @@
     ],
     "copyright": "Aipal and MiaoGit contributors",
     "category": "DeveloperTool",
-    "shortDescription": "GitLab browser and local Git review"
+    "shortDescription": "Native GitLab and GitHub code review"
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": [
+          "miaogit"
+        ]
+      }
+    }
   }
 }

@@ -1,0 +1,106 @@
+use super::*;
+use crate::db::Database;
+use crate::test_support::{auth, connection};
+fn git(path: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(path)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().into()
+}
+#[tokio::test]
+async fn common_engine_handles_markdown_renames_deletions_images_and_cached_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--initial-branch=main"]);
+    std::fs::write(source.join("guide.md"), "# Guide\n\nBefore\n").unwrap();
+    std::fs::write(source.join("gone.txt"), "gone\n").unwrap();
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-m", "before"]);
+    let before = git(&source, &["rev-parse", "HEAD"]);
+    std::fs::rename(source.join("guide.md"), source.join("README.md")).unwrap();
+    std::fs::write(source.join("README.md"), "# Guide\n\nAfter\n").unwrap();
+    std::fs::remove_file(source.join("gone.txt")).unwrap();
+    std::fs::write(source.join("image.png"), STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7ZrWsAAAAASUVORK5CYII=").unwrap()).unwrap();
+    git(&source, &["add", "-A"]);
+    git(&source, &["commit", "-m", "after"]);
+    let after = git(&source, &["rev-parse", "HEAD"]);
+    let db = Database::in_memory().unwrap();
+    let (secrets, oauth) = auth(&db, "site");
+    let engine = GitEngine::new(dir.path().join("cache"), secrets, oauth);
+    let connection = connection("site", ForgeKind::Github, "https://github.com");
+    let cache = engine.path(&connection, "owner/repo");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    git(
+        dir.path(),
+        &[
+            "clone",
+            "--bare",
+            source.to_str().unwrap(),
+            cache.to_str().unwrap(),
+        ],
+    );
+    let refs = DiffRefs {
+        base_sha: before.clone(),
+        start_sha: before,
+        head_sha: after,
+    };
+    let files = engine.files(&cache, &refs, false).await.unwrap();
+    assert!(files
+        .iter()
+        .any(|f| f.new_path == "gone.txt" && f.change_kind == "deleted"));
+    assert!(files.iter().any(|f| f.new_path == "image.png" && f.binary));
+    let patch = engine
+        .patch(&cache, &refs, "guide.md", "README.md", Some(3), false)
+        .await
+        .unwrap();
+    assert!(patch.contains("After"));
+    let md = engine
+        .markdown(&cache, &refs, "guide.md", "README.md")
+        .await
+        .unwrap();
+    assert!(md.blocks.iter().any(|b| b.source.contains("Before")));
+    assert!(md.blocks.iter().any(|b| b.source.contains("After")));
+    assert_eq!(
+        engine
+            .image(&cache, &refs, "image.png", "new")
+            .await
+            .unwrap()
+            .media_type,
+        "image/png"
+    );
+    let count = std::fs::read_dir(cache.join("miaogit-diffs-v1"))
+        .unwrap()
+        .count();
+    let restarted = engine.clone();
+    assert_eq!(restarted.files(&cache, &refs, false).await.unwrap(), files);
+    assert_eq!(
+        std::fs::read_dir(cache.join("miaogit-diffs-v1"))
+            .unwrap()
+            .count(),
+        count
+    );
+}
+#[test]
+fn path_and_sha_validation_rejects_option_injection_and_traversal() {
+    for path in ["../secret", "/etc/passwd", "a\\b", ""] {
+        assert!(validate_path(path).is_err());
+    }
+    for sha in ["--help", "abcd", ""] {
+        assert!(validate_sha(sha).is_err());
+    }
+    assert!(validate_sha(&"a".repeat(40)).is_ok());
+}

@@ -35,19 +35,7 @@ impl SecretStore for KeyringSecretStore {
 }
 
 #[cfg(test)]
-#[derive(Default)]
-pub struct MemorySecretStore(parking_lot::Mutex<std::collections::HashMap<String, String>>);
+#[path = "test/support/secrets.rs"]
+mod test_support;
 #[cfg(test)]
-impl SecretStore for MemorySecretStore {
-    fn get(&self, account: &str) -> AppResult<Option<Zeroizing<String>>> {
-        Ok(self.0.lock().get(account).cloned().map(Zeroizing::new))
-    }
-    fn set(&self, account: &str, secret: &str) -> AppResult<()> {
-        self.0.lock().insert(account.into(), secret.into());
-        Ok(())
-    }
-    fn delete(&self, account: &str) -> AppResult<()> {
-        self.0.lock().remove(account);
-        Ok(())
-    }
-}
+pub(crate) use test_support::MemorySecretStore;

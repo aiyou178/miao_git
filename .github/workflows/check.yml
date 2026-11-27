@@ -27,7 +27,10 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - run: npm run check:layout
+      - run: npm run typecheck:test
       - run: npm run build
+      - run: npm run check:package
       - run: npm test
 
   native:
@@ -63,3 +66,5 @@ jobs:
       - run: npm run build
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
       - run: npm run test:backend -- --locked
+      - run: npm exec -- tauri build --target ${{ matrix.target }} --bundles app --ci
+      - run: node scripts/check-package.mjs dist "src-tauri/target/${{ matrix.target }}/release/bundle/macos/MiaoGit.app"

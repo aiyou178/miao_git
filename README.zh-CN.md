@@ -6,14 +6,32 @@
 
 ## 产品功能
 
-喵叽（MiaoGit）是一款用于浏览 GitLab 和本地代码审查的桌面应用。
+喵叽（MiaoGit）是一款用于在本地审查 GitLab 与 GitHub 代码的桌面应用。
 
-- 浏览 GitLab.com 和自建 GitLab，支持多个连接与标签页恢复。
-- 在本地审查合并请求和提交，支持并排／统一 Diff、语法高亮、文件树、搜索和上下文展开。
-- 发表代码评论、回复讨论、@ 用户和添加附件。
-- 批准审查，管理合并请求和流水线。
-- 通过内置浏览器登录，或使用保存在系统凭据库中的访问令牌。
+- 连接 GitHub.com、GitLab.com 和自托管 GitLab 实例，支持多个账号。
+- 在本地审查 PR、合并请求和提交，支持并排／统一 Diff、语法高亮、文件树、搜索和上下文展开。
+- 在渲染后的 Markdown 中比较改动、评论变更区块，或缩放、平移 Mermaid 图表。
+- 刷新审查时检查远端版本；版本未变则复用本地 Diff，保留阅读位置。
+- 发表代码评论、回复讨论、@ 用户，支持 GitLab 附件。
+- 提交审查，管理合并请求、流水线和 GitHub Actions。
+- 通过系统浏览器为原生审查授权（OAuth），凭据保存在系统凭据库中。
 - 支持跟随系统、浅色和深色主题，以及键盘导航。
+
+喵叽保留两种工作区：网页标签用于真实的 GitLab/GitHub 网站，聚合审查用于跨站点的原生审查数据、操作和通知。进入支持的 Changes/Files changed 路由时可以打开共享本地 Diff，并返回原来的网页标签。
+
+在 macOS 上，登录 GitHub 网页标签后即可使用与 GitLab 相同的本地 Diff 工作区：浏览文件树、搜索、展开上下文、比较渲染后的 Markdown、标记已读，也可选中行范围跳转到 GitHub 评论。若无法取得完整差异，标签会保留在 GitHub 的 Files changed 页面；原生审查操作仍使用 OAuth。
+
+## 参与开发
+
+请先安装 Node.js 和 Rust，然后运行：
+
+```sh
+npm ci
+npm run build
+npm test
+npm run test:backend
+npm run tauri:dev
+```
 
 ## 许可证
 

@@ -6,14 +6,32 @@
 
 ## Features
 
-MiaoGit (喵叽) is a desktop app for browsing GitLab and reviewing code locally.
+MiaoGit (喵叽) is a desktop app for reviewing GitLab and GitHub code locally.
 
-- Browse GitLab.com and self-hosted instances across multiple connections and persistent tabs.
-- Review merge requests and commits with split or unified diffs, syntax highlighting, a file tree, search and expandable context.
-- Comment on code, reply to discussions, mention users and attach files.
-- Approve reviews and manage merge requests and pipelines.
-- Sign in through the embedded browser or use an access token stored in the OS credential store.
+- Connect to GitHub.com, GitLab.com and self-hosted GitLab instances.
+- Review pull requests, merge requests and commits with split or unified diffs, syntax highlighting, a file tree, search and expandable context.
+- Review rendered Markdown changes, comment on changed blocks and zoom or pan Mermaid diagrams.
+- Refresh a review to check the remote revision. If it is unchanged, reuse the cached diff and keep your place.
+- Comment on code, reply to discussions, mention users and add GitLab attachments.
+- Submit reviews and manage requests, pipelines and GitHub Actions.
+- Authorize native review through your system browser with OAuth; credentials stay in the OS credential store.
 - Choose system, light or dark appearance and navigate with the keyboard.
+
+MiaoGit keeps two workspaces: Web tabs for the real GitLab/GitHub websites and Aggregated reviews for cross-site native review data, actions and notifications. Supported Changes/Files changed routes can open the shared local diff and return to the originating tab.
+
+On macOS, signing in to the GitHub tab is enough to use the same local diff workspace as GitLab: browse the file tree, search, expand context, compare rendered Markdown and mark files viewed. Select a line range to comment on GitHub. If GitHub cannot provide the full comparison, the tab stays on Files changed. Native review actions still use OAuth.
+
+## Contributing
+
+Install Node.js and Rust, then run:
+
+```sh
+npm ci
+npm run build
+npm test
+npm run test:backend
+npm run tauri:dev
+```
 
 ## License
 

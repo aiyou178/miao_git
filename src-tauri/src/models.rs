@@ -3,7 +3,7 @@ use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabConnectionDto {
+pub struct Connection {
     pub id: String,
     pub display_name: String,
     pub base_url: String,
@@ -23,7 +23,7 @@ pub struct GitLabConnectionDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabConnectionInput {
+pub struct ConnectionInput {
     pub id: Option<String>,
     pub display_name: String,
     pub base_url: String,
@@ -35,7 +35,7 @@ pub struct GitLabConnectionInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabWebPanelBoundsDto {
+pub struct ReviewWebPanelBounds {
     pub x: f64,
     pub y: f64,
     pub width: f64,
@@ -44,7 +44,7 @@ pub struct GitLabWebPanelBoundsDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabLocalDiffRequestDto {
+pub struct ReviewLocalDiffRequest {
     pub request_id: String,
     pub connection_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,11 +52,13 @@ pub struct GitLabLocalDiffRequestDto {
     pub page_id: String,
     pub url: String,
     pub version_id: Option<String>,
+    pub commit: bool,
+    pub committed_navigation: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabWebPageOpenRequestDto {
+pub struct ReviewWebPageOpenRequest {
     pub request_id: String,
     pub connection_id: String,
     pub source_page_id: String,
@@ -65,7 +67,7 @@ pub struct GitLabWebPageOpenRequestDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabWebPageShortcutRequestDto {
+pub struct ReviewWebPageShortcutRequest {
     pub connection_id: String,
     pub source_page_id: String,
     pub shortcut_number: u8,
@@ -73,7 +75,7 @@ pub struct GitLabWebPageShortcutRequestDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabTestResultDto {
+pub struct ReviewTestResult {
     pub ok: bool,
     pub username: Option<String>,
     pub server_version: Option<String>,
@@ -82,7 +84,7 @@ pub struct GitLabTestResultDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabDiffRefsDto {
+pub struct DiffRefs {
     pub base_sha: String,
     pub start_sha: String,
     pub head_sha: String,
@@ -90,7 +92,7 @@ pub struct GitLabDiffRefsDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabCommitDto {
+pub struct ReviewCommit {
     pub id: String,
     pub short_id: String,
     pub parent_ids: Vec<String>,
@@ -105,9 +107,9 @@ pub struct GitLabCommitDto {
     pub web_url: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabDiffSelectionDto {
+pub struct ReviewDiffSelection {
     pub mode: String,
     pub commit_sha: Option<String>,
     pub version_id: Option<String>,
@@ -117,16 +119,16 @@ pub struct GitLabDiffSelectionDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabCommitDiffDto {
+pub struct ReviewCommitDiff {
     pub project_id: String,
     pub project_path: String,
-    pub commit: GitLabCommitDto,
-    pub diff: GitLabDiffDto,
+    pub commit: ReviewCommit,
+    pub diff: DiffSnapshot,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabMergeRequestQueryDto {
+pub struct ReviewMergeRequestQuery {
     pub state: Option<String>,
     pub draft: Option<bool>,
     pub scope: Option<String>,
@@ -148,9 +150,9 @@ pub struct GitLabMergeRequestQueryDto {
     pub per_page: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabPageInfoDto {
+pub struct ReviewPageInfo {
     pub page: u32,
     pub per_page: u32,
     pub total: Option<u64>,
@@ -161,16 +163,16 @@ pub struct GitLabPageInfoDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabMergeRequestPageDto {
-    pub items: Vec<GitLabMergeRequestDto>,
-    pub page_info: GitLabPageInfoDto,
+pub struct ReviewMergeRequestPage {
+    pub items: Vec<ReviewRequest>,
+    pub page_info: ReviewPageInfo,
     pub freshness: String,
     pub synced_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabDiffVersionSummaryDto {
+pub struct ReviewDiffVersionSummary {
     pub id: String,
     pub base_commit_sha: String,
     pub start_commit_sha: String,
@@ -183,9 +185,9 @@ pub struct GitLabDiffVersionSummaryDto {
     pub current: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabMergeRequestDto {
+pub struct ReviewRequest {
     pub connection_id: String,
     pub project_id: String,
     pub project_path: String,
@@ -198,8 +200,8 @@ pub struct GitLabMergeRequestDto {
     pub source_branch: String,
     pub target_branch: String,
     pub author: Value,
-    pub assignees: Vec<GitLabUserDto>,
-    pub participants: Vec<GitLabUserDto>,
+    pub assignees: Vec<ReviewUser>,
+    pub participants: Vec<ReviewUser>,
     pub reviewers: Value,
     pub labels: Value,
     pub pipeline: Option<Value>,
@@ -236,16 +238,16 @@ pub struct GitLabMergeRequestDto {
     pub auto_merge_enabled: bool,
     pub user_notes_count: i64,
     pub web_url: String,
-    pub diff_refs: Option<GitLabDiffRefsDto>,
+    pub diff_refs: Option<DiffRefs>,
     pub created_at: String,
     pub updated_at: String,
     pub unread: bool,
     pub watched: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabUserDto {
+pub struct ReviewUser {
     pub id: String,
     pub name: String,
     pub username: String,
@@ -256,7 +258,7 @@ pub struct GitLabUserDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabLabelDto {
+pub struct ReviewLabel {
     pub id: String,
     pub name: String,
     pub color: String,
@@ -266,7 +268,7 @@ pub struct GitLabLabelDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabMilestoneDto {
+pub struct ReviewMilestone {
     pub id: String,
     pub iid: Option<String>,
     pub title: String,
@@ -278,7 +280,7 @@ pub struct GitLabMilestoneDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabDiffFileDto {
+pub struct DiffFile {
     pub old_path: String,
     pub new_path: String,
     pub change_kind: String,
@@ -291,18 +293,18 @@ pub struct GitLabDiffFileDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabDiffDto {
+pub struct DiffSnapshot {
     pub source: String,
     pub completeness: String,
-    pub refs: GitLabDiffRefsDto,
-    pub files: Vec<GitLabDiffFileDto>,
-    pub selection: GitLabDiffSelectionDto,
+    pub refs: DiffRefs,
+    pub files: Vec<DiffFile>,
+    pub selection: ReviewDiffSelection,
     pub commentable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabDiffBlobDto {
+pub struct ReviewDiffBlob {
     pub side: String,
     pub path: String,
     pub media_type: String,
@@ -312,7 +314,7 @@ pub struct GitLabDiffBlobDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabDiffLinePointDto {
+pub struct DiffLinePoint {
     pub side: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub old_line: Option<u32>,
@@ -322,31 +324,31 @@ pub struct GitLabDiffLinePointDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabMarkdownRangeDto {
+pub struct MarkdownRange {
     pub start_line: u32,
     pub end_line: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabMarkdownBlockDto {
+pub struct MarkdownBlock {
     pub kind: String,
     pub side: String,
     pub source: String,
-    pub old_range: Option<GitLabMarkdownRangeDto>,
-    pub new_range: Option<GitLabMarkdownRangeDto>,
-    pub anchor: Option<GitLabDiffLinePointDto>,
+    pub old_range: Option<MarkdownRange>,
+    pub new_range: Option<MarkdownRange>,
+    pub anchor: Option<DiffLinePoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabMarkdownDiffDto {
-    pub blocks: Vec<GitLabMarkdownBlockDto>,
+pub struct MarkdownDiff {
+    pub blocks: Vec<MarkdownBlock>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabReferenceSuggestionDto {
+pub struct ReviewReferenceSuggestion {
     pub kind: String,
     pub iid: String,
     pub title: String,
@@ -356,14 +358,14 @@ pub struct GitLabReferenceSuggestionDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabTodoStateDto {
+pub struct ReviewTodoState {
     pub pending: bool,
     pub todo_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabDiscussionDto {
+pub struct ReviewThread {
     pub id: String,
     pub individual_note: bool,
     pub notes: Value,
@@ -371,7 +373,7 @@ pub struct GitLabDiscussionDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabAwardEmojiDto {
+pub struct ReviewAwardEmoji {
     pub id: String,
     pub name: String,
     pub user: Value,
@@ -379,7 +381,7 @@ pub struct GitLabAwardEmojiDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabApprovalUserDto {
+pub struct ReviewApprovalUser {
     pub id: String,
     pub name: String,
     pub username: String,
@@ -387,21 +389,21 @@ pub struct GitLabApprovalUserDto {
     pub approved_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabApprovalStateDto {
+pub struct ReviewApprovalState {
     pub approved: bool,
     pub user_has_approved: bool,
     pub approvals_required: i64,
     pub approvals_left: i64,
-    pub approved_by: Vec<GitLabApprovalUserDto>,
+    pub approved_by: Vec<ReviewApprovalUser>,
     pub rules_supported: bool,
     pub rules: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabApprovalRuleInputDto {
+pub struct ReviewApprovalRuleInput {
     pub connection_id: String,
     pub project_id: String,
     pub merge_request_iid: String,
@@ -417,7 +419,7 @@ pub struct GitLabApprovalRuleInputDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabPipelineDto {
+pub struct CiRun {
     pub id: String,
     pub iid: Option<String>,
     pub project_id: Option<String>,
@@ -436,15 +438,15 @@ pub struct GitLabPipelineDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabPipelineReportDto {
-    pub pipeline: GitLabPipelineDto,
+pub struct ReviewPipelineReport {
+    pub pipeline: CiRun,
     pub test_report_supported: bool,
     pub test_report_summary: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabJobDto {
+pub struct ReviewJob {
     pub id: String,
     pub name: String,
     pub stage: String,
@@ -462,21 +464,23 @@ pub struct GitLabJobDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabPipelinePageDto {
-    pub items: Vec<GitLabPipelineDto>,
-    pub page_info: GitLabPageInfoDto,
+pub struct ReviewPipelinePage {
+    pub items: Vec<CiRun>,
+    pub page_info: ReviewPageInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabJobPageDto {
-    pub items: Vec<GitLabJobDto>,
-    pub page_info: GitLabPageInfoDto,
+pub struct ReviewJobPage {
+    pub items: Vec<ReviewJob>,
+    pub page_info: ReviewPageInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabCommentInput {
+pub struct ReviewCommentInput {
+    #[serde(default)]
+    pub anchor: Option<crate::forge::types::DiffAnchor>,
     pub connection_id: String,
     pub project_id: String,
     pub merge_request_iid: String,
@@ -489,7 +493,7 @@ pub struct GitLabCommentInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabNoteUpdateInput {
+pub struct ReviewNoteUpdateInput {
     pub connection_id: String,
     pub project_id: String,
     pub merge_request_iid: String,
@@ -500,7 +504,7 @@ pub struct GitLabNoteUpdateInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabOutboxItemDto {
+pub struct ReviewOutboxItem {
     pub id: String,
     pub connection_id: String,
     pub project_id: String,
@@ -517,9 +521,11 @@ pub struct GitLabOutboxItemDto {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabMergeRequestOperationInput {
+pub struct ReviewMergeRequestOperationInput {
+    pub expected_head_sha: Option<String>,
+    pub merge_method: Option<String>,
     pub connection_id: String,
     pub project_id: String,
     pub merge_request_iid: String,
@@ -534,7 +540,7 @@ pub struct GitLabMergeRequestOperationInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabAssignmentInput {
+pub struct ReviewAssignmentInput {
     pub connection_id: String,
     pub project_id: String,
     pub merge_request_iid: String,
@@ -544,7 +550,7 @@ pub struct GitLabAssignmentInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabMergeRequestUpdateInput {
+pub struct ReviewMergeRequestUpdateInput {
     pub connection_id: String,
     pub project_id: String,
     pub merge_request_iid: String,
@@ -566,7 +572,7 @@ pub struct GitLabMergeRequestUpdateInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabMergeRequestCreateInput {
+pub struct ReviewMergeRequestCreateInput {
     pub connection_id: String,
     pub project_id: String,
     pub source_branch: String,
@@ -584,7 +590,7 @@ pub struct GitLabMergeRequestCreateInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabCiActionInput {
+pub struct ReviewCiActionInput {
     pub connection_id: String,
     pub project_id: String,
     pub target_id: String,
@@ -593,7 +599,7 @@ pub struct GitLabCiActionInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabTimeStatsDto {
+pub struct ReviewTimeStats {
     #[serde(alias = "time_estimate")]
     pub time_estimate: i64,
     #[serde(alias = "total_time_spent")]
@@ -606,7 +612,7 @@ pub struct GitLabTimeStatsDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabTimeTrackingInput {
+pub struct ReviewTimeTrackingInput {
     pub connection_id: String,
     pub project_id: String,
     pub merge_request_iid: String,
@@ -617,7 +623,7 @@ pub struct GitLabTimeTrackingInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabRelationshipSummaryDto {
+pub struct ReviewRelationshipSummary {
     pub blocks: Value,
     pub blockees: Value,
     pub closes_issues: Value,
@@ -626,7 +632,7 @@ pub struct GitLabRelationshipSummaryDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabDeploymentSummaryDto {
+pub struct ReviewDeploymentSummary {
     pub deployments: Value,
     pub environments: Value,
     pub unavailable: Vec<String>,
@@ -634,7 +640,7 @@ pub struct GitLabDeploymentSummaryDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabCommitRevertInput {
+pub struct ReviewCommitRevertInput {
     pub connection_id: String,
     pub project_id: String,
     pub commit_sha: String,
@@ -644,7 +650,7 @@ pub struct GitLabCommitRevertInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabProjectDto {
+pub struct ReviewProject {
     pub id: String,
     pub name: String,
     pub path_with_namespace: String,
@@ -657,7 +663,7 @@ pub struct GitLabProjectDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabBranchDto {
+pub struct ReviewBranch {
     pub name: String,
     pub merged: bool,
     pub protected: bool,
@@ -669,21 +675,21 @@ pub struct GitLabBranchDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabProjectPageDto {
-    pub items: Vec<GitLabProjectDto>,
-    pub page_info: GitLabPageInfoDto,
+pub struct ReviewProjectPage {
+    pub items: Vec<ReviewProject>,
+    pub page_info: ReviewPageInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabBranchPageDto {
-    pub items: Vec<GitLabBranchDto>,
-    pub page_info: GitLabPageInfoDto,
+pub struct ReviewBranchPage {
+    pub items: Vec<ReviewBranch>,
+    pub page_info: ReviewPageInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabPipelineCreateInput {
+pub struct ReviewPipelineCreateInput {
     pub connection_id: String,
     pub project_id: String,
     pub r#ref: String,
@@ -693,7 +699,7 @@ pub struct GitLabPipelineCreateInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabArtifactDownloadInput {
+pub struct ReviewArtifactDownloadInput {
     pub connection_id: String,
     pub project_id: String,
     pub job_id: String,
@@ -702,7 +708,7 @@ pub struct GitLabArtifactDownloadInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabAttachmentUploadInput {
+pub struct ReviewAttachmentUploadInput {
     pub connection_id: String,
     pub project_id: String,
     pub source_path: String,
@@ -710,7 +716,7 @@ pub struct GitLabAttachmentUploadInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabAttachmentDto {
+pub struct ReviewAttachment {
     pub alt: String,
     pub url: String,
     pub full_path: Option<String>,
@@ -719,7 +725,7 @@ pub struct GitLabAttachmentDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabWatchRuleDto {
+pub struct ReviewWatchRule {
     pub id: String,
     pub connection_id: String,
     pub scope_kind: String,
@@ -733,7 +739,7 @@ pub struct GitLabWatchRuleDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabNotificationPreferencesDto {
+pub struct ReviewNotificationPreferences {
     pub native_enabled: bool,
     pub show_private_details: bool,
     pub suppress_while_focused: bool,
@@ -742,7 +748,7 @@ pub struct GitLabNotificationPreferencesDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GitLabPollEventDto {
+pub struct ReviewPollEvent {
     pub event_kind: String,
-    pub merge_request: GitLabMergeRequestDto,
+    pub merge_request: ReviewRequest,
 }

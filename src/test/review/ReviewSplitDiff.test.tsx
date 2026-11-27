@@ -1,0 +1,374 @@
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { useRef } from 'react';
+
+import { ReviewSplitDiff, parseUnifiedDiff } from "../../features/review/ReviewSplitDiff";
+
+describe("ReviewSplitDiff", () => {
+  it("highlights every visible match and distinguishes the active occurrence", () => {
+    render(
+      <ReviewSplitDiff
+        path="example.txt"
+        patch={'@@ -1 +1 @@\n-old\n+find me and find me'}
+        findQuery="find me"
+        findMatch={{
+          id: "example:new:1:12",
+          fileKey: "example.txt\u0000example.txt",
+          oldPath: "example.txt",
+          newPath: "example.txt",
+          side: "new",
+          row: 1,
+          line: 1,
+          start: 12,
+          length: 7,
+        }}
+      />,
+    );
+    const matches = screen.getAllByText("find me");
+    expect(matches).toHaveLength(2);
+    expect(matches[0]).not.toHaveClass("is-current");
+    expect(matches[1]).toHaveClass("is-current");
+    expect(matches[1]).toHaveAttribute("data-diff-find-current", "true");
+  });
+
+  it('keeps offscreen shared diffs dormant until they approach the viewport', () => {
+    let notify: IntersectionObserverCallback | undefined;
+    const OriginalObserver = globalThis.IntersectionObserver;
+    globalThis.IntersectionObserver = class {
+      readonly root = null;
+      readonly rootMargin = '';
+      readonly thresholds = [];
+      constructor(callback: IntersectionObserverCallback) { notify = callback; }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      takeRecords() { return []; }
+    } as unknown as typeof IntersectionObserver;
+    try {
+      const patch = '@@ -1,2000 +1,2000 @@\n' + Array.from({ length: 2000 }, (_, index) => ` line ${index + 1}`).join('\n');
+      function SharedScroll() {
+        const root = useRef<HTMLDivElement>(null);
+        return <div ref={root} data-testid="shared-scroll"><ReviewSplitDiff path="large.txt" patch={patch} scrollRoot={root} onSelectLine={() => undefined} /></div>;
+      }
+      render(<SharedScroll />);
+      expect(screen.queryByRole('button', { name: 'Comment on new line 1' })).not.toBeInTheDocument();
+      act(() => notify?.([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver));
+      expect(screen.getByRole('button', { name: 'Comment on new line 1' })).toBeInTheDocument();
+      act(() => notify?.([{ isIntersecting: false } as IntersectionObserverEntry], {} as IntersectionObserver));
+      expect(screen.queryByRole('button', { name: 'Comment on new line 1' })).not.toBeInTheDocument();
+    } finally { globalThis.IntersectionObserver = OriginalObserver; }
+  });
+
+  it('refreshes visible rows when a preceding lazy file grows without scrolling', () => {
+    const observers: { update: () => void; targets: Element[] }[] = [];
+    const OriginalObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      record: { update: () => void; targets: Element[] };
+      constructor(update: () => void) { this.record = { update, targets: [] }; observers.push(this.record); }
+      observe(target: Element) { this.record.targets.push(target); }
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    try {
+      const patch = '@@ -1,2000 +1,2000 @@\n' + Array.from({ length: 2000 }, (_, index) => ` line ${index + 1}`).join('\n');
+      function SharedScroll() {
+        const root = useRef<HTMLDivElement>(null);
+        return <div ref={root} data-testid="shared-scroll"><section data-testid="preceding-file" /><section><ReviewSplitDiff path="large.txt" patch={patch} scrollRoot={root} onSelectLine={() => undefined} /></section></div>;
+      }
+      render(<SharedScroll />);
+      const root = screen.getByTestId('shared-scroll');
+      const viewport = screen.getByTestId('gitlab-split-diff-viewport');
+      root.getBoundingClientRect = () => ({ top: 0 } as DOMRect);
+      viewport.getBoundingClientRect = () => ({ top: -24000 } as DOMRect);
+      fireEvent.scroll(root);
+      expect(screen.getByRole('button', { name: 'Comment on new line 1000' })).toBeInTheDocument();
+      fireEvent.scroll(viewport);
+      expect(screen.getByRole('button', { name: 'Comment on new line 1000' })).toBeInTheDocument();
+      viewport.getBoundingClientRect = () => ({ top: 0 } as DOMRect);
+      const observer = observers.find(({ targets }) => targets.includes(screen.getByTestId('preceding-file')));
+      expect(observer).toBeDefined();
+      act(() => observer!.update());
+      expect(screen.getByRole('button', { name: 'Comment on new line 1' })).toBeInTheDocument();
+    } finally { globalThis.ResizeObserver = OriginalObserver; }
+  });
+  it('virtualizes rows using the shared file-list scroll container', () => {
+    const patch = '@@ -1,2000 +1,2000 @@\n' + Array.from({ length: 2000 }, (_, index) => ` line ${index + 1}`).join('\n');
+    function SharedScroll() {
+      const root = useRef<HTMLDivElement>(null);
+      return <div ref={root} data-testid="shared-scroll"><ReviewSplitDiff path="large.txt" patch={patch} scrollRoot={root} onSelectLine={() => undefined} /></div>;
+    }
+    render(<SharedScroll />);
+    const root = screen.getByTestId('shared-scroll');
+    const viewport = screen.getByTestId('gitlab-split-diff-viewport');
+    expect(viewport).not.toHaveClass('overflow-y-auto');
+    expect(screen.queryByRole('button', { name: 'Comment on new line 1000' })).not.toBeInTheDocument();
+    root.getBoundingClientRect = () => ({ top: 0, bottom: 480 } as DOMRect);
+    viewport.getBoundingClientRect = () => ({ top: -24000 } as DOMRect);
+    fireEvent.scroll(root);
+    expect(screen.getByRole('button', { name: 'Comment on new line 1000' })).toBeInTheDocument();
+    viewport.getBoundingClientRect = () => ({ top: 0 } as DOMRect);
+    fireEvent.scroll(root);
+    expect(screen.getByRole('button', { name: 'Comment on new line 1' })).toBeInTheDocument();
+  });
+  it("keeps header-like source lines inside hunks and ignores the trailing delimiter", () => {
+    const rows = parseUnifiedDiff("--- a/a\n+++ b/a\n@@ -1 +1 @@\n--- old\n+++ new\n");
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({oldLine: 1, newLine: 1, oldText: "-- old", newText: "++ new"});
+  });
+  it("aligns removal and addition blocks into side-by-side rows", () => {
+    const rows = parseUnifiedDiff(
+      "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -9,3 +9,4 @@\n keep\n-old name\n-old value\n+new name\n+new value\n+extra\n tail",
+    );
+
+    expect(
+      rows.map((row) => [
+        row.kind,
+        row.oldLine,
+        row.newLine,
+        row.oldText,
+        row.newText,
+      ]),
+    ).toEqual([
+      ["hunk", null, null, "", ""],
+      ["line", 9, 9, "keep", "keep"],
+      ["line", 10, 10, "old name", "new name"],
+      ["line", 11, 11, "old value", "new value"],
+      ["line", null, 12, "", "extra"],
+      ["line", 12, 13, "tail", "tail"],
+    ]);
+  });
+
+  it("makes new-side line numbers directly selectable for inline comments", async () => {
+    const selected: unknown[] = [];
+    render(
+      <ReviewSplitDiff
+        path="src/example.py"
+        patch={"@@ -1 +1 @@\n-old_value = 1\n+new_value = 2"}
+        onSelectLine={(point) => selected.push(point)}
+      />,
+    );
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Comment on new line 1" }),
+    );
+    expect(selected).toEqual([{ side: "new", newLine: 1 }]);
+    expect(screen.getByText("new_value")).toBeVisible();
+  });
+
+  it("lets users select and copy code without opening an inline comment", async () => {
+    const selectLine = vi.fn();
+    render(
+      <ReviewSplitDiff
+        path="notes.txt"
+        patch={"@@ -1 +1 @@\n-old copy value\n+new copy value"}
+        onSelectLine={selectLine}
+      />,
+    );
+
+    const code = document.querySelector(
+      '[data-diff-side="new"][title="new copy value"]',
+    );
+    expect(code).toBeInstanceOf(HTMLSpanElement);
+    expect(code).toHaveClass("gitlab-diff-code");
+    await userEvent.click(code!);
+    expect(selectLine).not.toHaveBeenCalled();
+
+    const range = document.createRange();
+    range.selectNodeContents(code!);
+    window.getSelection()?.removeAllRanges();
+    window.getSelection()?.addRange(range);
+    expect(window.getSelection()?.toString()).toContain("new copy value");
+  });
+
+  it("retains both coordinates when selecting an unchanged context line", async () => {
+    const selected: unknown[] = [];
+    render(
+      <ReviewSplitDiff
+        path="src/example.py"
+        patch={"@@ -37,2 +33,2 @@\n unchanged\n-old value\n+new value"}
+        onSelectLine={(point) => selected.push(point)}
+      />,
+    );
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Comment on new line 33" }),
+    );
+    expect(selected).toEqual([{ side: "new", oldLine: 37, newLine: 33 }]);
+  });
+
+  it("selects removed lines and extends a contiguous range with shift-click", async () => {
+    const selected: Array<{ point: unknown; extend: boolean }> = [];
+    render(
+      <ReviewSplitDiff
+        path="src/example.py"
+        patch={"@@ -7,2 +7,2 @@\n-old one\n-old two\n+new one\n+new two"}
+        onSelectLine={(point, extend) => selected.push({ point, extend })}
+      />,
+    );
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Comment on old line 7" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Comment on old line 8" }),
+      { shiftKey: true },
+    );
+    expect(selected).toEqual([
+      { point: { side: "old", oldLine: 7 }, extend: false },
+      { point: { side: "old", oldLine: 8 }, extend: true },
+    ]);
+  });
+
+  it("offers Review-style controls to reveal context around a hunk", async () => {
+    const expand = vi.fn();
+    render(
+      <ReviewSplitDiff
+        path="src/example.py"
+        patch={"@@ -20 +18 @@\n-old\n+new"}
+        canExpandContext
+        onExpandContext={expand}
+      />,
+    );
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Show 20 lines before this hunk" }),
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "Show 20 lines after this hunk" }),
+    );
+    expect(expand).toHaveBeenCalledTimes(2);
+  });
+
+  it("inserts the comment editor directly after the selected virtualized row", () => {
+    render(
+      <ReviewSplitDiff
+        path="src/example.py"
+        patch={"@@ -1 +1 @@\n-old_value = 1\n+new_value = 2"}
+        selection={{
+          start: { side: "new", newLine: 1 },
+          end: { side: "new", newLine: 1 },
+        }}
+        inlineEditor={<div>Inline editor</div>}
+      />,
+    );
+
+    const editor = screen.getByText("Inline editor").parentElement;
+    expect(editor).toHaveStyle({ top: "48px", height: "252px" });
+  });
+
+  it("keeps existing discussion threads anchored below their diff row", () => {
+    render(
+      <ReviewSplitDiff
+        path="src/example.py"
+        patch={"@@ -1 +1 @@\n-old_value = 1\n+new_value = 2"}
+        inlineThreads={[
+          {
+            key: "thread-1",
+            line: 1,
+            side: "new",
+            content: <div>Existing discussion</div>,
+          },
+        ]}
+      />,
+    );
+
+    const thread = screen.getByText("Existing discussion").parentElement;
+    expect(thread).toHaveStyle({ top: "48px", height: "164px" });
+  });
+
+  it("scrolls long old and new code panes independently", () => {
+    const oldLine = `old_result = "${"removed-content-".repeat(30)}"`;
+    const newLine = `new_result = "${"added-content-".repeat(30)}"`;
+    render(
+      <ReviewSplitDiff
+        path="src/example.py"
+        patch={`@@ -1 +1 @@\n-${oldLine}\n+${newLine}`}
+      />,
+    );
+
+    const viewport = screen.getByTestId("gitlab-split-diff-viewport");
+    const canvas = screen.getByTestId("gitlab-split-diff-canvas");
+    const diffRow = canvas.querySelector<HTMLElement>(".gitlab-diff-row");
+    const oldScroller = screen.getByLabelText("Scroll old code horizontally");
+    const newScroller = screen.getByLabelText("Scroll new code horizontally");
+    const oldContent = canvas.querySelector<HTMLElement>(
+      '[data-diff-side="old"] .gitlab-diff-code-content',
+    );
+    const newContent = canvas.querySelector<HTMLElement>(
+      '[data-diff-side="new"] .gitlab-diff-code-content',
+    );
+    expect(viewport).toHaveClass("overflow-x-hidden");
+    expect(Number.parseFloat(canvas.style.width)).toBe(980);
+    expect(diffRow).toHaveStyle({
+      gridTemplateColumns: "44px 446px 44px 446px",
+    });
+    expect(viewport).toHaveTextContent(oldLine);
+    expect(viewport).toHaveTextContent(newLine);
+    expect(Number.parseFloat(oldScroller.firstElementChild?.getAttribute("style")?.match(/width:\s*([\d.]+)px/)?.[1] ?? "0")).toBeGreaterThan(446);
+    expect(Number.parseFloat(newScroller.firstElementChild?.getAttribute("style")?.match(/width:\s*([\d.]+)px/)?.[1] ?? "0")).toBeGreaterThan(446);
+
+    fireEvent.wheel(oldContent!, { deltaX: 160, deltaY: 0 });
+    expect(oldScroller.scrollLeft).toBe(160);
+    expect(oldContent).toHaveStyle({ transform: "translateX(-160px)" });
+    expect(newContent).toHaveStyle({ transform: "translateX(-0px)" });
+
+    fireEvent.wheel(newContent!, {
+      deltaX: 0,
+      deltaY: 220,
+      shiftKey: true,
+    });
+    expect(newScroller.scrollLeft).toBe(220);
+    expect(oldContent).toHaveStyle({ transform: "translateX(-160px)" });
+    expect(newContent).toHaveStyle({ transform: "translateX(-220px)" });
+  });
+
+  it("starts each selected file at its first line and left edge", () => {
+    const { rerender } = render(
+      <ReviewSplitDiff
+        path="src/first.py"
+        patch={"@@ -1 +1 @@\n-old\n+first"}
+        onSelectLine={() => undefined}
+      />,
+    );
+    const viewport = screen.getByTestId("gitlab-split-diff-viewport");
+    viewport.scrollTop = 480;
+    viewport.scrollLeft = 320;
+
+    rerender(
+      <ReviewSplitDiff
+        path="src/second.py"
+        patch={"@@ -0,0 +1,2 @@\n+line one\n+line two"}
+        onSelectLine={() => undefined}
+      />,
+    );
+
+    expect(viewport.scrollTop).toBe(0);
+    expect(viewport.scrollLeft).toBe(0);
+    expect(
+      screen.getByRole("button", { name: "Comment on new line 1" }),
+    ).toBeVisible();
+  });
+
+  it("keeps the current viewport while a wider context patch replaces the same file", () => {
+    const { rerender } = render(
+      <ReviewSplitDiff
+        path="src/example.py"
+        patch={"@@ -20 +20 @@\n-old\n+new"}
+      />,
+    );
+    const viewport = screen.getByTestId("gitlab-split-diff-viewport");
+    viewport.scrollTop = 120;
+    viewport.scrollLeft = 80;
+
+    rerender(
+      <ReviewSplitDiff
+        path="src/example.py"
+        patch={"@@ -1,20 +1,20 @@\n first context\n second context\n-old\n+new"}
+      />,
+    );
+
+    expect(viewport.scrollTop).toBe(120);
+    expect(viewport.scrollLeft).toBe(80);
+  });
+});

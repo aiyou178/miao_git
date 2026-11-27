@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.app.json",
+  "compilerOptions": {
+    "types": [
+      "vite/client",
+      "vitest/globals",
+      "@testing-library/jest-dom",
+      "node"
+    ],
+    "tsBuildInfoFile": "./node_modules/.cache/tsbuildinfo/test.tsbuildinfo"
+  },
+  "include": [
+    "src/test/**/*.ts",
+    "src/test/**/*.tsx"
+  ],
+  "exclude": []
+}

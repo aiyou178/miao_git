@@ -2,18 +2,21 @@
   "name": "miaogit",
   "private": true,
   "version": "0.1.0",
-  "description": "MiaoGit (喵叽) — GitLab browser and local code review desktop app",
+  "description": "MiaoGit (喵叽) — native GitLab and GitHub code review",
   "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "test": "vitest run",
+    "test": "vitest run --config src/test/vitest.config.ts",
     "typecheck": "tsc -b --pretty false",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "node scripts/tauri-build.mjs",
-    "test:backend": "cargo test --manifest-path src-tauri/Cargo.toml"
+    "test:backend": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
+    "check:layout": "node scripts/check-test-layout.mjs",
+    "check:package": "node scripts/check-package.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.11.0",
