@@ -6,30 +6,16 @@
 
 ## 产品功能
 
-喵叽（MiaoGit）是一款用于浏览 GitLab 和本地代码审查的桌面应用。真实 GitLab 网页会继续保留在内嵌标签页中，同时提供原生审查工作区。
+喵叽（MiaoGit）是一款用于在本地审查 GitLab 与 GitHub 代码的桌面应用。
 
-- 浏览 GitLab.com 和自建 GitLab，支持多个连接与标签页恢复。
-- 在本地审查合并请求和提交，支持并排／统一 Diff、语法高亮、文件树、搜索和上下文展开。
-- 将 Markdown 改动按区块渲染为 Diff，支持 Mermaid 图表以及缩放、拖拽手势。
-- 在 Rust 中准备 Markdown 比对和 Git 对象，缓存不可变快照与文件预览；刷新时先重新校验远端 SHA，只有发现新版本才重新获取 Diff。
-- 发表代码评论、回复讨论、@ 用户和添加附件。
-- 批准审查，管理合并请求和流水线。
-- 通过内置浏览器登录，或使用保存在系统凭据库中的访问令牌。
+- 连接 GitHub.com、GitLab.com 和自托管 GitLab 实例，支持多个账号。
+- 在本地审查 PR、合并请求和提交，支持并排／统一 Diff、语法高亮、文件树、搜索和上下文展开。
+- 发表代码评论、回复讨论、@ 用户，支持 GitLab 附件。
+- 提交审查，管理合并请求、流水线和 GitHub Actions。
+- 通过系统浏览器为原生审查授权（OAuth），凭据保存在系统凭据库中。
 - 支持跟随系统、浅色和深色主题，以及键盘导航。
 
-## 参与开发
-
-请先安装 Node.js 和 Rust，然后运行：
-
-```sh
-npm install
-npm run build
-npm test
-npm run test:backend
-npm run tauri:dev
-```
-
-Pull request 和推送到 `main` 会在 Intel 及 Apple Silicon macOS runner 上执行前端构建、测试和 Rust 原生检查。
+[网页审查规格](docs/website-review.md)说明了计划中的工作方式：在喵叽内浏览真实的 GitLab 和 GitHub 网站。
 
 ## 许可证
 

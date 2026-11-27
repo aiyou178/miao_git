@@ -4,22 +4,21 @@ use std::sync::Arc;
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 pub struct AppState {
+    pub forge: crate::forge::ForgeService,
     pub db: crate::db::Database,
     pub gitlab: GitLabService,
 }
 
 #[tauri::command]
-pub fn gitlab_connection_list(
-    state: State<'_, Arc<AppState>>,
-) -> Result<Vec<GitLabConnectionDto>, String> {
+pub fn gitlab_connection_list(state: State<'_, Arc<AppState>>) -> Result<Vec<Connection>, String> {
     state.gitlab.list_connections().map_err(command_error)
 }
 
 #[tauri::command]
 pub fn gitlab_connection_save(
     state: State<'_, Arc<AppState>>,
-    input: GitLabConnectionInput,
-) -> Result<GitLabConnectionDto, String> {
+    input: ConnectionInput,
+) -> Result<Connection, String> {
     state.gitlab.save_connection(input).map_err(command_error)
 }
 
@@ -40,7 +39,7 @@ pub async fn gitlab_web_panel_show(
     state: State<'_, Arc<AppState>>,
     connection_id: String,
     page_id: String,
-    bounds: GitLabWebPanelBoundsDto,
+    bounds: ReviewWebPanelBounds,
     initial_url: Option<String>,
 ) -> Result<(), String> {
     state
@@ -67,7 +66,7 @@ pub fn gitlab_web_panel_resize(
     state: State<'_, Arc<AppState>>,
     connection_id: String,
     page_id: String,
-    bounds: GitLabWebPanelBoundsDto,
+    bounds: ReviewWebPanelBounds,
 ) -> Result<(), String> {
     state
         .gitlab
@@ -131,7 +130,7 @@ pub fn gitlab_web_panel_close(
 pub async fn gitlab_connection_test(
     state: State<'_, Arc<AppState>>,
     connection_id: String,
-) -> Result<GitLabTestResultDto, String> {
+) -> Result<ReviewTestResult, String> {
     state
         .gitlab
         .test_connection(&connection_id)
@@ -154,7 +153,7 @@ pub fn gitlab_connection_delete(
 pub async fn gitlab_merge_request_list(
     state: State<'_, Arc<AppState>>,
     connection_id: String,
-) -> Result<Vec<GitLabMergeRequestDto>, String> {
+) -> Result<Vec<ReviewRequest>, String> {
     state
         .gitlab
         .list_merge_requests(&connection_id)
@@ -166,8 +165,8 @@ pub async fn gitlab_merge_request_list(
 pub async fn gitlab_merge_request_page(
     state: State<'_, Arc<AppState>>,
     connection_id: String,
-    query: GitLabMergeRequestQueryDto,
-) -> Result<GitLabMergeRequestPageDto, String> {
+    query: ReviewMergeRequestQuery,
+) -> Result<ReviewMergeRequestPage, String> {
     state
         .gitlab
         .merge_request_page(&connection_id, query)
@@ -179,7 +178,7 @@ pub async fn gitlab_merge_request_page(
 pub fn gitlab_merge_request_cached_list(
     state: State<'_, Arc<AppState>>,
     connection_id: String,
-) -> Result<Vec<GitLabMergeRequestDto>, String> {
+) -> Result<Vec<ReviewRequest>, String> {
     state
         .gitlab
         .cached_merge_requests(&connection_id)
@@ -192,7 +191,7 @@ pub async fn gitlab_merge_request_get(
     connection_id: String,
     project_id: String,
     merge_request_iid: String,
-) -> Result<GitLabMergeRequestDto, String> {
+) -> Result<ReviewRequest, String> {
     state
         .gitlab
         .get_merge_request(
@@ -209,7 +208,7 @@ pub async fn gitlab_merge_request_resolve(
     state: State<'_, Arc<AppState>>,
     connection_id: String,
     reference: String,
-) -> Result<GitLabMergeRequestDto, String> {
+) -> Result<ReviewRequest, String> {
     state
         .gitlab
         .resolve_merge_request(&connection_id, &reference)
@@ -224,7 +223,7 @@ pub async fn gitlab_reference_search(
     project_id: String,
     kind: String,
     search: String,
-) -> Result<Vec<GitLabReferenceSuggestionDto>, String> {
+) -> Result<Vec<ReviewReferenceSuggestion>, String> {
     state
         .gitlab
         .reference_search(
@@ -243,7 +242,7 @@ pub async fn gitlab_todo_state(
     connection_id: String,
     project_id: String,
     merge_request_iid: String,
-) -> Result<GitLabTodoStateDto, String> {
+) -> Result<ReviewTodoState, String> {
     state
         .gitlab
         .todo_state(
@@ -262,7 +261,7 @@ pub async fn gitlab_todo_action(
     project_id: String,
     merge_request_iid: String,
     action: String,
-) -> Result<GitLabTodoStateDto, String> {
+) -> Result<ReviewTodoState, String> {
     state
         .gitlab
         .todo_action(
@@ -281,8 +280,8 @@ pub async fn gitlab_diff_get(
     connection_id: String,
     project_id: String,
     merge_request_iid: String,
-    selection: Option<GitLabDiffSelectionDto>,
-) -> Result<GitLabDiffDto, String> {
+    selection: Option<ReviewDiffSelection>,
+) -> Result<DiffSnapshot, String> {
     state
         .gitlab
         .diff(
@@ -301,7 +300,7 @@ pub async fn gitlab_commit_diff_get(
     connection_id: String,
     url: String,
     ignore_whitespace: Option<bool>,
-) -> Result<crate::models::GitLabCommitDiffDto, String> {
+) -> Result<crate::models::ReviewCommitDiff, String> {
     state
         .gitlab
         .commit_diff(&connection_id, &url, ignore_whitespace.unwrap_or(false))
@@ -343,7 +342,7 @@ pub async fn gitlab_commit_file_blob(
     commit_sha: String,
     path: String,
     side: String,
-) -> Result<GitLabDiffBlobDto, String> {
+) -> Result<ReviewDiffBlob, String> {
     state
         .gitlab
         .commit_file_blob(
@@ -366,8 +365,8 @@ pub async fn gitlab_diff_file_patch(
     old_path: String,
     new_path: String,
     context_lines: Option<u32>,
-    selection: Option<GitLabDiffSelectionDto>,
-    refs: Option<GitLabDiffRefsDto>,
+    selection: Option<ReviewDiffSelection>,
+    refs: Option<DiffRefs>,
 ) -> Result<String, String> {
     state
         .gitlab
@@ -393,9 +392,9 @@ pub async fn gitlab_diff_file_markdown(
     merge_request_iid: String,
     old_path: String,
     new_path: String,
-    selection: Option<GitLabDiffSelectionDto>,
-    refs: Option<GitLabDiffRefsDto>,
-) -> Result<GitLabMarkdownDiffDto, String> {
+    selection: Option<ReviewDiffSelection>,
+    refs: Option<DiffRefs>,
+) -> Result<MarkdownDiff, String> {
     state
         .gitlab
         .file_markdown(
@@ -419,7 +418,7 @@ pub async fn gitlab_commit_file_markdown(
     commit_sha: String,
     old_path: String,
     new_path: String,
-) -> Result<GitLabMarkdownDiffDto, String> {
+) -> Result<MarkdownDiff, String> {
     state
         .gitlab
         .commit_file_markdown(
@@ -441,9 +440,9 @@ pub async fn gitlab_diff_file_blob(
     merge_request_iid: String,
     path: String,
     side: String,
-    selection: Option<GitLabDiffSelectionDto>,
-    refs: Option<GitLabDiffRefsDto>,
-) -> Result<GitLabDiffBlobDto, String> {
+    selection: Option<ReviewDiffSelection>,
+    refs: Option<DiffRefs>,
+) -> Result<ReviewDiffBlob, String> {
     state
         .gitlab
         .file_blob(
@@ -465,7 +464,7 @@ pub async fn gitlab_commit_list(
     connection_id: String,
     project_id: String,
     merge_request_iid: String,
-) -> Result<Vec<GitLabCommitDto>, String> {
+) -> Result<Vec<ReviewCommit>, String> {
     state
         .gitlab
         .list_commits(
@@ -483,7 +482,7 @@ pub async fn gitlab_context_commit_list(
     connection_id: String,
     project_id: String,
     merge_request_iid: String,
-) -> Result<Option<Vec<GitLabCommitDto>>, String> {
+) -> Result<Option<Vec<ReviewCommit>>, String> {
     state
         .gitlab
         .context_commits(
@@ -503,7 +502,7 @@ pub async fn gitlab_context_commit_update(
     merge_request_iid: String,
     commits: Vec<String>,
     add: bool,
-) -> Result<Vec<GitLabCommitDto>, String> {
+) -> Result<Vec<ReviewCommit>, String> {
     state
         .gitlab
         .update_context_commits(
@@ -523,7 +522,7 @@ pub async fn gitlab_diff_version_list(
     connection_id: String,
     project_id: String,
     merge_request_iid: String,
-) -> Result<Vec<GitLabDiffVersionSummaryDto>, String> {
+) -> Result<Vec<ReviewDiffVersionSummary>, String> {
     state
         .gitlab
         .diff_versions(
@@ -542,7 +541,7 @@ pub async fn gitlab_project_list(
     search: Option<String>,
     page: Option<u32>,
     per_page: Option<u32>,
-) -> Result<GitLabProjectPageDto, String> {
+) -> Result<ReviewProjectPage, String> {
     state
         .gitlab
         .project_page(
@@ -563,7 +562,7 @@ pub async fn gitlab_branch_list(
     search: Option<String>,
     page: Option<u32>,
     per_page: Option<u32>,
-) -> Result<GitLabBranchPageDto, String> {
+) -> Result<ReviewBranchPage, String> {
     state
         .gitlab
         .branch_page(
@@ -585,7 +584,7 @@ pub async fn gitlab_pipeline_list(
     merge_request_iid: String,
     page: Option<u32>,
     per_page: Option<u32>,
-) -> Result<GitLabPipelinePageDto, String> {
+) -> Result<ReviewPipelinePage, String> {
     state
         .gitlab
         .pipeline_page(
@@ -607,7 +606,7 @@ pub async fn gitlab_pipeline_job_list(
     pipeline_id: String,
     page: Option<u32>,
     per_page: Option<u32>,
-) -> Result<GitLabJobPageDto, String> {
+) -> Result<ReviewJobPage, String> {
     state
         .gitlab
         .job_page(
@@ -624,8 +623,8 @@ pub async fn gitlab_pipeline_job_list(
 #[tauri::command]
 pub async fn gitlab_pipeline_action(
     state: State<'_, Arc<AppState>>,
-    input: GitLabCiActionInput,
-) -> Result<GitLabPipelineDto, String> {
+    input: ReviewCiActionInput,
+) -> Result<CiRun, String> {
     state
         .gitlab
         .pipeline_action(input)
@@ -639,7 +638,7 @@ pub async fn gitlab_pipeline_report(
     connection_id: String,
     project_id: String,
     pipeline_id: String,
-) -> Result<GitLabPipelineReportDto, String> {
+) -> Result<ReviewPipelineReport, String> {
     state
         .gitlab
         .pipeline_report(
@@ -654,8 +653,8 @@ pub async fn gitlab_pipeline_report(
 #[tauri::command]
 pub async fn gitlab_pipeline_create(
     state: State<'_, Arc<AppState>>,
-    input: GitLabPipelineCreateInput,
-) -> Result<GitLabPipelineDto, String> {
+    input: ReviewPipelineCreateInput,
+) -> Result<CiRun, String> {
     state
         .gitlab
         .create_pipeline(input)
@@ -666,15 +665,15 @@ pub async fn gitlab_pipeline_create(
 #[tauri::command]
 pub async fn gitlab_job_action(
     state: State<'_, Arc<AppState>>,
-    input: GitLabCiActionInput,
-) -> Result<GitLabJobDto, String> {
+    input: ReviewCiActionInput,
+) -> Result<ReviewJob, String> {
     state.gitlab.job_action(input).await.map_err(command_error)
 }
 
 #[tauri::command]
 pub async fn gitlab_job_artifacts_download(
     state: State<'_, Arc<AppState>>,
-    input: GitLabArtifactDownloadInput,
+    input: ReviewArtifactDownloadInput,
 ) -> Result<(), String> {
     state
         .gitlab
@@ -686,8 +685,8 @@ pub async fn gitlab_job_artifacts_download(
 #[tauri::command]
 pub async fn gitlab_attachment_upload(
     state: State<'_, Arc<AppState>>,
-    input: GitLabAttachmentUploadInput,
-) -> Result<GitLabAttachmentDto, String> {
+    input: ReviewAttachmentUploadInput,
+) -> Result<ReviewAttachment, String> {
     state
         .gitlab
         .upload_attachment(input)
@@ -698,8 +697,8 @@ pub async fn gitlab_attachment_upload(
 #[tauri::command]
 pub async fn gitlab_merge_request_create(
     state: State<'_, Arc<AppState>>,
-    input: GitLabMergeRequestCreateInput,
-) -> Result<GitLabMergeRequestDto, String> {
+    input: ReviewMergeRequestCreateInput,
+) -> Result<ReviewRequest, String> {
     state
         .gitlab
         .create_merge_request(input)
@@ -713,7 +712,7 @@ pub async fn gitlab_merge_request_relationships(
     connection_id: String,
     project_id: String,
     merge_request_iid: String,
-) -> Result<GitLabRelationshipSummaryDto, String> {
+) -> Result<ReviewRelationshipSummary, String> {
     state
         .gitlab
         .relationship_summary(
@@ -731,7 +730,7 @@ pub async fn gitlab_deployment_summary(
     connection_id: String,
     project_id: String,
     sha: String,
-) -> Result<GitLabDeploymentSummaryDto, String> {
+) -> Result<ReviewDeploymentSummary, String> {
     state
         .gitlab
         .deployment_summary(
@@ -749,7 +748,7 @@ pub async fn gitlab_merge_request_time_stats(
     connection_id: String,
     project_id: String,
     merge_request_iid: String,
-) -> Result<GitLabTimeStatsDto, String> {
+) -> Result<ReviewTimeStats, String> {
     state
         .gitlab
         .time_stats(
@@ -764,8 +763,8 @@ pub async fn gitlab_merge_request_time_stats(
 #[tauri::command]
 pub async fn gitlab_merge_request_time_track(
     state: State<'_, Arc<AppState>>,
-    input: GitLabTimeTrackingInput,
-) -> Result<GitLabTimeStatsDto, String> {
+    input: ReviewTimeTrackingInput,
+) -> Result<ReviewTimeStats, String> {
     state
         .gitlab
         .time_tracking(input)
@@ -776,7 +775,7 @@ pub async fn gitlab_merge_request_time_track(
 #[tauri::command]
 pub async fn gitlab_commit_revert(
     state: State<'_, Arc<AppState>>,
-    input: GitLabCommitRevertInput,
+    input: ReviewCommitRevertInput,
 ) -> Result<Value, String> {
     state
         .gitlab
@@ -827,7 +826,7 @@ pub async fn gitlab_discussion_list(
     connection_id: String,
     project_id: String,
     merge_request_iid: String,
-) -> Result<Vec<GitLabDiscussionDto>, String> {
+) -> Result<Vec<ReviewThread>, String> {
     state
         .gitlab
         .discussions(
@@ -842,8 +841,8 @@ pub async fn gitlab_discussion_list(
 #[tauri::command]
 pub async fn gitlab_note_update(
     state: State<'_, Arc<AppState>>,
-    input: GitLabNoteUpdateInput,
-) -> Result<GitLabDiscussionDto, String> {
+    input: ReviewNoteUpdateInput,
+) -> Result<ReviewThread, String> {
     state.gitlab.update_note(input).await.map_err(command_error)
 }
 
@@ -855,7 +854,7 @@ pub async fn gitlab_note_delete(
     merge_request_iid: String,
     discussion_id: String,
     note_id: String,
-) -> Result<Vec<GitLabDiscussionDto>, String> {
+) -> Result<Vec<ReviewThread>, String> {
     state
         .gitlab
         .delete_note(
@@ -876,7 +875,7 @@ pub async fn gitlab_award_emoji_list(
     project_id: String,
     merge_request_iid: String,
     note_id: Option<String>,
-) -> Result<Vec<GitLabAwardEmojiDto>, String> {
+) -> Result<Vec<ReviewAwardEmoji>, String> {
     state
         .gitlab
         .award_emoji(
@@ -900,7 +899,7 @@ pub async fn gitlab_award_emoji_add(
     merge_request_iid: String,
     note_id: Option<String>,
     name: String,
-) -> Result<GitLabAwardEmojiDto, String> {
+) -> Result<ReviewAwardEmoji, String> {
     state
         .gitlab
         .add_award_emoji(
@@ -948,7 +947,7 @@ pub async fn gitlab_draft_notes_publish(
     connection_id: String,
     project_id: String,
     merge_request_iid: String,
-) -> Result<Vec<GitLabDiscussionDto>, String> {
+) -> Result<Vec<ReviewThread>, String> {
     state
         .gitlab
         .publish_draft_notes(
@@ -966,7 +965,7 @@ pub async fn gitlab_outbox_list(
     connection_id: String,
     project_id: String,
     merge_request_iid: String,
-) -> Result<Vec<GitLabOutboxItemDto>, String> {
+) -> Result<Vec<ReviewOutboxItem>, String> {
     state
         .gitlab
         .outbox(
@@ -1046,7 +1045,7 @@ pub async fn gitlab_merge_request_approval_get(
     connection_id: String,
     project_id: String,
     merge_request_iid: String,
-) -> Result<GitLabApprovalStateDto, String> {
+) -> Result<ReviewApprovalState, String> {
     state
         .gitlab
         .approval_state(
@@ -1061,8 +1060,8 @@ pub async fn gitlab_merge_request_approval_get(
 #[tauri::command]
 pub async fn gitlab_merge_request_approval_rule_create(
     state: State<'_, Arc<AppState>>,
-    input: GitLabApprovalRuleInputDto,
-) -> Result<GitLabApprovalStateDto, String> {
+    input: ReviewApprovalRuleInput,
+) -> Result<ReviewApprovalState, String> {
     state
         .gitlab
         .create_approval_rule(&input)
@@ -1073,8 +1072,8 @@ pub async fn gitlab_merge_request_approval_rule_create(
 #[tauri::command]
 pub async fn gitlab_merge_request_approval_rule_update(
     state: State<'_, Arc<AppState>>,
-    input: GitLabApprovalRuleInputDto,
-) -> Result<GitLabApprovalStateDto, String> {
+    input: ReviewApprovalRuleInput,
+) -> Result<ReviewApprovalState, String> {
     state
         .gitlab
         .update_approval_rule(&input)
@@ -1089,7 +1088,7 @@ pub async fn gitlab_merge_request_approval_rule_delete(
     project_id: String,
     merge_request_iid: String,
     rule_id: String,
-) -> Result<GitLabApprovalStateDto, String> {
+) -> Result<ReviewApprovalState, String> {
     state
         .gitlab
         .delete_approval_rule(
@@ -1108,7 +1107,7 @@ pub async fn gitlab_project_user_list(
     connection_id: String,
     project_id: String,
     search: Option<String>,
-) -> Result<Vec<GitLabUserDto>, String> {
+) -> Result<Vec<ReviewUser>, String> {
     state
         .gitlab
         .project_users(
@@ -1126,7 +1125,7 @@ pub async fn gitlab_project_label_list(
     connection_id: String,
     project_id: String,
     search: Option<String>,
-) -> Result<Vec<GitLabLabelDto>, String> {
+) -> Result<Vec<ReviewLabel>, String> {
     state
         .gitlab
         .project_labels(
@@ -1144,7 +1143,7 @@ pub async fn gitlab_project_milestone_list(
     connection_id: String,
     project_id: String,
     search: Option<String>,
-) -> Result<Vec<GitLabMilestoneDto>, String> {
+) -> Result<Vec<ReviewMilestone>, String> {
     state
         .gitlab
         .project_milestones(
@@ -1172,8 +1171,8 @@ pub async fn gitlab_user_avatar_get(
 #[tauri::command]
 pub async fn gitlab_merge_request_assign(
     state: State<'_, Arc<AppState>>,
-    input: GitLabAssignmentInput,
-) -> Result<GitLabMergeRequestDto, String> {
+    input: ReviewAssignmentInput,
+) -> Result<ReviewRequest, String> {
     state
         .gitlab
         .assign_merge_request(input)
@@ -1184,8 +1183,8 @@ pub async fn gitlab_merge_request_assign(
 #[tauri::command]
 pub async fn gitlab_merge_request_update(
     state: State<'_, Arc<AppState>>,
-    input: GitLabMergeRequestUpdateInput,
-) -> Result<GitLabMergeRequestDto, String> {
+    input: ReviewMergeRequestUpdateInput,
+) -> Result<ReviewRequest, String> {
     state
         .gitlab
         .update_merge_request(input)
@@ -1201,7 +1200,7 @@ pub async fn gitlab_discussion_resolve(
     merge_request_iid: String,
     discussion_id: String,
     resolved: bool,
-) -> Result<GitLabDiscussionDto, String> {
+) -> Result<ReviewThread, String> {
     state
         .gitlab
         .resolve_discussion(
@@ -1218,8 +1217,8 @@ pub async fn gitlab_discussion_resolve(
 #[tauri::command]
 pub async fn gitlab_comment_create(
     state: State<'_, Arc<AppState>>,
-    input: GitLabCommentInput,
-) -> Result<GitLabDiscussionDto, String> {
+    input: ReviewCommentInput,
+) -> Result<ReviewThread, String> {
     state
         .gitlab
         .create_comment(input)
@@ -1230,8 +1229,8 @@ pub async fn gitlab_comment_create(
 #[tauri::command]
 pub async fn gitlab_merge_request_operate(
     state: State<'_, Arc<AppState>>,
-    input: GitLabMergeRequestOperationInput,
-) -> Result<GitLabMergeRequestDto, String> {
+    input: ReviewMergeRequestOperationInput,
+) -> Result<ReviewRequest, String> {
     state
         .gitlab
         .operate_merge_request(input)
@@ -1261,7 +1260,7 @@ pub async fn gitlab_merge_request_delete(
 pub fn gitlab_watch_rule_list(
     state: State<'_, Arc<AppState>>,
     connection_id: Option<String>,
-) -> Result<Vec<GitLabWatchRuleDto>, String> {
+) -> Result<Vec<ReviewWatchRule>, String> {
     state
         .gitlab
         .watch_rules(connection_id.as_deref())
@@ -1275,7 +1274,7 @@ pub fn gitlab_project_watch_set(
     project_id: String,
     project_path: String,
     enabled: bool,
-) -> Result<GitLabWatchRuleDto, String> {
+) -> Result<ReviewWatchRule, String> {
     state
         .gitlab
         .set_project_watch(
@@ -1290,7 +1289,7 @@ pub fn gitlab_project_watch_set(
 #[tauri::command]
 pub fn gitlab_notification_preferences_get(
     state: State<'_, Arc<AppState>>,
-) -> Result<GitLabNotificationPreferencesDto, String> {
+) -> Result<ReviewNotificationPreferences, String> {
     state
         .gitlab
         .notification_preferences()
@@ -1300,8 +1299,8 @@ pub fn gitlab_notification_preferences_get(
 #[tauri::command]
 pub fn gitlab_notification_preferences_set(
     state: State<'_, Arc<AppState>>,
-    input: GitLabNotificationPreferencesDto,
-) -> Result<GitLabNotificationPreferencesDto, String> {
+    input: ReviewNotificationPreferences,
+) -> Result<ReviewNotificationPreferences, String> {
     state
         .gitlab
         .set_notification_preferences(input)

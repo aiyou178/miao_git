@@ -1,6 +1,8 @@
+use crate::git::metadata::{apply_numstat, parse_name_status};
 #[cfg(test)]
+#[path = "../test/git/cache.rs"]
 mod cache_tests;
-mod diff_cache;
+use crate::git::diff_cache;
 mod markdown;
 mod web_session_store;
 
@@ -57,23 +59,21 @@ use crate::{
     db::Database,
     error::{AppError, AppResult},
     models::{
-        GitLabApprovalRuleInputDto, GitLabApprovalStateDto, GitLabApprovalUserDto,
-        GitLabArtifactDownloadInput, GitLabAssignmentInput, GitLabAttachmentDto,
-        GitLabAttachmentUploadInput, GitLabAwardEmojiDto, GitLabBranchDto, GitLabBranchPageDto,
-        GitLabCiActionInput, GitLabCommentInput, GitLabCommitDto, GitLabCommitRevertInput,
-        GitLabConnectionDto, GitLabConnectionInput, GitLabDeploymentSummaryDto, GitLabDiffBlobDto,
-        GitLabDiffDto, GitLabDiffFileDto, GitLabDiffRefsDto, GitLabDiffSelectionDto,
-        GitLabDiffVersionSummaryDto, GitLabDiscussionDto, GitLabJobDto, GitLabJobPageDto,
-        GitLabLabelDto, GitLabLocalDiffRequestDto, GitLabMergeRequestCreateInput,
-        GitLabMergeRequestDto, GitLabMergeRequestOperationInput, GitLabMergeRequestPageDto,
-        GitLabMergeRequestQueryDto, GitLabMergeRequestUpdateInput, GitLabMilestoneDto,
-        GitLabNoteUpdateInput, GitLabNotificationPreferencesDto, GitLabPageInfoDto,
-        GitLabPipelineCreateInput, GitLabPipelineDto, GitLabPipelinePageDto,
-        GitLabPipelineReportDto, GitLabPollEventDto, GitLabProjectDto, GitLabProjectPageDto,
-        GitLabReferenceSuggestionDto, GitLabRelationshipSummaryDto, GitLabTestResultDto,
-        GitLabTimeStatsDto, GitLabTimeTrackingInput, GitLabTodoStateDto, GitLabUserDto,
-        GitLabWatchRuleDto, GitLabWebPageOpenRequestDto, GitLabWebPageShortcutRequestDto,
-        GitLabWebPanelBoundsDto,
+        CiRun, Connection, ConnectionInput, DiffFile, DiffRefs, DiffSnapshot,
+        ReviewApprovalRuleInput, ReviewApprovalState, ReviewApprovalUser,
+        ReviewArtifactDownloadInput, ReviewAssignmentInput, ReviewAttachment,
+        ReviewAttachmentUploadInput, ReviewAwardEmoji, ReviewBranch, ReviewBranchPage,
+        ReviewCiActionInput, ReviewCommentInput, ReviewCommit, ReviewCommitRevertInput,
+        ReviewDeploymentSummary, ReviewDiffBlob, ReviewDiffSelection, ReviewDiffVersionSummary,
+        ReviewJob, ReviewJobPage, ReviewLabel, ReviewLocalDiffRequest,
+        ReviewMergeRequestCreateInput, ReviewMergeRequestOperationInput, ReviewMergeRequestPage,
+        ReviewMergeRequestQuery, ReviewMergeRequestUpdateInput, ReviewMilestone,
+        ReviewNoteUpdateInput, ReviewNotificationPreferences, ReviewPageInfo,
+        ReviewPipelineCreateInput, ReviewPipelinePage, ReviewPipelineReport, ReviewPollEvent,
+        ReviewProject, ReviewProjectPage, ReviewReferenceSuggestion, ReviewRelationshipSummary,
+        ReviewRequest, ReviewTestResult, ReviewThread, ReviewTimeStats, ReviewTimeTrackingInput,
+        ReviewTodoState, ReviewUser, ReviewWatchRule, ReviewWebPageOpenRequest,
+        ReviewWebPageShortcutRequest, ReviewWebPanelBounds,
     },
 };
 
@@ -153,12 +153,13 @@ const GITLAB_DIFF_NAVIGATION_SCRIPT: &str = r#"
 "#;
 
 pub struct GitLabPollResult {
-    pub events: Vec<GitLabPollEventDto>,
-    pub updated_merge_requests: Vec<GitLabMergeRequestDto>,
+    pub events: Vec<ReviewPollEvent>,
+    pub updated_merge_requests: Vec<ReviewRequest>,
 }
 
 #[derive(Clone)]
 pub struct GitLabService {
+    oauth: Arc<crate::forge::oauth::OAuthManager>,
     db: Database,
     secrets: Arc<dyn SecretStore>,
     client: Client,
@@ -206,6 +207,7 @@ struct WebSessionCookie {
 }
 
 enum GitLabAuthentication {
+    OAuth(Zeroizing<String>),
     Token(Zeroizing<String>),
     WebSession(Zeroizing<String>),
 }
@@ -288,6 +290,7 @@ impl GitLabAuthentication {
     fn apply(&self, request: reqwest::RequestBuilder) -> AppResult<reqwest::RequestBuilder> {
         let (name, value) = match self {
             Self::Token(value) => ("private-token", value.as_str()),
+            Self::OAuth(value) => return Ok(request.bearer_auth(value.as_str())),
             Self::WebSession(value) => ("cookie", value.as_str()),
         };
         let value = HeaderValue::from_str(value).map_err(|_| {
@@ -298,7 +301,7 @@ impl GitLabAuthentication {
 
     fn redaction_secret(&self) -> &str {
         match self {
-            Self::Token(value) | Self::WebSession(value) => value.as_str(),
+            Self::Token(value) | Self::OAuth(value) | Self::WebSession(value) => value.as_str(),
         }
     }
 
@@ -321,14 +324,14 @@ impl GitLabAuthentication {
 
     fn git_repository_transport(&self) -> GitRepositoryTransport {
         match self {
-            Self::Token(_) => GitRepositoryTransport::TokenHttps,
+            Self::Token(_) | Self::OAuth(_) => GitRepositoryTransport::TokenHttps,
             Self::WebSession(_) => GitRepositoryTransport::SystemSsh,
         }
     }
 
     fn git_http_extra_header(&self) -> Option<String> {
         match self {
-            Self::Token(token) => Some(format!(
+            Self::Token(token) | Self::OAuth(token) => Some(format!(
                 "Authorization: Basic {}",
                 STANDARD.encode(format!("oauth2:{}", token.as_str()))
             )),
@@ -352,6 +355,10 @@ impl GitLabService {
             .user_agent("MiaoGit/0.1 GitLab")
             .build()?;
         Ok(Self {
+            oauth: Arc::new(crate::forge::oauth::OAuthManager::new(
+                db.clone(),
+                secrets.clone(),
+            )?),
             db,
             secrets,
             client,
@@ -374,12 +381,17 @@ impl GitLabService {
         })
     }
 
+    pub fn with_oauth(mut self, oauth: Arc<crate::forge::oauth::OAuthManager>) -> Self {
+        self.oauth = oauth;
+        self
+    }
+
     pub fn with_app(mut self, app: AppHandle) -> Self {
         self.app = Some(app);
         self
     }
 
-    pub fn list_connections(&self) -> AppResult<Vec<GitLabConnectionDto>> {
+    pub fn list_connections(&self) -> AppResult<Vec<Connection>> {
         self.db
             .gitlab_connection_list()?
             .into_iter()
@@ -390,13 +402,13 @@ impl GitLabService {
             .collect()
     }
 
-    pub fn get_connection(&self, id: &str) -> AppResult<GitLabConnectionDto> {
+    pub fn get_connection(&self, id: &str) -> AppResult<Connection> {
         let mut value = self.db.gitlab_connection_get(id)?;
         value.has_token = self.secrets.get(&token_account(id))?.is_some();
         Ok(value)
     }
 
-    pub fn save_connection(&self, input: GitLabConnectionInput) -> AppResult<GitLabConnectionDto> {
+    pub fn save_connection(&self, input: ConnectionInput) -> AppResult<Connection> {
         let display_name = input.display_name.trim();
         if display_name.is_empty() || display_name.len() > 100 {
             return Err(AppError::InvalidInput(
@@ -439,7 +451,7 @@ impl GitLabService {
             ));
         }
         let replacing_authentication = input.use_web_session || token.is_some();
-        let value = GitLabConnectionDto {
+        let value = Connection {
             id: id.clone(),
             display_name: display_name.into(),
             base_url,
@@ -649,7 +661,7 @@ impl GitLabService {
         &self,
         id: &str,
         page_id: &str,
-        bounds: GitLabWebPanelBoundsDto,
+        bounds: ReviewWebPanelBounds,
         initial_url: Option<&str>,
     ) -> AppResult<()> {
         validate_web_page_id(page_id)?;
@@ -906,7 +918,7 @@ impl GitLabService {
                         let _ = new_window_app.emit_to(
                             "main",
                             "gitlab://web-page-shortcut-requested",
-                            GitLabWebPageShortcutRequestDto {
+                            ReviewWebPageShortcutRequest {
                                 connection_id: new_window_connection_id.clone(),
                                 source_page_id: new_window_page_id.clone(),
                                 shortcut_number,
@@ -930,7 +942,7 @@ impl GitLabService {
                     let _ = new_window_app.emit_to(
                         "main",
                         "gitlab://web-page-open-requested",
-                        GitLabWebPageOpenRequestDto {
+                        ReviewWebPageOpenRequest {
                             request_id: Uuid::now_v7().to_string(),
                             connection_id: new_window_connection_id.clone(),
                             source_page_id: new_window_page_id.clone(),
@@ -1109,7 +1121,7 @@ impl GitLabService {
         &self,
         id: &str,
         page_id: &str,
-        bounds: GitLabWebPanelBoundsDto,
+        bounds: ReviewWebPanelBounds,
     ) -> AppResult<()> {
         validate_web_page_id(page_id)?;
         let bounds = validate_web_panel_bounds(bounds)?;
@@ -1274,14 +1286,14 @@ impl GitLabService {
         }
     }
 
-    fn web_panel_connection(&self, id: &str) -> AppResult<GitLabConnectionDto> {
+    fn web_panel_connection(&self, id: &str) -> AppResult<Connection> {
         // The browser has its own isolated cookie store. It can show GitLab's
         // sign-in page even before API authentication succeeds, and API tokens
         // remain in the native secret store rather than entering the webview.
         self.get_connection(id)
     }
 
-    fn site_for_url(&self, target: &Url) -> Option<GitLabConnectionDto> {
+    fn site_for_url(&self, target: &Url) -> Option<Connection> {
         let connections = self.db.gitlab_connection_list().ok()?;
         matching_gitlab_site(connections, target)
     }
@@ -1291,7 +1303,7 @@ impl GitLabService {
         base: &Url,
         _browser_owner_id: &str,
         physical_store_id: &str,
-    ) -> AppResult<GitLabConnectionDto> {
+    ) -> AppResult<Connection> {
         let (base_url, api_base_url, normalized_origin) = normalize_instance_url(base.as_str())?;
         let connections = self.db.gitlab_connection_list()?;
         let existing = connections.into_iter().find(|connection| {
@@ -1305,7 +1317,7 @@ impl GitLabService {
             let id = discovered_gitlab_site_id(&base_url);
             // Automatic browser detection does not opt the user into broad
             // API polling or mutate an existing token-backed connection.
-            self.db.gitlab_connection_upsert(&GitLabConnectionDto {
+            self.db.gitlab_connection_upsert(&Connection {
                 id,
                 display_name: base.host_str().unwrap_or("GitLab").to_owned(),
                 base_url,
@@ -1341,7 +1353,7 @@ impl GitLabService {
         browser_owner_id: &str,
         page_id: &str,
         url: &Url,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
     ) {
         emit_web_panel_location(app, connection, browser_owner_id, page_id, url);
         let mut connection = connection.clone();
@@ -1372,7 +1384,7 @@ impl GitLabService {
         });
     }
 
-    pub async fn test_connection(&self, id: &str) -> AppResult<GitLabTestResultDto> {
+    pub async fn test_connection(&self, id: &str) -> AppResult<ReviewTestResult> {
         let connection = self.get_connection(id)?;
         let response = self.request(&connection, Method::GET, "user", None).await;
         match response {
@@ -1394,7 +1406,7 @@ impl GitLabService {
                 if !connection.has_token {
                     self.finish_web_login(id);
                 }
-                Ok(GitLabTestResultDto {
+                Ok(ReviewTestResult {
                     ok: true,
                     username: Some(user.username),
                     server_version: version,
@@ -1411,10 +1423,7 @@ impl GitLabService {
         }
     }
 
-    pub async fn list_merge_requests(
-        &self,
-        connection_id: &str,
-    ) -> AppResult<Vec<GitLabMergeRequestDto>> {
+    pub async fn list_merge_requests(&self, connection_id: &str) -> AppResult<Vec<ReviewRequest>> {
         let connection = self.get_connection(connection_id)?;
         let watched = self.db.gitlab_watch_rules(Some(connection_id))?;
         let cached = self.db.gitlab_cached_merge_requests(connection_id)?;
@@ -1483,8 +1492,8 @@ impl GitLabService {
     pub async fn merge_request_page(
         &self,
         connection_id: &str,
-        query: GitLabMergeRequestQueryDto,
-    ) -> AppResult<GitLabMergeRequestPageDto> {
+        query: ReviewMergeRequestQuery,
+    ) -> AppResult<ReviewMergeRequestPage> {
         let connection = self.get_connection(connection_id)?;
         let watched = self.db.gitlab_watch_rules(Some(connection_id))?;
         let path = explicit_merge_request_list_path(&query)?;
@@ -1500,8 +1509,8 @@ impl GitLabService {
                 }
                 let page = query.page.unwrap_or(1).max(1);
                 let per_page = query.per_page.unwrap_or(50).clamp(1, 100);
-                return Ok(GitLabMergeRequestPageDto {
-                    page_info: GitLabPageInfoDto {
+                return Ok(ReviewMergeRequestPage {
+                    page_info: ReviewPageInfo {
                         page,
                         per_page,
                         total: Some(items.len() as u64),
@@ -1535,7 +1544,7 @@ impl GitLabService {
         {
             items.retain(|item| item.subscribed);
         }
-        Ok(GitLabMergeRequestPageDto {
+        Ok(ReviewMergeRequestPage {
             items,
             page_info,
             freshness: "live".into(),
@@ -1543,10 +1552,7 @@ impl GitLabService {
         })
     }
 
-    pub fn cached_merge_requests(
-        &self,
-        connection_id: &str,
-    ) -> AppResult<Vec<GitLabMergeRequestDto>> {
+    pub fn cached_merge_requests(&self, connection_id: &str) -> AppResult<Vec<ReviewRequest>> {
         self.get_connection(connection_id)?;
         self.db.gitlab_cached_merge_requests(connection_id)
     }
@@ -1556,7 +1562,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         iid: i64,
-    ) -> AppResult<GitLabMergeRequestDto> {
+    ) -> AppResult<ReviewRequest> {
         let connection = self.get_connection(connection_id)?;
         let response = self
             .request(
@@ -1614,7 +1620,7 @@ impl GitLabService {
         &self,
         connection_id: &str,
         reference: &str,
-    ) -> AppResult<GitLabMergeRequestDto> {
+    ) -> AppResult<ReviewRequest> {
         let connection = self.get_connection(connection_id)?;
         let (project_path, iid) = parse_merge_request_reference(&connection, reference)?;
         let encoded_project =
@@ -1641,7 +1647,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         iid: i64,
-    ) -> AppResult<Vec<GitLabCommitDto>> {
+    ) -> AppResult<Vec<ReviewCommit>> {
         let connection = self.get_connection(connection_id)?;
         let mut page = 1_u32;
         let mut commits = Vec::new();
@@ -1678,7 +1684,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         iid: i64,
-    ) -> AppResult<Option<Vec<GitLabCommitDto>>> {
+    ) -> AppResult<Option<Vec<ReviewCommit>>> {
         let connection = self.get_connection(connection_id)?;
         let Some(value) = self
             .optional_array_request(
@@ -1703,7 +1709,7 @@ impl GitLabService {
         iid: i64,
         commits: Vec<String>,
         add: bool,
-    ) -> AppResult<Vec<GitLabCommitDto>> {
+    ) -> AppResult<Vec<ReviewCommit>> {
         if commits.is_empty() || commits.len() > 100 {
             return Err(AppError::InvalidInput(
                 "Provide between 1 and 100 context commit SHAs".into(),
@@ -1732,7 +1738,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         iid: i64,
-    ) -> AppResult<Vec<GitLabDiffVersionSummaryDto>> {
+    ) -> AppResult<Vec<ReviewDiffVersionSummary>> {
         let connection = self.get_connection(connection_id)?;
         let mut page = 1_u32;
         let mut values = Vec::new();
@@ -1775,7 +1781,7 @@ impl GitLabService {
         search: Option<&str>,
         page: u32,
         per_page: u32,
-    ) -> AppResult<GitLabProjectPageDto> {
+    ) -> AppResult<ReviewProjectPage> {
         validate_page_request(page, per_page)?;
         let connection = self.get_connection(connection_id)?;
         let query_string = {
@@ -1797,7 +1803,7 @@ impl GitLabService {
                 None,
             )
             .await?;
-        let query = GitLabMergeRequestQueryDto {
+        let query = ReviewMergeRequestQuery {
             page: Some(page),
             per_page: Some(per_page),
             ..Default::default()
@@ -1809,7 +1815,7 @@ impl GitLabService {
             .into_iter()
             .map(Into::into)
             .collect();
-        Ok(GitLabProjectPageDto { items, page_info })
+        Ok(ReviewProjectPage { items, page_info })
     }
 
     pub async fn branch_page(
@@ -1819,7 +1825,7 @@ impl GitLabService {
         search: Option<&str>,
         page: u32,
         per_page: u32,
-    ) -> AppResult<GitLabBranchPageDto> {
+    ) -> AppResult<ReviewBranchPage> {
         validate_page_request(page, per_page)?;
         let connection = self.get_connection(connection_id)?;
         let query_string = {
@@ -1837,7 +1843,7 @@ impl GitLabService {
                 None,
             )
             .await?;
-        let query = GitLabMergeRequestQueryDto {
+        let query = ReviewMergeRequestQuery {
             page: Some(page),
             per_page: Some(per_page),
             ..Default::default()
@@ -1849,13 +1855,10 @@ impl GitLabService {
             .into_iter()
             .map(Into::into)
             .collect();
-        Ok(GitLabBranchPageDto { items, page_info })
+        Ok(ReviewBranchPage { items, page_info })
     }
 
-    pub async fn create_pipeline(
-        &self,
-        input: GitLabPipelineCreateInput,
-    ) -> AppResult<GitLabPipelineDto> {
+    pub async fn create_pipeline(&self, input: ReviewPipelineCreateInput) -> AppResult<CiRun> {
         let project_id = parse_id(&input.project_id, "GitLab project id")?;
         validate_branch(&input.r#ref)?;
         let mut payload = serde_json::Map::from_iter([("ref".into(), json!(input.r#ref))]);
@@ -1881,7 +1884,7 @@ impl GitLabService {
 
     pub async fn download_job_artifacts(
         &self,
-        input: GitLabArtifactDownloadInput,
+        input: ReviewArtifactDownloadInput,
     ) -> AppResult<()> {
         let project_id = parse_id(&input.project_id, "GitLab project id")?;
         let job_id = parse_id(&input.job_id, "GitLab job id")?;
@@ -1952,7 +1955,7 @@ impl GitLabService {
         iid: i64,
         page: u32,
         per_page: u32,
-    ) -> AppResult<GitLabPipelinePageDto> {
+    ) -> AppResult<ReviewPipelinePage> {
         validate_page_request(page, per_page)?;
         let connection = self.get_connection(connection_id)?;
         let response = self
@@ -1963,7 +1966,7 @@ impl GitLabService {
                 None,
             )
             .await?;
-        let query = GitLabMergeRequestQueryDto {
+        let query = ReviewMergeRequestQuery {
             page: Some(page),
             per_page: Some(per_page),
             ..Default::default()
@@ -1975,7 +1978,7 @@ impl GitLabService {
             .into_iter()
             .map(Into::into)
             .collect();
-        Ok(GitLabPipelinePageDto { items, page_info })
+        Ok(ReviewPipelinePage { items, page_info })
     }
 
     pub async fn pipeline_report(
@@ -1983,7 +1986,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         pipeline_id: i64,
-    ) -> AppResult<GitLabPipelineReportDto> {
+    ) -> AppResult<ReviewPipelineReport> {
         let connection = self.get_connection(connection_id)?;
         let response = self
             .request(
@@ -2000,7 +2003,7 @@ impl GitLabService {
                 &format!("projects/{project_id}/pipelines/{pipeline_id}/test_report_summary"),
             )
             .await?;
-        Ok(GitLabPipelineReportDto {
+        Ok(ReviewPipelineReport {
             pipeline,
             test_report_supported: test_report_summary.is_some(),
             test_report_summary,
@@ -2014,7 +2017,7 @@ impl GitLabService {
         pipeline_id: i64,
         page: u32,
         per_page: u32,
-    ) -> AppResult<GitLabJobPageDto> {
+    ) -> AppResult<ReviewJobPage> {
         validate_page_request(page, per_page)?;
         let connection = self.get_connection(connection_id)?;
         let response = self
@@ -2025,7 +2028,7 @@ impl GitLabService {
                 None,
             )
             .await?;
-        let query = GitLabMergeRequestQueryDto {
+        let query = ReviewMergeRequestQuery {
             page: Some(page),
             per_page: Some(per_page),
             ..Default::default()
@@ -2037,13 +2040,10 @@ impl GitLabService {
             .into_iter()
             .map(Into::into)
             .collect();
-        Ok(GitLabJobPageDto { items, page_info })
+        Ok(ReviewJobPage { items, page_info })
     }
 
-    pub async fn pipeline_action(
-        &self,
-        input: GitLabCiActionInput,
-    ) -> AppResult<GitLabPipelineDto> {
+    pub async fn pipeline_action(&self, input: ReviewCiActionInput) -> AppResult<CiRun> {
         let project_id = parse_id(&input.project_id, "GitLab project id")?;
         let pipeline_id = parse_id(&input.target_id, "GitLab pipeline id")?;
         if !matches!(input.action.as_str(), "retry" | "cancel") {
@@ -2066,7 +2066,7 @@ impl GitLabService {
         Ok(response.json::<RemotePipeline>().await?.into())
     }
 
-    pub async fn job_action(&self, input: GitLabCiActionInput) -> AppResult<GitLabJobDto> {
+    pub async fn job_action(&self, input: ReviewCiActionInput) -> AppResult<ReviewJob> {
         let project_id = parse_id(&input.project_id, "GitLab project id")?;
         let job_id = parse_id(&input.target_id, "GitLab job id")?;
         if !matches!(input.action.as_str(), "retry" | "cancel" | "play") {
@@ -2091,7 +2091,7 @@ impl GitLabService {
         connection_id: &str,
         url: &str,
         ignore_whitespace: bool,
-    ) -> AppResult<crate::models::GitLabCommitDiffDto> {
+    ) -> AppResult<crate::models::ReviewCommitDiff> {
         let connection = self.get_connection(connection_id)?;
         let (project_path, reference) = parse_commit_url(&connection, &Url::parse(url)?)?;
         let project: RemoteProjectSummary = self
@@ -2134,17 +2134,17 @@ impl GitLabService {
         let files = self
             .local_diff_files(&connection, project.id, &refs, ignore_whitespace)
             .await?;
-        let selection = GitLabDiffSelectionDto {
+        let selection = ReviewDiffSelection {
             mode: "commit".into(),
             commit_sha: Some(commit.id.clone()),
             version_id: None,
             ignore_whitespace,
         };
-        Ok(crate::models::GitLabCommitDiffDto {
+        Ok(crate::models::ReviewCommitDiff {
             project_id: project.id.to_string(),
             project_path: project.path_with_namespace,
             commit: commit.into(),
-            diff: GitLabDiffDto {
+            diff: DiffSnapshot {
                 source: "local_git".into(),
                 completeness: "complete".into(),
                 refs,
@@ -2191,7 +2191,7 @@ impl GitLabService {
         commit_sha: &str,
         path: &str,
         side: &str,
-    ) -> AppResult<GitLabDiffBlobDto> {
+    ) -> AppResult<ReviewDiffBlob> {
         validate_diff_path(path)?;
         if !matches!(side, "old" | "new") {
             return Err(AppError::InvalidInput("Diff blob side is invalid".into()));
@@ -2206,10 +2206,10 @@ impl GitLabService {
 
     async fn local_commit_refs(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         project_id: i64,
         sha: &str,
-    ) -> AppResult<GitLabDiffRefsDto> {
+    ) -> AppResult<DiffRefs> {
         validate_sha(sha)?;
         let cache = self.cache_path(&connection.id, project_id);
         let object = format!("{sha}^{{commit}}");
@@ -2254,7 +2254,7 @@ impl GitLabService {
             validate_sha(&tree)?;
             tree
         };
-        Ok(GitLabDiffRefsDto {
+        Ok(DiffRefs {
             base_sha: base.clone(),
             start_sha: base,
             head_sha: sha.to_owned(),
@@ -2263,7 +2263,7 @@ impl GitLabService {
 
     async fn fetch_commit_objects(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         project_id: i64,
         sha: &str,
     ) -> AppResult<()> {
@@ -2333,13 +2333,27 @@ impl GitLabService {
         Ok(())
     }
 
+    pub async fn review_snapshot(
+        &self,
+        id: &str,
+        project: i64,
+        iid: i64,
+        selection: Option<ReviewDiffSelection>,
+    ) -> AppResult<(ReviewRequest, DiffRefs, bool)> {
+        let connection = self.get_connection(id)?;
+        let mr = self.diff_merge_request(&connection, project, iid).await?;
+        let (_, refs, commentable) = self
+            .resolve_diff_selection(&connection, &mr, project, iid, selection)
+            .await?;
+        Ok((mr, refs, commentable))
+    }
     pub async fn diff(
         &self,
         connection_id: &str,
         project_id: i64,
         iid: i64,
-        selection: Option<GitLabDiffSelectionDto>,
-    ) -> AppResult<GitLabDiffDto> {
+        selection: Option<ReviewDiffSelection>,
+    ) -> AppResult<DiffSnapshot> {
         let connection = self.get_connection(connection_id)?;
         let mr = self
             .diff_merge_request(&connection, project_id, iid)
@@ -2357,7 +2371,7 @@ impl GitLabService {
                 selection.ignore_whitespace,
             )
             .await?;
-        Ok(GitLabDiffDto {
+        Ok(DiffSnapshot {
             source: "local_git".into(),
             completeness: "complete".into(),
             refs: exact_refs,
@@ -2375,8 +2389,8 @@ impl GitLabService {
         old_path: &str,
         new_path: &str,
         context_lines: Option<u32>,
-        selection: Option<GitLabDiffSelectionDto>,
-        refs: Option<GitLabDiffRefsDto>,
+        selection: Option<ReviewDiffSelection>,
+        refs: Option<DiffRefs>,
     ) -> AppResult<String> {
         validate_diff_path(old_path)?;
         validate_diff_path(new_path)?;
@@ -2418,9 +2432,9 @@ impl GitLabService {
 
     async fn cached_file_patch(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         project_id: i64,
-        refs: &GitLabDiffRefsDto,
+        refs: &DiffRefs,
         old_path: &str,
         new_path: &str,
         context_lines: Option<u32>,
@@ -2460,9 +2474,9 @@ impl GitLabService {
 
     async fn compute_file_patch(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         project_id: i64,
-        refs: &GitLabDiffRefsDto,
+        refs: &DiffRefs,
         old_path: &str,
         new_path: &str,
         context_lines: Option<u32>,
@@ -2562,9 +2576,9 @@ impl GitLabService {
         iid: i64,
         path: &str,
         side: &str,
-        selection: Option<GitLabDiffSelectionDto>,
-        refs: Option<GitLabDiffRefsDto>,
-    ) -> AppResult<GitLabDiffBlobDto> {
+        selection: Option<ReviewDiffSelection>,
+        refs: Option<DiffRefs>,
+    ) -> AppResult<ReviewDiffBlob> {
         validate_diff_path(path)?;
         if !matches!(side, "old" | "new") {
             return Err(AppError::InvalidInput("Diff blob side is invalid".into()));
@@ -2590,12 +2604,12 @@ impl GitLabService {
 
     async fn cached_file_blob(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         project_id: i64,
-        refs: &GitLabDiffRefsDto,
+        refs: &DiffRefs,
         path: &str,
         side: &str,
-    ) -> AppResult<GitLabDiffBlobDto> {
+    ) -> AppResult<ReviewDiffBlob> {
         validate_diff_path(path)?;
         if !matches!(side, "old" | "new") {
             return Err(AppError::InvalidInput("Diff blob side is invalid".into()));
@@ -2617,12 +2631,12 @@ impl GitLabService {
 
     async fn compute_file_blob(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         project_id: i64,
-        refs: &GitLabDiffRefsDto,
+        refs: &DiffRefs,
         path: &str,
         side: &str,
-    ) -> AppResult<GitLabDiffBlobDto> {
+    ) -> AppResult<ReviewDiffBlob> {
         validate_diff_path(path)?;
         if !matches!(side, "old" | "new") {
             return Err(AppError::InvalidInput("Diff blob side is invalid".into()));
@@ -2640,7 +2654,7 @@ impl GitLabService {
         let media_type = supported_image_media_type(&output).ok_or_else(|| {
             AppError::InvalidInput("Binary diff preview supports PNG, JPEG, GIF, and WebP".into())
         })?;
-        Ok(GitLabDiffBlobDto {
+        Ok(ReviewDiffBlob {
             side: side.into(),
             path: path.into(),
             media_type: media_type.into(),
@@ -2651,10 +2665,10 @@ impl GitLabService {
 
     async fn diff_merge_request(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         project_id: i64,
         iid: i64,
-    ) -> AppResult<GitLabMergeRequestDto> {
+    ) -> AppResult<ReviewRequest> {
         let mr: RemoteMergeRequest = self
             .request(
                 connection,
@@ -2673,12 +2687,12 @@ impl GitLabService {
 
     async fn file_snapshot(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         project_id: i64,
         iid: i64,
-        selection: Option<GitLabDiffSelectionDto>,
-        refs: Option<GitLabDiffRefsDto>,
-    ) -> AppResult<(GitLabDiffRefsDto, bool)> {
+        selection: Option<ReviewDiffSelection>,
+        refs: Option<DiffRefs>,
+    ) -> AppResult<(DiffRefs, bool)> {
         if let Some(refs) = refs {
             if selection.as_ref().is_some_and(|selection| {
                 !matches!(selection.mode.as_str(), "target" | "commit" | "version")
@@ -2705,10 +2719,10 @@ impl GitLabService {
 
     async fn restore_file_objects(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         project_id: i64,
         iid: i64,
-        refs: &GitLabDiffRefsDto,
+        refs: &DiffRefs,
     ) -> AppResult<bool> {
         if self
             .git_cache_contains_refs(
@@ -2727,12 +2741,12 @@ impl GitLabService {
 
     async fn resolve_diff_selection(
         &self,
-        connection: &GitLabConnectionDto,
-        mr: &GitLabMergeRequestDto,
+        connection: &Connection,
+        mr: &ReviewRequest,
         project_id: i64,
         iid: i64,
-        selection: Option<GitLabDiffSelectionDto>,
-    ) -> AppResult<(GitLabDiffSelectionDto, GitLabDiffRefsDto, bool)> {
+        selection: Option<ReviewDiffSelection>,
+    ) -> AppResult<(ReviewDiffSelection, DiffRefs, bool)> {
         let current = mr
             .diff_refs
             .clone()
@@ -2751,7 +2765,7 @@ impl GitLabService {
             .into_iter()
             .next()
             .ok_or_else(|| AppError::NotFound("GitLab merge request version".into()))?;
-        let latest = GitLabDiffRefsDto {
+        let latest = DiffRefs {
             base_sha: version.base_commit_sha,
             start_sha: version.start_commit_sha,
             head_sha: version.head_commit_sha,
@@ -2762,7 +2776,7 @@ impl GitLabService {
             ));
         }
 
-        let selection = selection.unwrap_or(GitLabDiffSelectionDto {
+        let selection = selection.unwrap_or(ReviewDiffSelection {
             mode: "target".into(),
             commit_sha: None,
             version_id: None,
@@ -2787,7 +2801,7 @@ impl GitLabService {
                 )
                 .await?;
             let version = response.json::<RemoteVersionSummary>().await?;
-            let refs = GitLabDiffRefsDto {
+            let refs = DiffRefs {
                 base_sha: version.base_commit_sha,
                 start_sha: version.start_commit_sha,
                 head_sha: version.head_commit_sha,
@@ -2829,13 +2843,13 @@ impl GitLabService {
                 .ok_or_else(|| {
                     AppError::InvalidInput("A root commit cannot be shown as a parent diff".into())
                 })?;
-            GitLabDiffRefsDto {
+            DiffRefs {
                 base_sha: parent.clone(),
                 start_sha: parent,
                 head_sha: commit.id,
             }
         } else {
-            GitLabDiffRefsDto {
+            DiffRefs {
                 base_sha: latest.base_sha,
                 start_sha: latest.start_sha,
                 head_sha: commit.id,
@@ -2850,7 +2864,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         iid: i64,
-    ) -> AppResult<Vec<GitLabDiscussionDto>> {
+    ) -> AppResult<Vec<ReviewThread>> {
         let connection = self.get_connection(connection_id)?;
         let mut page = 1_u32;
         let mut values = Vec::new();
@@ -2884,7 +2898,7 @@ impl GitLabService {
         }
         let discussions = values
             .into_iter()
-            .map(|value| GitLabDiscussionDto {
+            .map(|value| ReviewThread {
                 id: value.id,
                 individual_note: value.individual_note,
                 notes: Value::Array(value.notes),
@@ -2910,10 +2924,7 @@ impl GitLabService {
         Ok(discussions)
     }
 
-    pub async fn create_comment(
-        &self,
-        mut input: GitLabCommentInput,
-    ) -> AppResult<GitLabDiscussionDto> {
+    pub async fn create_comment(&self, mut input: ReviewCommentInput) -> AppResult<ReviewThread> {
         let project_id = parse_id(&input.project_id, "GitLab project id")?;
         let iid = parse_id(&input.merge_request_iid, "GitLab merge request iid")?;
         let body = normalized_comment_body(&input.body)?;
@@ -2930,7 +2941,7 @@ impl GitLabService {
                     &mr,
                     project_id,
                     iid,
-                    Some(GitLabDiffSelectionDto {
+                    Some(ReviewDiffSelection {
                         mode: "commit".into(),
                         commit_sha: Some(commit_sha.clone()),
                         version_id: None,
@@ -3075,7 +3086,7 @@ impl GitLabService {
             }
             Value::Array(vec![note])
         });
-        let discussion = GitLabDiscussionDto {
+        let discussion = ReviewThread {
             id: discussion_id,
             individual_note: false,
             notes,
@@ -3085,10 +3096,7 @@ impl GitLabService {
         Ok(discussion)
     }
 
-    pub async fn update_note(
-        &self,
-        input: GitLabNoteUpdateInput,
-    ) -> AppResult<GitLabDiscussionDto> {
+    pub async fn update_note(&self, input: ReviewNoteUpdateInput) -> AppResult<ReviewThread> {
         let project_id = parse_id(&input.project_id, "GitLab project id")?;
         let iid = parse_id(&input.merge_request_iid, "GitLab merge request iid")?;
         validate_remote_id(&input.discussion_id)?;
@@ -3107,7 +3115,7 @@ impl GitLabService {
             )
             .await?;
         let note: Value = response.json().await?;
-        let discussion = GitLabDiscussionDto {
+        let discussion = ReviewThread {
             id: input.discussion_id,
             individual_note: false,
             notes: Value::Array(vec![note]),
@@ -3122,7 +3130,7 @@ impl GitLabService {
         iid: i64,
         discussion_id: &str,
         note_id: i64,
-    ) -> AppResult<Vec<GitLabDiscussionDto>> {
+    ) -> AppResult<Vec<ReviewThread>> {
         validate_remote_id(discussion_id)?;
         let connection = self.get_connection(connection_id)?;
         self.request(
@@ -3143,7 +3151,7 @@ impl GitLabService {
         project_id: i64,
         iid: i64,
         note_id: Option<i64>,
-    ) -> AppResult<Vec<GitLabAwardEmojiDto>> {
+    ) -> AppResult<Vec<ReviewAwardEmoji>> {
         let connection = self.get_connection(connection_id)?;
         let path = award_emoji_path(project_id, iid, note_id);
         let response = self
@@ -3169,7 +3177,7 @@ impl GitLabService {
         iid: i64,
         note_id: Option<i64>,
         name: &str,
-    ) -> AppResult<GitLabAwardEmojiDto> {
+    ) -> AppResult<ReviewAwardEmoji> {
         validate_emoji_name(name)?;
         let connection = self.get_connection(connection_id)?;
         let response = self
@@ -3211,7 +3219,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         iid: i64,
-    ) -> AppResult<Vec<GitLabDiscussionDto>> {
+    ) -> AppResult<Vec<ReviewThread>> {
         let connection = self.get_connection(connection_id)?;
         self.request(
             &connection,
@@ -3228,7 +3236,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         iid: i64,
-    ) -> AppResult<Vec<crate::models::GitLabOutboxItemDto>> {
+    ) -> AppResult<Vec<crate::models::ReviewOutboxItem>> {
         self.db.gitlab_outbox_list(connection_id, project_id, iid)
     }
 
@@ -3255,8 +3263,8 @@ impl GitLabService {
 
     pub async fn operate_merge_request(
         &self,
-        input: GitLabMergeRequestOperationInput,
-    ) -> AppResult<GitLabMergeRequestDto> {
+        input: ReviewMergeRequestOperationInput,
+    ) -> AppResult<ReviewRequest> {
         let project_id = parse_id(&input.project_id, "GitLab project id")?;
         let iid = parse_id(&input.merge_request_iid, "GitLab merge request iid")?;
         let connection = self.get_connection(&input.connection_id)?;
@@ -3410,7 +3418,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         iid: i64,
-    ) -> AppResult<GitLabApprovalStateDto> {
+    ) -> AppResult<ReviewApprovalState> {
         let mut connection = self.get_connection(connection_id)?;
         if connection.remote_user_id.is_none() && connection.remote_username.is_none() {
             let response = self.request(&connection, Method::GET, "user", None).await?;
@@ -3449,8 +3457,8 @@ impl GitLabService {
 
     pub async fn create_approval_rule(
         &self,
-        input: &GitLabApprovalRuleInputDto,
-    ) -> AppResult<GitLabApprovalStateDto> {
+        input: &ReviewApprovalRuleInput,
+    ) -> AppResult<ReviewApprovalState> {
         let connection = self.get_connection(&input.connection_id)?;
         let project_id = parse_positive_gitlab_id(&input.project_id, "project")?;
         let iid = parse_positive_gitlab_id(&input.merge_request_iid, "merge request")?;
@@ -3468,8 +3476,8 @@ impl GitLabService {
 
     pub async fn update_approval_rule(
         &self,
-        input: &GitLabApprovalRuleInputDto,
-    ) -> AppResult<GitLabApprovalStateDto> {
+        input: &ReviewApprovalRuleInput,
+    ) -> AppResult<ReviewApprovalState> {
         let connection = self.get_connection(&input.connection_id)?;
         let project_id = parse_positive_gitlab_id(&input.project_id, "project")?;
         let iid = parse_positive_gitlab_id(&input.merge_request_iid, "merge request")?;
@@ -3495,7 +3503,7 @@ impl GitLabService {
         project_id: i64,
         iid: i64,
         rule_id: i64,
-    ) -> AppResult<GitLabApprovalStateDto> {
+    ) -> AppResult<ReviewApprovalState> {
         let connection = self.get_connection(connection_id)?;
         self.request(
             &connection,
@@ -3512,7 +3520,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         search: Option<&str>,
-    ) -> AppResult<Vec<GitLabUserDto>> {
+    ) -> AppResult<Vec<ReviewUser>> {
         let connection = self.get_connection(connection_id)?;
         let search = search.map(str::trim).filter(|value| !value.is_empty());
         if search.is_some_and(|value| value.len() > 200 || value.chars().any(char::is_control)) {
@@ -3550,7 +3558,7 @@ impl GitLabService {
         project_id: i64,
         kind: &str,
         search: &str,
-    ) -> AppResult<Vec<GitLabReferenceSuggestionDto>> {
+    ) -> AppResult<Vec<ReviewReferenceSuggestion>> {
         if !matches!(kind, "issue" | "merge_request") {
             return Err(AppError::InvalidInput(
                 "GitLab reference kind is invalid".into(),
@@ -3610,7 +3618,7 @@ impl GitLabService {
                     .and_then(Value::as_i64)
                     .ok_or_else(|| AppError::Runtime("GitLab reference has no IID".into()))?
                     .to_string();
-                Ok(GitLabReferenceSuggestionDto {
+                Ok(ReviewReferenceSuggestion {
                     kind: kind.into(),
                     reference: format!("{marker}{iid}"),
                     iid,
@@ -3634,7 +3642,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         iid: i64,
-    ) -> AppResult<GitLabTodoStateDto> {
+    ) -> AppResult<ReviewTodoState> {
         let connection = self.get_connection(connection_id)?;
         let mut page = 1_u32;
         loop {
@@ -3663,7 +3671,7 @@ impl GitLabService {
                 }
                 Some(value.get("id")?.as_i64()?.to_string())
             }) {
-                return Ok(GitLabTodoStateDto {
+                return Ok(ReviewTodoState {
                     pending: true,
                     todo_id: Some(todo_id),
                 });
@@ -3671,7 +3679,7 @@ impl GitLabService {
             match next_page {
                 Some(next) if next > page => page = next,
                 _ => {
-                    return Ok(GitLabTodoStateDto {
+                    return Ok(ReviewTodoState {
                         pending: false,
                         todo_id: None,
                     })
@@ -3686,7 +3694,7 @@ impl GitLabService {
         project_id: i64,
         iid: i64,
         action: &str,
-    ) -> AppResult<GitLabTodoStateDto> {
+    ) -> AppResult<ReviewTodoState> {
         let connection = self.get_connection(connection_id)?;
         match action {
             "add" => {
@@ -3726,7 +3734,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         search: Option<&str>,
-    ) -> AppResult<Vec<GitLabLabelDto>> {
+    ) -> AppResult<Vec<ReviewLabel>> {
         let connection = self.get_connection(connection_id)?;
         let query = {
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
@@ -3755,7 +3763,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         search: Option<&str>,
-    ) -> AppResult<Vec<GitLabMilestoneDto>> {
+    ) -> AppResult<Vec<ReviewMilestone>> {
         let connection = self.get_connection(connection_id)?;
         let query = {
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
@@ -3835,8 +3843,8 @@ impl GitLabService {
 
     pub async fn upload_attachment(
         &self,
-        input: GitLabAttachmentUploadInput,
-    ) -> AppResult<GitLabAttachmentDto> {
+        input: ReviewAttachmentUploadInput,
+    ) -> AppResult<ReviewAttachment> {
         let project_id = parse_id(&input.project_id, "GitLab project id")?;
         let source = PathBuf::from(input.source_path.trim());
         if !source.is_absolute() {
@@ -3892,8 +3900,8 @@ impl GitLabService {
 
     pub async fn assign_merge_request(
         &self,
-        input: GitLabAssignmentInput,
-    ) -> AppResult<GitLabMergeRequestDto> {
+        input: ReviewAssignmentInput,
+    ) -> AppResult<ReviewRequest> {
         let project_id = parse_id(&input.project_id, "GitLab project id")?;
         let iid = parse_id(&input.merge_request_iid, "GitLab merge request iid")?;
         let assignee_ids = validated_assignee_ids(&input.assignee_ids)?;
@@ -3921,8 +3929,8 @@ impl GitLabService {
 
     pub async fn create_merge_request(
         &self,
-        input: GitLabMergeRequestCreateInput,
-    ) -> AppResult<GitLabMergeRequestDto> {
+        input: ReviewMergeRequestCreateInput,
+    ) -> AppResult<ReviewRequest> {
         let project_id = parse_id(&input.project_id, "GitLab project id")?;
         validate_branch(&input.source_branch)?;
         validate_branch(&input.target_branch)?;
@@ -4005,7 +4013,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         iid: i64,
-    ) -> AppResult<GitLabRelationshipSummaryDto> {
+    ) -> AppResult<ReviewRelationshipSummary> {
         let connection = self.get_connection(connection_id)?;
         let base = format!("projects/{project_id}/merge_requests/{iid}");
         let blocks = self
@@ -4027,7 +4035,7 @@ impl GitLabService {
         if closes_issues.is_none() {
             unavailable.push("closes_issues".into());
         }
-        Ok(GitLabRelationshipSummaryDto {
+        Ok(ReviewRelationshipSummary {
             blocks: blocks.unwrap_or_else(|| Value::Array(Vec::new())),
             blockees: blockees.unwrap_or_else(|| Value::Array(Vec::new())),
             closes_issues: closes_issues.unwrap_or_else(|| Value::Array(Vec::new())),
@@ -4040,7 +4048,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         sha: &str,
-    ) -> AppResult<GitLabDeploymentSummaryDto> {
+    ) -> AppResult<ReviewDeploymentSummary> {
         validate_sha(sha)?;
         let connection = self.get_connection(connection_id)?;
         let deployments = self
@@ -4064,7 +4072,7 @@ impl GitLabService {
         if environments.is_none() {
             unavailable.push("environments".into());
         }
-        Ok(GitLabDeploymentSummaryDto {
+        Ok(ReviewDeploymentSummary {
             deployments: deployments.unwrap_or_else(|| Value::Array(Vec::new())),
             environments: environments.unwrap_or_else(|| Value::Array(Vec::new())),
             unavailable,
@@ -4076,7 +4084,7 @@ impl GitLabService {
         connection_id: &str,
         project_id: i64,
         iid: i64,
-    ) -> AppResult<GitLabTimeStatsDto> {
+    ) -> AppResult<ReviewTimeStats> {
         let connection = self.get_connection(connection_id)?;
         Ok(self
             .request(
@@ -4086,14 +4094,14 @@ impl GitLabService {
                 None,
             )
             .await?
-            .json::<GitLabTimeStatsDto>()
+            .json::<ReviewTimeStats>()
             .await?)
     }
 
     pub async fn time_tracking(
         &self,
-        input: GitLabTimeTrackingInput,
-    ) -> AppResult<GitLabTimeStatsDto> {
+        input: ReviewTimeTrackingInput,
+    ) -> AppResult<ReviewTimeStats> {
         let project_id = parse_id(&input.project_id, "GitLab project id")?;
         let iid = parse_id(&input.merge_request_iid, "GitLab merge request iid")?;
         let endpoint = match input.action.as_str() {
@@ -4142,11 +4150,11 @@ impl GitLabService {
                 Some(Value::Object(payload)),
             )
             .await?
-            .json::<GitLabTimeStatsDto>()
+            .json::<ReviewTimeStats>()
             .await?)
     }
 
-    pub async fn revert_commit(&self, input: GitLabCommitRevertInput) -> AppResult<Value> {
+    pub async fn revert_commit(&self, input: ReviewCommitRevertInput) -> AppResult<Value> {
         let project_id = parse_id(&input.project_id, "GitLab project id")?;
         validate_sha(&input.commit_sha)?;
         validate_branch(&input.branch)?;
@@ -4222,8 +4230,8 @@ impl GitLabService {
 
     pub async fn update_merge_request(
         &self,
-        input: GitLabMergeRequestUpdateInput,
-    ) -> AppResult<GitLabMergeRequestDto> {
+        input: ReviewMergeRequestUpdateInput,
+    ) -> AppResult<ReviewRequest> {
         let project_id = parse_id(&input.project_id, "GitLab project id")?;
         let iid = parse_id(&input.merge_request_iid, "GitLab merge request iid")?;
         let mut payload = serde_json::Map::new();
@@ -4336,7 +4344,7 @@ impl GitLabService {
         iid: i64,
         discussion_id: &str,
         resolved: bool,
-    ) -> AppResult<GitLabDiscussionDto> {
+    ) -> AppResult<ReviewThread> {
         if discussion_id.is_empty()
             || discussion_id.len() > 512
             || discussion_id.chars().any(char::is_control)
@@ -4355,7 +4363,7 @@ impl GitLabService {
             )
             .await?;
         let value: RemoteDiscussion = response.json().await?;
-        let discussion = GitLabDiscussionDto {
+        let discussion = ReviewThread {
             id: value.id,
             individual_note: value.individual_note,
             notes: Value::Array(value.notes),
@@ -4365,7 +4373,7 @@ impl GitLabService {
         Ok(discussion)
     }
 
-    pub fn watch_rules(&self, connection_id: Option<&str>) -> AppResult<Vec<GitLabWatchRuleDto>> {
+    pub fn watch_rules(&self, connection_id: Option<&str>) -> AppResult<Vec<ReviewWatchRule>> {
         self.db.gitlab_watch_rules(connection_id)
     }
 
@@ -4375,19 +4383,19 @@ impl GitLabService {
         project_id: i64,
         project_path: &str,
         enabled: bool,
-    ) -> AppResult<GitLabWatchRuleDto> {
+    ) -> AppResult<ReviewWatchRule> {
         self.db
             .gitlab_project_watch_set(connection_id, project_id, project_path, enabled)
     }
 
-    pub fn notification_preferences(&self) -> AppResult<GitLabNotificationPreferencesDto> {
+    pub fn notification_preferences(&self) -> AppResult<ReviewNotificationPreferences> {
         self.db.gitlab_notification_preferences()
     }
 
     pub fn set_notification_preferences(
         &self,
-        value: GitLabNotificationPreferencesDto,
-    ) -> AppResult<GitLabNotificationPreferencesDto> {
+        value: ReviewNotificationPreferences,
+    ) -> AppResult<ReviewNotificationPreferences> {
         self.db.gitlab_notification_preferences_set(&value)
     }
 
@@ -4472,7 +4480,7 @@ impl GitLabService {
                             .await;
                     }
                     if let Some(event_kind) = event_kind {
-                        discovered.push(GitLabPollEventDto {
+                        discovered.push(ReviewPollEvent {
                             event_kind,
                             merge_request: mr,
                         });
@@ -4525,9 +4533,18 @@ impl GitLabService {
 
     async fn authentication(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         target: &Url,
     ) -> AppResult<GitLabAuthentication> {
+        if self
+            .db
+            .forge_connection(&connection.id)
+            .is_ok_and(|v| v.auth_method == "oauth")
+        {
+            return Ok(GitLabAuthentication::OAuth(
+                self.oauth.token(&connection.id).await?,
+            ));
+        }
         if let Some(token) = self.secrets.get(&token_account(&connection.id))? {
             return Ok(GitLabAuthentication::Token(token));
         }
@@ -4558,7 +4575,7 @@ impl GitLabService {
 
     async fn web_session_cookie_header(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         target: &Url,
     ) -> AppResult<Zeroizing<String>> {
         let store_id = self.db.gitlab_web_session_store_id(&connection.id)?;
@@ -4763,7 +4780,7 @@ impl GitLabService {
 
     async fn web_session_csrf_token(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         authentication: &GitLabAuthentication,
     ) -> AppResult<Option<Zeroizing<String>>> {
         let GitLabAuthentication::WebSession(cookie_header) = authentication else {
@@ -4842,7 +4859,7 @@ impl GitLabService {
         Ok(Some(token))
     }
 
-    fn ensure_web_session_host(&self, connection: &GitLabConnectionDto) -> AppResult<bool> {
+    fn ensure_web_session_host(&self, connection: &Connection) -> AppResult<bool> {
         let app = self.app.as_ref().ok_or_else(|| {
             AppError::InvalidInput(
                 "GitLab web session is unavailable; open GitLab web login first".into(),
@@ -4910,9 +4927,9 @@ impl GitLabService {
         }
     }
 
-    async fn request(
+    pub(crate) async fn request(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         method: Method,
         path: &str,
         body: Option<Value>,
@@ -4981,7 +4998,7 @@ impl GitLabService {
 
     async fn artifact_response(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         path: &str,
     ) -> AppResult<reqwest::Response> {
         let api_origin = Url::parse(&connection.api_base_url)?;
@@ -5034,7 +5051,7 @@ impl GitLabService {
 
     async fn optional_array_request(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         path: &str,
     ) -> AppResult<Option<Value>> {
         match self.request(connection, Method::GET, path, None).await {
@@ -5056,11 +5073,11 @@ impl GitLabService {
 
     async fn local_diff_files(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         project_id: i64,
-        refs: &GitLabDiffRefsDto,
+        refs: &DiffRefs,
         ignore_whitespace: bool,
-    ) -> AppResult<Vec<GitLabDiffFileDto>> {
+    ) -> AppResult<Vec<DiffFile>> {
         let cache = self.cache_path(&connection.id, project_id);
         self.diff_cache
             .get_or_try_init(
@@ -5079,11 +5096,11 @@ impl GitLabService {
 
     async fn compute_diff_files(
         &self,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         project_id: i64,
-        refs: &GitLabDiffRefsDto,
+        refs: &DiffRefs,
         ignore_whitespace: bool,
-    ) -> AppResult<Vec<GitLabDiffFileDto>> {
+    ) -> AppResult<Vec<DiffFile>> {
         let cache = self.cache_path(&connection.id, project_id);
         let output = if ignore_whitespace {
             self.git_output(
@@ -5150,9 +5167,9 @@ impl GitLabService {
 
     async fn prepare_git_cache(
         &self,
-        connection: &GitLabConnectionDto,
-        mr: &GitLabMergeRequestDto,
-        refs: &GitLabDiffRefsDto,
+        connection: &Connection,
+        mr: &ReviewRequest,
+        refs: &DiffRefs,
     ) -> AppResult<()> {
         validate_sha(&refs.base_sha)?;
         validate_sha(&refs.head_sha)?;
@@ -5252,8 +5269,8 @@ impl GitLabService {
     async fn git_cache_contains_refs(
         &self,
         cache: &Path,
-        connection: &GitLabConnectionDto,
-        refs: &GitLabDiffRefsDto,
+        connection: &Connection,
+        refs: &DiffRefs,
     ) -> bool {
         if !cache.join("HEAD").exists() {
             return false;
@@ -5305,7 +5322,7 @@ impl GitLabService {
             if total <= LIMIT {
                 break;
             }
-            if path == keep {
+            if path == keep || self.diff_cache.busy(&path) {
                 continue;
             }
             std::fs::remove_dir_all(&path)?;
@@ -5317,7 +5334,7 @@ impl GitLabService {
     async fn git_output<const N: usize>(
         &self,
         cache: &Path,
-        connection: &GitLabConnectionDto,
+        connection: &Connection,
         args: [&str; N],
     ) -> AppResult<Vec<u8>> {
         let git = which::which("git")
@@ -5434,7 +5451,7 @@ async fn read_git_stream(
 }
 
 fn git_operation_error<const N: usize>(
-    connection: &GitLabConnectionDto,
+    connection: &Connection,
     transport: GitRepositoryTransport,
     args: &[&str; N],
     status: i32,
@@ -5480,7 +5497,7 @@ fn comment_content_digest(
     parent_discussion_id: Option<&str>,
     body: &str,
     position: Option<&Value>,
-    refs: Option<&GitLabDiffRefsDto>,
+    refs: Option<&DiffRefs>,
 ) -> AppResult<String> {
     let canonical = json!({
         "body": body,
@@ -5543,7 +5560,7 @@ struct RemoteReviewer {
 
 impl RemoteReviewer {
     fn into_value(self) -> Option<Value> {
-        let mut value = serde_json::to_value(GitLabUserDto::from(self.user)).ok()?;
+        let mut value = serde_json::to_value(ReviewUser::from(self.user)).ok()?;
         let object = value.as_object_mut()?;
         object.insert("reviewState".into(), Value::String(self.state));
         if let Some(created_at) = self.created_at {
@@ -5553,7 +5570,7 @@ impl RemoteReviewer {
     }
 }
 
-impl From<RemoteProjectUser> for GitLabUserDto {
+impl From<RemoteProjectUser> for ReviewUser {
     fn from(value: RemoteProjectUser) -> Self {
         Self {
             id: value.id.to_string(),
@@ -5575,7 +5592,7 @@ struct RemoteLabel {
     description: Option<String>,
 }
 
-impl From<RemoteLabel> for GitLabLabelDto {
+impl From<RemoteLabel> for ReviewLabel {
     fn from(value: RemoteLabel) -> Self {
         Self {
             id: value.id.to_string(),
@@ -5606,7 +5623,7 @@ struct RemoteAttachment {
     markdown: String,
 }
 
-impl From<RemoteAttachment> for GitLabAttachmentDto {
+impl From<RemoteAttachment> for ReviewAttachment {
     fn from(value: RemoteAttachment) -> Self {
         Self {
             alt: value.alt,
@@ -5617,7 +5634,7 @@ impl From<RemoteAttachment> for GitLabAttachmentDto {
     }
 }
 
-impl From<RemoteMilestone> for GitLabMilestoneDto {
+impl From<RemoteMilestone> for ReviewMilestone {
     fn from(value: RemoteMilestone) -> Self {
         Self {
             id: value.id.to_string(),
@@ -5705,17 +5722,13 @@ struct RemoteMergeRequest {
 }
 
 impl RemoteMergeRequest {
-    fn into_dto(
-        self,
-        connection_id: &str,
-        watched: &[GitLabWatchRuleDto],
-    ) -> GitLabMergeRequestDto {
+    fn into_dto(self, connection_id: &str, watched: &[ReviewWatchRule]) -> ReviewRequest {
         let project_path = self
             .references
             .as_ref()
             .and_then(|value| value.full.rsplit_once('!').map(|value| value.0.to_owned()))
             .unwrap_or_else(|| project_path_from_web_url(&self.web_url));
-        GitLabMergeRequestDto {
+        ReviewRequest {
             connection_id: connection_id.into(),
             project_id: self.target_project_id.to_string(),
             project_path,
@@ -5792,7 +5805,7 @@ struct RemoteDiffRefs {
     start_sha: String,
     head_sha: String,
 }
-impl From<RemoteDiffRefs> for GitLabDiffRefsDto {
+impl From<RemoteDiffRefs> for DiffRefs {
     fn from(value: RemoteDiffRefs) -> Self {
         Self {
             base_sha: value.base_sha,
@@ -5817,8 +5830,8 @@ struct RemoteVersionSummary {
 }
 
 impl RemoteVersionSummary {
-    fn into_dto(self, current: bool) -> GitLabDiffVersionSummaryDto {
-        GitLabDiffVersionSummaryDto {
+    fn into_dto(self, current: bool) -> ReviewDiffVersionSummary {
+        ReviewDiffVersionSummary {
             id: self.id.to_string(),
             base_commit_sha: self.base_commit_sha,
             start_commit_sha: self.start_commit_sha,
@@ -5851,7 +5864,7 @@ struct RemoteCommit {
     web_url: String,
 }
 
-impl From<RemoteCommit> for GitLabCommitDto {
+impl From<RemoteCommit> for ReviewCommit {
     fn from(value: RemoteCommit) -> Self {
         Self {
             id: value.id,
@@ -5891,7 +5904,7 @@ struct RemotePipeline {
     user: Option<Value>,
 }
 
-impl From<RemotePipeline> for GitLabPipelineDto {
+impl From<RemotePipeline> for CiRun {
     fn from(value: RemotePipeline) -> Self {
         Self {
             id: value.id.to_string(),
@@ -5935,7 +5948,7 @@ struct RemoteJob {
     user: Option<Value>,
 }
 
-impl From<RemoteJob> for GitLabJobDto {
+impl From<RemoteJob> for ReviewJob {
     fn from(value: RemoteJob) -> Self {
         Self {
             id: value.id.to_string(),
@@ -5970,7 +5983,7 @@ struct RemoteAwardEmoji {
     user: Value,
 }
 
-impl From<RemoteAwardEmoji> for GitLabAwardEmojiDto {
+impl From<RemoteAwardEmoji> for ReviewAwardEmoji {
     fn from(value: RemoteAwardEmoji) -> Self {
         Self {
             id: value.id.to_string(),
@@ -6000,7 +6013,7 @@ struct RemoteProjectSummary {
     can_create_merge_request_in: bool,
 }
 
-impl From<RemoteProjectSummary> for GitLabProjectDto {
+impl From<RemoteProjectSummary> for ReviewProject {
     fn from(value: RemoteProjectSummary) -> Self {
         Self {
             id: value.id.to_string(),
@@ -6035,7 +6048,7 @@ struct RemoteBranchCommit {
     id: String,
 }
 
-impl From<RemoteBranch> for GitLabBranchDto {
+impl From<RemoteBranch> for ReviewBranch {
     fn from(value: RemoteBranch) -> Self {
         Self {
             name: value.name,
@@ -6049,10 +6062,7 @@ impl From<RemoteBranch> for GitLabBranchDto {
     }
 }
 
-fn approval_state_from_value(
-    connection: &GitLabConnectionDto,
-    value: &Value,
-) -> GitLabApprovalStateDto {
+fn approval_state_from_value(connection: &Connection, value: &Value) -> ReviewApprovalState {
     let approved_by = value
         .get("approved_by")
         .and_then(Value::as_array)
@@ -6060,7 +6070,7 @@ fn approval_state_from_value(
         .flatten()
         .filter_map(|entry| {
             let user = entry.get("user")?;
-            Some(GitLabApprovalUserDto {
+            Some(ReviewApprovalUser {
                 id: value_string(user.get("id")),
                 name: user
                     .get("name")
@@ -6093,7 +6103,7 @@ fn approval_state_from_value(
                 .as_deref()
                 .is_some_and(|username| username == user.username)
     });
-    GitLabApprovalStateDto {
+    ReviewApprovalState {
         approved: value
             .get("approved")
             .and_then(Value::as_bool)
@@ -6125,7 +6135,7 @@ fn parse_positive_gitlab_id(value: &str, label: &str) -> AppResult<i64> {
     Ok(parsed)
 }
 
-fn approval_rule_payload(input: &GitLabApprovalRuleInputDto, creating: bool) -> AppResult<Value> {
+fn approval_rule_payload(input: &ReviewApprovalRuleInput, creating: bool) -> AppResult<Value> {
     let name = input.name.trim();
     if name.is_empty() || name.len() > 1024 || name.chars().any(char::is_control) {
         return Err(AppError::InvalidInput(
@@ -6166,7 +6176,7 @@ fn value_string(value: Option<&Value>) -> String {
         .unwrap_or_default()
 }
 
-fn explicit_merge_request_list_path(query: &GitLabMergeRequestQueryDto) -> AppResult<String> {
+fn explicit_merge_request_list_path(query: &ReviewMergeRequestQuery) -> AppResult<String> {
     let page = query.page.unwrap_or(1).max(1);
     let per_page = query.per_page.unwrap_or(50);
     if per_page == 0 || per_page > 100 {
@@ -6389,17 +6399,14 @@ fn validate_pipeline_inputs(value: &Value) -> AppResult<()> {
     Ok(())
 }
 
-fn page_info_from_headers(
-    headers: &HeaderMap,
-    query: &GitLabMergeRequestQueryDto,
-) -> GitLabPageInfoDto {
+fn page_info_from_headers(headers: &HeaderMap, query: &ReviewMergeRequestQuery) -> ReviewPageInfo {
     let parse_u32 = |name: &str| {
         headers
             .get(name)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u32>().ok())
     };
-    GitLabPageInfoDto {
+    ReviewPageInfo {
         page: parse_u32("x-page").unwrap_or_else(|| query.page.unwrap_or(1).max(1)),
         per_page: parse_u32("x-per-page")
             .unwrap_or_else(|| query.per_page.unwrap_or(50).clamp(1, 100)),
@@ -6432,9 +6439,9 @@ fn validate_page_request(page: u32, per_page: u32) -> AppResult<()> {
 }
 
 fn filter_cached_merge_requests(
-    mut items: Vec<GitLabMergeRequestDto>,
-    query: &GitLabMergeRequestQueryDto,
-) -> Vec<GitLabMergeRequestDto> {
+    mut items: Vec<ReviewRequest>,
+    query: &ReviewMergeRequestQuery,
+) -> Vec<ReviewRequest> {
     items.retain(|item| {
         query
             .state
@@ -6633,7 +6640,7 @@ fn is_gitlab_sign_in_url(url: &Url) -> bool {
     path.ends_with("/users/sign_in") || path.ends_with("/users/auth")
 }
 
-fn web_session_source_signed_out(connection: &GitLabConnectionDto, url: &Url) -> bool {
+fn web_session_source_signed_out(connection: &Connection, url: &Url) -> bool {
     same_gitlab_instance(connection, url) && is_gitlab_sign_in_url(url)
 }
 
@@ -6644,7 +6651,7 @@ fn is_gitlab_remember_cookie(name: &str) -> bool {
 #[cfg(target_os = "macos")]
 fn web_panel_layout(
     _app: &AppHandle,
-    bounds: &GitLabWebPanelBoundsDto,
+    bounds: &ReviewWebPanelBounds,
 ) -> AppResult<(LogicalPosition<f64>, LogicalSize<f64>)> {
     Ok((
         LogicalPosition::new(bounds.x, bounds.y),
@@ -6655,7 +6662,7 @@ fn web_panel_layout(
 #[cfg(not(target_os = "macos"))]
 fn web_panel_layout(
     app: &AppHandle,
-    bounds: &GitLabWebPanelBoundsDto,
+    bounds: &ReviewWebPanelBounds,
 ) -> AppResult<(LogicalPosition<f64>, LogicalSize<f64>)> {
     let window = app
         .get_window("main")
@@ -6679,7 +6686,7 @@ fn web_panel_layout(
 
 #[cfg(any(not(target_os = "macos"), test))]
 fn translated_web_panel_position(
-    bounds: &GitLabWebPanelBoundsDto,
+    bounds: &ReviewWebPanelBounds,
     content_offset_x: f64,
     content_offset_y: f64,
 ) -> LogicalPosition<f64> {
@@ -6689,9 +6696,7 @@ fn translated_web_panel_position(
     )
 }
 
-fn validate_web_panel_bounds(
-    bounds: GitLabWebPanelBoundsDto,
-) -> AppResult<GitLabWebPanelBoundsDto> {
+fn validate_web_panel_bounds(bounds: ReviewWebPanelBounds) -> AppResult<ReviewWebPanelBounds> {
     if !bounds.x.is_finite()
         || !bounds.y.is_finite()
         || !bounds.width.is_finite()
@@ -6708,7 +6713,7 @@ fn validate_web_panel_bounds(
     Ok(bounds)
 }
 
-fn same_gitlab_instance(connection: &GitLabConnectionDto, target: &Url) -> bool {
+fn same_gitlab_instance(connection: &Connection, target: &Url) -> bool {
     let Ok(expected) = Url::parse(&connection.base_url) else {
         return false;
     };
@@ -6803,9 +6808,9 @@ fn discovered_gitlab_site_id(base_url: &str) -> String {
 }
 
 fn matching_gitlab_site(
-    connections: impl IntoIterator<Item = GitLabConnectionDto>,
+    connections: impl IntoIterator<Item = Connection>,
     target: &Url,
-) -> Option<GitLabConnectionDto> {
+) -> Option<Connection> {
     if !valid_web_panel_location(target) {
         return None;
     }
@@ -6820,7 +6825,7 @@ fn matching_gitlab_site(
         })
 }
 
-fn gitlab_diff_navigation_script(connection: &GitLabConnectionDto) -> String {
+fn gitlab_diff_navigation_script(connection: &Connection) -> String {
     GITLAB_DIFF_NAVIGATION_SCRIPT.replace(
         "__MIAOGIT_GITLAB_BASE_URL__",
         &json!(connection.base_url).to_string(),
@@ -6884,7 +6889,7 @@ fn valid_web_panel_url_for_app(app: &AppHandle, target: &Url) -> bool {
 
 fn emit_web_panel_location(
     app: &AppHandle,
-    _connection: &GitLabConnectionDto,
+    _connection: &Connection,
     connection_id: &str,
     page_id: &str,
     target: &Url,
@@ -6903,11 +6908,7 @@ fn emit_web_panel_location(
     }
 }
 
-fn gitlab_web_page_action_allowed(
-    connection: &GitLabConnectionDto,
-    current: &Url,
-    target: &Url,
-) -> bool {
+fn gitlab_web_page_action_allowed(connection: &Connection, current: &Url, target: &Url) -> bool {
     if !valid_web_panel_location(current)
         || !valid_web_panel_location(target)
         || !same_gitlab_instance(connection, current)
@@ -6933,10 +6934,7 @@ fn gitlab_web_page_shortcut(target: &Url) -> Option<u8> {
         .then_some(shortcut_number)
 }
 
-fn validated_web_panel_url(
-    connection: &GitLabConnectionDto,
-    saved_url: Option<&str>,
-) -> AppResult<Url> {
+fn validated_web_panel_url(connection: &Connection, saved_url: Option<&str>) -> AppResult<Url> {
     let fallback = Url::parse(&connection.base_url)?;
     let Some(saved_url) = saved_url else {
         return Ok(fallback);
@@ -6955,7 +6953,7 @@ fn valid_commit_reference(value: &str) -> bool {
     (7..=40).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn parse_commit_url(connection: &GitLabConnectionDto, target: &Url) -> AppResult<(String, String)> {
+fn parse_commit_url(connection: &Connection, target: &Url) -> AppResult<(String, String)> {
     if !valid_web_panel_location(target) || !same_gitlab_instance(connection, target) {
         return Err(AppError::Security(
             "Commit URL is outside the selected GitLab instance".into(),
@@ -7003,9 +7001,9 @@ fn first_commit_parent(bytes: &[u8]) -> AppResult<Option<String>> {
 fn local_diff_request(
     connection_id: &str,
     page_id: &str,
-    connection: &GitLabConnectionDto,
+    connection: &Connection,
     target: &Url,
-) -> Option<GitLabLocalDiffRequestDto> {
+) -> Option<ReviewLocalDiffRequest> {
     if !valid_web_panel_location(target) || !same_gitlab_instance(connection, target) {
         return None;
     }
@@ -7027,7 +7025,7 @@ fn local_diff_request(
             return None;
         }
     }
-    Some(GitLabLocalDiffRequestDto {
+    Some(ReviewLocalDiffRequest {
         request_id: Uuid::now_v7().to_string(),
         connection_id: connection_id.to_owned(),
         browser_connection_id: None,
@@ -7040,7 +7038,7 @@ fn local_diff_request(
 }
 
 fn native_local_diff_navigation_allowed(
-    connection: &GitLabConnectionDto,
+    connection: &Connection,
     current: Option<&Url>,
     explicitly_requested: bool,
 ) -> bool {
@@ -7050,7 +7048,7 @@ fn native_local_diff_navigation_allowed(
         })
 }
 
-fn local_diff_route_key(connection: &GitLabConnectionDto, target: &Url) -> Option<String> {
+fn local_diff_route_key(connection: &Connection, target: &Url) -> Option<String> {
     local_diff_request("route-key", "route-key", connection, target)?;
     web_panel_diff_route_key(target)
 }
@@ -7210,7 +7208,7 @@ fn normalize_instance_url(input: &str) -> AppResult<(String, String, String)> {
     Ok((base_url, api_base_url, normalized_origin))
 }
 
-fn validate_repository_url(connection: &GitLabConnectionDto, value: &str) -> AppResult<()> {
+fn validate_repository_url(connection: &Connection, value: &str) -> AppResult<()> {
     let target = Url::parse(value)?;
     let expected = Url::parse(&connection.base_url)?;
     if target.scheme() != "https"
@@ -7226,7 +7224,7 @@ fn validate_repository_url(connection: &GitLabConnectionDto, value: &str) -> App
     Ok(())
 }
 
-fn validate_ssh_repository_url(connection: &GitLabConnectionDto, value: &str) -> AppResult<()> {
+fn validate_ssh_repository_url(connection: &Connection, value: &str) -> AppResult<()> {
     if value.is_empty()
         || value.len() > 4096
         || value
@@ -7291,7 +7289,7 @@ fn validated_assignee_ids(values: &[String]) -> AppResult<Vec<i64>> {
     Ok(parsed)
 }
 
-fn validated_avatar_url(connection: &GitLabConnectionDto, value: &str) -> AppResult<(Url, bool)> {
+fn validated_avatar_url(connection: &Connection, value: &str) -> AppResult<(Url, bool)> {
     if value.len() > 4096 || value.chars().any(char::is_control) {
         return Err(AppError::InvalidInput(
             "GitLab avatar URL is invalid".into(),
@@ -7462,10 +7460,7 @@ fn outbox_marker_id(body: &str) -> Option<String> {
     Uuid::parse_str(id).ok().map(|value| value.to_string())
 }
 
-fn prepare_comment_position(
-    position: &mut Value,
-    current: Option<&GitLabDiffRefsDto>,
-) -> AppResult<()> {
+fn prepare_comment_position(position: &mut Value, current: Option<&DiffRefs>) -> AppResult<()> {
     let current =
         current.ok_or_else(|| AppError::Runtime("GitLab did not return exact diff refs".into()))?;
     let string = |name: &str| {
@@ -7752,7 +7747,7 @@ fn recent_merge_request_sync_floor(now: DateTime<Utc>) -> String {
 }
 
 fn notification_poll_path(
-    rule: &GitLabWatchRuleDto,
+    rule: &ReviewWatchRule,
     page: usize,
     updated_after: Option<&str>,
 ) -> AppResult<String> {
@@ -7791,10 +7786,7 @@ fn normalize_gitlab_timestamp(value: &str) -> String {
     value.to_owned()
 }
 
-fn parse_merge_request_reference(
-    connection: &GitLabConnectionDto,
-    input: &str,
-) -> AppResult<(String, i64)> {
+fn parse_merge_request_reference(connection: &Connection, input: &str) -> AppResult<(String, i64)> {
     let input = input.trim();
     let (project, iid) = if input.starts_with("https://") {
         let target = Url::parse(input)?;
@@ -7837,116 +7829,6 @@ fn parse_merge_request_reference(
     ))
 }
 
-fn parse_name_status(output: &[u8]) -> AppResult<Vec<GitLabDiffFileDto>> {
-    let parts = output
-        .split(|byte| *byte == 0)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-    let mut files = Vec::new();
-    let mut index = 0;
-    while index < parts.len() {
-        let status = std::str::from_utf8(parts[index])
-            .map_err(|_| AppError::Runtime("Git diff metadata is not UTF-8".into()))?;
-        index += 1;
-        if index >= parts.len() {
-            return Err(AppError::Runtime("Git diff metadata is truncated".into()));
-        }
-        let first = std::str::from_utf8(parts[index])
-            .map_err(|_| AppError::Runtime("Git path is not UTF-8".into()))?
-            .to_owned();
-        index += 1;
-        let (old_path, new_path) = if status.starts_with('R') || status.starts_with('C') {
-            if index >= parts.len() {
-                return Err(AppError::Runtime("Git rename metadata is truncated".into()));
-            }
-            let second = std::str::from_utf8(parts[index])
-                .map_err(|_| AppError::Runtime("Git path is not UTF-8".into()))?
-                .to_owned();
-            index += 1;
-            (first, second)
-        } else {
-            (first.clone(), first)
-        };
-        files.push(GitLabDiffFileDto {
-            old_path,
-            new_path,
-            change_kind: match status.as_bytes().first().copied() {
-                Some(b'A') => "added",
-                Some(b'D') => "deleted",
-                Some(b'R') => "renamed",
-                Some(b'C') => "copied",
-                _ => "modified",
-            }
-            .into(),
-            additions: None,
-            deletions: None,
-            binary: false,
-            too_large: false,
-            patch: None,
-        });
-    }
-    Ok(files)
-}
-
-fn apply_numstat(files: &mut [GitLabDiffFileDto], output: &[u8]) -> AppResult<()> {
-    let file_indexes = files
-        .iter()
-        .enumerate()
-        .flat_map(|(index, file)| {
-            [
-                (file.new_path.clone(), index),
-                (file.old_path.clone(), index),
-            ]
-        })
-        .collect::<HashMap<_, _>>();
-    let mut records = output.split(|byte| *byte == 0);
-    while let Some(record) = records.next() {
-        if record.is_empty() {
-            continue;
-        }
-        let mut fields = record.splitn(3, |byte| *byte == b'\t');
-        let additions = fields
-            .next()
-            .ok_or_else(|| AppError::Runtime("Git numstat additions are missing".into()))?;
-        let deletions = fields
-            .next()
-            .ok_or_else(|| AppError::Runtime("Git numstat deletions are missing".into()))?;
-        let inline_path = fields
-            .next()
-            .ok_or_else(|| AppError::Runtime("Git numstat path is missing".into()))?;
-        let path = if inline_path.is_empty() {
-            records
-                .next()
-                .ok_or_else(|| AppError::Runtime("Git rename source path is missing".into()))?;
-            records
-                .next()
-                .ok_or_else(|| AppError::Runtime("Git rename target path is missing".into()))?
-        } else {
-            inline_path
-        };
-        let path = std::str::from_utf8(path)
-            .map_err(|_| AppError::Runtime("Git numstat path is not UTF-8".into()))?;
-        if let Some(index) = file_indexes.get(path).copied() {
-            let binary = additions == b"-" || deletions == b"-";
-            files[index].binary = binary;
-            files[index].additions = parse_numstat_count(additions)?;
-            files[index].deletions = parse_numstat_count(deletions)?;
-        }
-    }
-    Ok(())
-}
-
-fn parse_numstat_count(value: &[u8]) -> AppResult<Option<i64>> {
-    if value == b"-" {
-        return Ok(None);
-    }
-    std::str::from_utf8(value)
-        .map_err(|_| AppError::Runtime("Git numstat count is not UTF-8".into()))?
-        .parse::<i64>()
-        .map(Some)
-        .map_err(|_| AppError::Runtime("Git numstat count is invalid".into()))
-}
-
 fn directory_size(root: &Path) -> AppResult<u64> {
     let mut total = 0_u64;
     let mut pending = vec![root.to_path_buf()];
@@ -7965,2314 +7847,5 @@ fn directory_size(root: &Path) -> AppResult<u64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::crypto::MemorySecretStore;
-    use tokio::net::TcpListener;
-
-    fn repository_commit_fixture() -> (GitLabService, tempfile::TempDir, GitLabConnectionDto) {
-        let db = Database::in_memory().unwrap();
-        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
-        let directory = tempfile::tempdir().unwrap();
-        let service = GitLabService::new(db, secrets, directory.path()).unwrap();
-        let connection = service
-            .save_connection(GitLabConnectionInput {
-                id: Some("commit-history".into()),
-                display_name: "History".into(),
-                base_url: "https://gitlab.example.test/root".into(),
-                token: Some("fixture-token".into()),
-                use_web_session: false,
-                enabled: Some(true),
-            })
-            .unwrap();
-        (service, directory, connection)
-    }
-
-    #[test]
-    fn repository_commit_routes_preserve_instance_boundaries_and_fallback_identity() {
-        let (_service, _directory, connection) = repository_commit_fixture();
-        let address = "https://gitlab.example.test/root/nested/team/app/-/commit/abcdef1234567";
-        let target = Url::parse(address).unwrap();
-        assert_eq!(
-            parse_commit_url(&connection, &target).unwrap(),
-            ("nested/team/app".into(), "abcdef1234567".into())
-        );
-        assert!(local_diff_request(&connection.id, "main", &connection, &target).is_some());
-        let bypass = Mutex::new(HashMap::from([(
-            "panel".into(),
-            WebPanelNavigationBypass {
-                route_key: local_diff_route_key(&connection, &target).unwrap(),
-            },
-        )]));
-        let changed_view = Url::parse(&format!("{address}/?view=parallel#file")).unwrap();
-        assert!(take_web_panel_navigation_bypass(
-            &bypass,
-            "panel",
-            &changed_view
-        ));
-        let canonical = Url::parse(
-            &address.replace("abcdef1234567", &format!("abcdef1234567{}", "a".repeat(27))),
-        )
-        .unwrap();
-        assert!(take_web_panel_navigation_bypass(
-            &bypass, "panel", &canonical
-        ));
-        reconcile_committed_web_panel_navigation(
-            &bypass,
-            &Mutex::new(HashMap::new()),
-            "panel",
-            local_diff_route_key(&connection, &canonical).as_deref(),
-        );
-        assert!(take_web_panel_navigation_bypass(
-            &bypass, "panel", &canonical
-        ));
-        let other_commit = Url::parse(&address.replace("abcdef1234567", "bbbbbbb")).unwrap();
-        assert!(!take_web_panel_navigation_bypass(
-            &bypass,
-            "panel",
-            &other_commit
-        ));
-        for invalid in [
-            "https://evil.example/root/team/app/-/commit/abcdef1",
-            "https://gitlab.example.test/rooted/team/app/-/commit/abcdef1",
-            "https://user:secret@gitlab.example.test/root/team/app/-/commit/abcdef1",
-            "https://gitlab.example.test/root/team/app/-/commit/HEAD",
-            "https://gitlab.example.test/root/team/app/-/commit/abcdef1/notes",
-            "https://gitlab.example.test/root/team/app/-/commits/main",
-        ] {
-            assert!(
-                parse_commit_url(&connection, &Url::parse(invalid).unwrap()).is_err(),
-                "{invalid}"
-            );
-            assert!(local_diff_request(
-                &connection.id,
-                "main",
-                &connection,
-                &Url::parse(invalid).unwrap()
-            )
-            .is_none());
-        }
-    }
-
-    #[test]
-    fn repository_commit_parent_uses_first_parent_and_ignores_the_message() {
-        let parent = "a".repeat(40);
-        let second = "b".repeat(40);
-        assert_eq!(
-            first_commit_parent(
-                format!("tree {parent}\nparent {parent}\nparent {second}\n\nmessage").as_bytes()
-            )
-            .unwrap(),
-            Some(parent.clone())
-        );
-        assert_eq!(
-            first_commit_parent(format!("tree {parent}\n\nparent {second}").as_bytes()).unwrap(),
-            None
-        );
-        assert!(first_commit_parent(b"tree test\nparent --unsafe\n\nmessage").is_err());
-    }
-
-    #[tokio::test]
-    async fn repository_commit_local_diff_supports_root_merge_context_and_images() {
-        let (service, _directory, connection) = repository_commit_fixture();
-        let cache = service.cache_path(&connection.id, 42);
-        std::fs::create_dir_all(&cache).unwrap();
-        let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .current_dir(&cache)
-                .args([
-                    "-c",
-                    "user.name=History fixture",
-                    "-c",
-                    "user.email=history@example.test",
-                ])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8_lossy(&output.stdout).trim().to_owned()
-        };
-        git(&["init"]);
-        std::fs::write(cache.join("history.txt"), "old\n").unwrap();
-        std::fs::write(cache.join("image.png"), b"\x89PNG\r\n\x1a\nfixture").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-m", "Root"]);
-        let root = git(&["rev-parse", "HEAD"]);
-        let refs = service
-            .local_commit_refs(&connection, 42, &root)
-            .await
-            .unwrap();
-        assert_eq!(refs.base_sha, "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
-        let files = service
-            .local_diff_files(&connection, 42, &refs, false)
-            .await
-            .unwrap();
-        assert_eq!(files.len(), 2);
-        assert!(files.iter().all(|file| file.change_kind == "added"));
-        let image = service
-            .commit_file_blob(&connection.id, 42, &root, "image.png", "new")
-            .await
-            .unwrap();
-        assert_eq!(image.media_type, "image/png");
-        std::fs::write(cache.join("history.txt"), "new\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-m", "Second"]);
-        let second = git(&["rev-parse", "HEAD"]);
-        let tree = git(&["rev-parse", "HEAD^{tree}"]);
-        let merge = git(&[
-            "commit-tree",
-            &tree,
-            "-p",
-            &root,
-            "-p",
-            &second,
-            "-m",
-            "Merge",
-        ]);
-        let refs = service
-            .local_commit_refs(&connection, 42, &merge)
-            .await
-            .unwrap();
-        assert_eq!(refs.base_sha, root);
-        let patch = service
-            .commit_file_patch(
-                &connection.id,
-                42,
-                &merge,
-                "history.txt",
-                "history.txt",
-                Some(23),
-                false,
-            )
-            .await
-            .unwrap();
-        assert!(patch.contains("-old\n+new"));
-        assert!(service
-            .commit_file_patch(
-                &connection.id,
-                42,
-                &merge,
-                "../secret",
-                "history.txt",
-                None,
-                false
-            )
-            .await
-            .is_err());
-        assert!(service
-            .commit_file_patch(
-                &connection.id,
-                42,
-                "--unsafe",
-                "history.txt",
-                "history.txt",
-                None,
-                false
-            )
-            .await
-            .is_err());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn webview_native_url_handles_unloaded_and_loaded_pages() {
-        use objc2_foundation::{NSString, NSURL};
-
-        // A newly created or failed WKWebView can return nil. Hiding it must
-        // skip URL persistence, not panic inside the native event loop.
-        assert!(parse_webview_native_url(None).is_err());
-
-        let address =
-            "https://gitlab.example.com/group/project/-/merge_requests/7?view=parallel#note_42";
-        let native = NSURL::URLWithString(&NSString::from_str(address)).unwrap();
-        assert_eq!(
-            parse_webview_native_url(Some(&native)).unwrap().as_str(),
-            address
-        );
-    }
-
-    #[tokio::test]
-    async fn retries_one_failed_gitlab_get_transport() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for attempt in 0..2 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = [0_u8; 4096];
-                let size = stream.read(&mut request).await.unwrap();
-                let request = String::from_utf8_lossy(&request[..size]);
-                assert!(request.starts_with("GET /api/v4/projects/2/merge_requests/848/commits "));
-                assert!(request
-                    .to_ascii_lowercase()
-                    .contains("private-token: test-token"));
-                if attempt == 0 {
-                    // Close before response headers to simulate the transport
-                    // failure seen while opening a local diff.
-                    continue;
-                }
-                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]").await.unwrap();
-            }
-        });
-        let db = Database::in_memory().unwrap();
-        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
-        let cache = tempfile::tempdir().unwrap();
-        let service = GitLabService::new(db, secrets, cache.path()).unwrap();
-        service
-            .secrets
-            .set(&token_account("retry-test"), "test-token")
-            .unwrap();
-        let connection = GitLabConnectionDto {
-            id: "retry-test".into(),
-            display_name: "Retry test".into(),
-            base_url: format!("http://{address}/"),
-            api_base_url: format!("http://{address}/api/v4/"),
-            normalized_origin: format!("http://{address}"),
-            remote_user_id: None,
-            remote_username: None,
-            auth_state: "ready".into(),
-            enabled: true,
-            has_token: true,
-            last_tested_at: None,
-            last_success_at: None,
-            last_error_code: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let response = service
-            .request(
-                &connection,
-                Method::GET,
-                "projects/2/merge_requests/848/commits",
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.json::<Vec<Value>>().await.unwrap(),
-            Vec::<Value>::new()
-        );
-        timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn git_fetch_recovers_from_network_failures_but_bounds_retries_and_rejects_bad_auth() {
-        for (failure, attempts, recovers) in [
-            (None, 2, true),
-            (Some("503 Service Unavailable"), 2, true),
-            (Some("503 Service Unavailable"), 3, false),
-            (Some("403 Forbidden"), 1, false),
-        ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let db = Database::in_memory().unwrap();
-            let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
-            let cache = tempfile::tempdir().unwrap();
-            let service = GitLabService::new(db, secrets, cache.path()).unwrap();
-            service
-                .secrets
-                .set(&token_account("git-retry"), "test-token")
-                .unwrap();
-            let connection = GitLabConnectionDto {
-                id: "git-retry".into(),
-                display_name: "Git retry".into(),
-                base_url: format!("http://{address}/"),
-                api_base_url: format!("http://{address}/api/v4/"),
-                normalized_origin: format!("http://{address}"),
-                remote_user_id: None,
-                remote_username: None,
-                auth_state: "ready".into(),
-                enabled: true,
-                has_token: true,
-                last_tested_at: None,
-                last_success_at: None,
-                last_error_code: None,
-                created_at: String::new(),
-                updated_at: String::new(),
-            };
-            service
-                .git_output(cache.path(), &connection, ["init", "--bare"])
-                .await
-                .unwrap();
-            // Let real Git generate the empty repository advertisement. The
-            // fixture only controls HTTP availability, not the fetch result.
-            let mut advertisement = b"001e# service=git-upload-pack\n0000".to_vec();
-            advertisement.extend(
-                service
-                    .git_output(
-                        cache.path(),
-                        &connection,
-                        ["upload-pack", "--stateless-rpc", "--advertise-refs", "."],
-                    )
-                    .await
-                    .unwrap(),
-            );
-            let server = tokio::spawn(async move {
-                for attempt in 0..attempts {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    let mut request = Vec::new();
-                    while !request.ends_with(b"\r\n\r\n") {
-                        let mut chunk = [0_u8; 4096];
-                        let size = stream.read(&mut chunk).await.unwrap();
-                        assert!(size > 0);
-                        request.extend_from_slice(&chunk[..size]);
-                        assert!(request.len() <= 16 * 1024);
-                    }
-                    let request = String::from_utf8(request).unwrap();
-                    assert!(request
-                        .starts_with("GET /repository.git/info/refs?service=git-upload-pack "));
-                    let authorization = request
-                        .lines()
-                        .find_map(|line| {
-                            line.split_once(':')
-                                .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-                        })
-                        .unwrap()
-                        .1
-                        .trim()
-                        .strip_prefix("Basic ")
-                        .unwrap();
-                    assert_eq!(
-                        STANDARD.decode(authorization).unwrap(),
-                        b"oauth2:test-token"
-                    );
-                    if !recovers || attempt + 1 < attempts {
-                        if let Some(status) = failure {
-                            stream
-                                .write_all(
-                                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                                        .as_bytes(),
-                                )
-                                .await
-                                .unwrap();
-                        }
-                        continue;
-                    }
-                    stream
-                        .write_all(
-                            format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", advertisement.len())
-                                .as_bytes(),
-                        )
-                        .await
-                        .unwrap();
-                    stream.write_all(&advertisement).await.unwrap();
-                }
-            });
-            let repository_url = format!("http://{address}/repository.git");
-            let result = timeout(
-                Duration::from_secs(10),
-                service.git_output(
-                    cache.path(),
-                    &connection,
-                    ["fetch", &repository_url, "+refs/heads/*:refs/miaogit/*"],
-                ),
-            )
-            .await
-            .unwrap();
-            if recovers {
-                assert!(result.is_ok(), "{result:?}");
-            } else {
-                let message = result.unwrap_err().to_string();
-                if failure == Some("403 Forbidden") {
-                    assert!(message.contains("read_repository"), "{message}");
-                } else {
-                    assert!(message.contains("HTTPS connection"), "{message}");
-                    assert!(!message.contains("read_repository"), "{message}");
-                }
-                assert!(!message.contains("test-token"));
-            }
-            timeout(Duration::from_secs(2), server)
-                .await
-                .unwrap()
-                .unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn selected_commit_comments_and_drafts_keep_parent_refs() {
-        for draft in [false, true] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move {
-                for _ in 0..6 {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    let mut bytes = Vec::new();
-                    loop {
-                        let mut chunk = [0u8; 8192];
-                        let n = stream.read(&mut chunk).await.unwrap();
-                        assert!(n > 0);
-                        bytes.extend_from_slice(&chunk[..n]);
-                        let text = String::from_utf8_lossy(&bytes);
-                        if let Some((headers, body)) = text.split_once("\r\n\r\n") {
-                            let length = headers
-                                .lines()
-                                .find_map(|line| {
-                                    line.to_ascii_lowercase()
-                                        .strip_prefix("content-length: ")
-                                        .and_then(|v| v.parse::<usize>().ok())
-                                })
-                                .unwrap_or(0);
-                            if body.len() >= length {
-                                break;
-                            }
-                        }
-                    }
-                    let request = String::from_utf8(bytes).unwrap();
-                    let body = if request.starts_with("POST ") {
-                        assert!(request.starts_with(&format!("POST /api/v4/projects/52/merge_requests/1/{} ", if draft { "draft_notes" } else { "discussions" })));
-                        let payload: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
-                        assert_eq!(payload["commit_id"], "b".repeat(40));
-                        assert_eq!(payload["position"]["base_sha"], "a".repeat(40));
-                        assert_eq!(payload["position"]["start_sha"], "a".repeat(40));
-                        assert_eq!(payload["position"]["head_sha"], "b".repeat(40));
-                        assert_eq!(payload["position"]["new_line"], 2);
-                        json!({"id":"discussion-1","notes":[{"id":1,"body":"commit feedback","position":payload["position"]}]})
-                    } else if request.contains("/versions?") {
-                        json!([{"id":1,"base_commit_sha":"c".repeat(40),"start_commit_sha":"c".repeat(40),"head_commit_sha":"d".repeat(40)}])
-                    } else if request.contains("/commits?") {
-                        json!([{"id":"b".repeat(40),"short_id":"bbbbbbbb","parent_ids":["a".repeat(40)],"title":"Selected commit","author_name":"test","author_email":"test@example.test","authored_date":"","committer_name":"test","committer_email":"test@example.test","committed_date":""}])
-                    } else if request.contains("/participants?") || request.contains("/reviewers ") {
-                        json!([])
-                    } else {
-                        assert!(request.starts_with("GET /api/v4/projects/52/merge_requests/1?"));
-                        json!({"id":1,"iid":1,"target_project_id":52,"title":"MR","state":"opened","source_branch":"feature","target_branch":"main","author":{},"web_url":"http://example.test/mr/1","created_at":"2026-09-14T00:00:00Z","updated_at":"2026-09-14T00:00:00Z","diff_refs":{"base_sha":"c".repeat(40),"start_sha":"c".repeat(40),"head_sha":"d".repeat(40)}})
-                    }.to_string();
-                    stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-                }
-            });
-            let db = Database::in_memory().unwrap();
-            let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
-            let cache = tempfile::tempdir().unwrap();
-            let service = GitLabService::new(db, secrets, cache.path()).unwrap();
-            service
-                .db
-                .gitlab_connection_upsert(&GitLabConnectionDto {
-                    id: "commit-test".into(),
-                    display_name: "Commit test".into(),
-                    base_url: format!("http://{address}/"),
-                    api_base_url: format!("http://{address}/api/v4/"),
-                    normalized_origin: format!("http://{address}"),
-                    remote_user_id: None,
-                    remote_username: None,
-                    auth_state: "ready".into(),
-                    enabled: true,
-                    has_token: true,
-                    last_tested_at: None,
-                    last_success_at: None,
-                    last_error_code: None,
-                    created_at: String::new(),
-                    updated_at: String::new(),
-                })
-                .unwrap();
-            service
-                .secrets
-                .set(&token_account("commit-test"), "test-token")
-                .unwrap();
-            service.create_comment(GitLabCommentInput {
-                connection_id: "commit-test".into(), project_id: "52".into(), merge_request_iid: "1".into(), body: "commit feedback".into(),
-                parent_discussion_id: None, commit_sha: Some("b".repeat(40)), draft: Some(draft),
-                position: Some(json!({"position_type":"text","base_sha":"a".repeat(40),"start_sha":"a".repeat(40),"head_sha":"b".repeat(40),"old_path":"file.rs","new_path":"file.rs","new_line":2})),
-            }).await.unwrap();
-            server.await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn deletes_merge_request_through_the_documented_endpoint() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = vec![0_u8; 4096];
-            let size = stream.read(&mut request).await.unwrap();
-            let request = String::from_utf8_lossy(&request[..size]);
-            assert!(request.starts_with("DELETE /api/v4/projects/52/merge_requests/9 "));
-            assert!(request
-                .to_ascii_lowercase()
-                .contains("private-token: test-token"));
-            stream
-                .write_all(
-                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await
-                .unwrap();
-        });
-        let db = Database::in_memory().unwrap();
-        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
-        let cache = tempfile::tempdir().unwrap();
-        let service = GitLabService::new(db, secrets, cache.path()).unwrap();
-        service
-            .db
-            .gitlab_connection_upsert(&GitLabConnectionDto {
-                id: "delete-test".into(),
-                display_name: "Delete test".into(),
-                base_url: format!("http://{address}/"),
-                api_base_url: format!("http://{address}/api/v4/"),
-                normalized_origin: format!("http://{address}"),
-                remote_user_id: None,
-                remote_username: None,
-                auth_state: "ready".into(),
-                enabled: true,
-                has_token: true,
-                last_tested_at: None,
-                last_success_at: None,
-                last_error_code: None,
-                created_at: String::new(),
-                updated_at: String::new(),
-            })
-            .unwrap();
-        service
-            .secrets
-            .set(&token_account("delete-test"), "test-token")
-            .unwrap();
-
-        service
-            .delete_merge_request("delete-test", 52, 9)
-            .await
-            .unwrap();
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn creates_merge_request_approval_rule_with_documented_payload() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for step in 0..4 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = vec![0_u8; 8192];
-                let size = stream.read(&mut request).await.unwrap();
-                let request = String::from_utf8_lossy(&request[..size]);
-                let (status, body) = match step {
-                    0 => {
-                        assert!(request.starts_with(
-                            "POST /api/v4/projects/52/merge_requests/1/approval_rules "
-                        ));
-                        assert!(request.contains("\"name\":\"Parity rule\""));
-                        assert!(request.contains("\"approvals_required\":2"));
-                        assert!(request.contains("\"user_ids\":[14]"));
-                        (
-                            "201 Created",
-                            r#"{"id":91,"name":"Parity rule","rule_type":"regular","approvals_required":2}"#,
-                        )
-                    }
-                    1 => {
-                        assert!(request.starts_with("GET /api/v4/user "));
-                        (
-                            "200 OK",
-                            r#"{"id":14,"name":"Review User","username":"reviewer","state":"active","avatar_url":null,"web_url":"http://gitlab.test/reviewer"}"#,
-                        )
-                    }
-                    2 => {
-                        assert!(request
-                            .starts_with("GET /api/v4/projects/52/merge_requests/1/approvals "));
-                        (
-                            "200 OK",
-                            r#"{"approved":false,"approvals_required":2,"approvals_left":2,"approved_by":[]}"#,
-                        )
-                    }
-                    _ => {
-                        assert!(request.starts_with(
-                            "GET /api/v4/projects/52/merge_requests/1/approval_state "
-                        ));
-                        (
-                            "200 OK",
-                            r#"{"rules":[{"id":91,"name":"Parity rule","rule_type":"regular","approvals_required":2,"users":[],"groups":[]}]}"#,
-                        )
-                    }
-                };
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
-        let db = Database::in_memory().unwrap();
-        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
-        let cache = tempfile::tempdir().unwrap();
-        let service = GitLabService::new(db, secrets, cache.path()).unwrap();
-        service
-            .db
-            .gitlab_connection_upsert(&GitLabConnectionDto {
-                id: "approval-rule-test".into(),
-                display_name: "Approval rule test".into(),
-                base_url: format!("http://{address}/"),
-                api_base_url: format!("http://{address}/api/v4/"),
-                normalized_origin: format!("http://{address}"),
-                remote_user_id: Some("14".into()),
-                remote_username: Some("reviewer".into()),
-                auth_state: "ready".into(),
-                enabled: true,
-                has_token: true,
-                last_tested_at: None,
-                last_success_at: None,
-                last_error_code: None,
-                created_at: String::new(),
-                updated_at: String::new(),
-            })
-            .unwrap();
-        service
-            .secrets
-            .set(&token_account("approval-rule-test"), "test-token")
-            .unwrap();
-
-        let state = service
-            .create_approval_rule(&GitLabApprovalRuleInputDto {
-                connection_id: "approval-rule-test".into(),
-                project_id: "52".into(),
-                merge_request_iid: "1".into(),
-                rule_id: None,
-                name: "Parity rule".into(),
-                approvals_required: 2,
-                user_ids: vec!["14".into()],
-                group_ids: vec![],
-                remove_hidden_groups: None,
-            })
-            .await
-            .unwrap();
-        assert!(state.rules_supported);
-        assert_eq!(state.rules.as_array().unwrap().len(), 1);
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn downloads_job_artifacts_to_the_authorized_destination() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = vec![0_u8; 4096];
-            let size = stream.read(&mut request).await.unwrap();
-            let request = String::from_utf8_lossy(&request[..size]);
-            assert!(request.starts_with("GET /api/v4/projects/52/jobs/9/artifacts "));
-            assert!(request
-                .to_ascii_lowercase()
-                .contains("private-token: test-token"));
-            let body = b"PK\x03\x04test-artifact";
-            stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-            stream.write_all(body).await.unwrap();
-        });
-        let db = Database::in_memory().unwrap();
-        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
-        let cache = tempfile::tempdir().unwrap();
-        let service = GitLabService::new(db, secrets, cache.path()).unwrap();
-        service
-            .db
-            .gitlab_connection_upsert(&GitLabConnectionDto {
-                id: "artifact-test".into(),
-                display_name: "Artifact test".into(),
-                base_url: format!("http://{address}/"),
-                api_base_url: format!("http://{address}/api/v4/"),
-                normalized_origin: format!("http://{address}"),
-                remote_user_id: None,
-                remote_username: None,
-                auth_state: "ready".into(),
-                enabled: true,
-                has_token: true,
-                last_tested_at: None,
-                last_success_at: None,
-                last_error_code: None,
-                created_at: String::new(),
-                updated_at: String::new(),
-            })
-            .unwrap();
-        service
-            .secrets
-            .set(&token_account("artifact-test"), "test-token")
-            .unwrap();
-        let destination = cache.path().join("artifacts.zip");
-        service
-            .download_job_artifacts(GitLabArtifactDownloadInput {
-                connection_id: "artifact-test".into(),
-                project_id: "52".into(),
-                job_id: "9".into(),
-                destination: destination.to_string_lossy().into_owned(),
-            })
-            .await
-            .unwrap();
-        server.await.unwrap();
-        assert_eq!(
-            std::fs::read(destination).unwrap(),
-            b"PK\x03\x04test-artifact"
-        );
-    }
-
-    #[test]
-    fn web_panel_accepts_saved_connections_without_exporting_api_tokens() {
-        let db = Database::in_memory().unwrap();
-        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
-        let cache = tempfile::tempdir().unwrap();
-        let service = GitLabService::new(db, secrets.clone(), cache.path()).unwrap();
-        for (id, token) in [
-            ("web-preview", None),
-            ("token-preview", Some("native-token".to_owned())),
-        ] {
-            let saved = service
-                .save_connection(GitLabConnectionInput {
-                    id: Some(id.into()),
-                    display_name: "GitLab".into(),
-                    base_url: "https://gitlab.example.com".into(),
-                    use_web_session: token.is_none(),
-                    token,
-                    enabled: Some(true),
-                })
-                .unwrap();
-            let connection = service.web_panel_connection(&saved.id).unwrap();
-            assert_eq!(connection.auth_state, "unverified");
-            assert_eq!(connection.has_token, id == "token-preview");
-        }
-        assert_eq!(
-            secrets
-                .get(&token_account("token-preview"))
-                .unwrap()
-                .as_ref()
-                .map(|value| value.as_str()),
-            Some("native-token")
-        );
-    }
-
-    #[test]
-    fn switching_to_web_login_removes_the_access_token() {
-        let db = Database::in_memory().unwrap();
-        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
-        let cache = tempfile::tempdir().unwrap();
-        let service = GitLabService::new(db, secrets.clone(), cache.path()).unwrap();
-        let connection = service
-            .save_connection(GitLabConnectionInput {
-                id: Some("web-login-test".into()),
-                display_name: "Web login test".into(),
-                base_url: "https://gitlab.example.com".into(),
-                token: Some("test-token".into()),
-                use_web_session: false,
-                enabled: Some(true),
-            })
-            .unwrap();
-        assert!(connection.has_token);
-
-        let connection = service
-            .save_connection(GitLabConnectionInput {
-                id: Some("web-login-test".into()),
-                display_name: "Web login test".into(),
-                base_url: "https://gitlab.example.com".into(),
-                token: None,
-                use_web_session: true,
-                enabled: Some(true),
-            })
-            .unwrap();
-
-        assert!(!connection.has_token);
-        assert_eq!(connection.auth_state, "unverified");
-        assert!(secrets
-            .get(&token_account("web-login-test"))
-            .unwrap()
-            .is_none());
-    }
-
-    fn watch_rule(scope_kind: &str, remote_scope_id: Option<&str>) -> GitLabWatchRuleDto {
-        GitLabWatchRuleDto {
-            id: format!("test:{scope_kind}"),
-            connection_id: "test".into(),
-            scope_kind: scope_kind.into(),
-            remote_scope_id: remote_scope_id.map(str::to_owned),
-            scope_label: None,
-            enabled: true,
-            baseline_state: "active".into(),
-            created_at: String::new(),
-            updated_at: String::new(),
-        }
-    }
-
-    #[test]
-    fn builds_all_accessible_and_project_notification_queries() {
-        assert_eq!(
-            notification_poll_path(&watch_rule("all_accessible", None), 2, None).unwrap(),
-            "merge_requests?scope=all&state=opened&order_by=updated_at&sort=desc&per_page=100&page=2"
-        );
-        assert_eq!(
-            notification_poll_path(&watch_rule("project", Some("42")), 3, None).unwrap(),
-            "projects/42/merge_requests?state=opened&order_by=created_at&sort=desc&per_page=100&page=3"
-        );
-        assert!(notification_poll_path(&watch_rule("project", None), 1, None).is_err());
-    }
-
-    #[test]
-    fn builds_incremental_all_state_merge_request_query() {
-        assert_eq!(
-            merge_request_list_path(1, Some("2026-08-26T08:30:00+08:00")),
-            "merge_requests?scope=all&state=all&updated_after=2026-08-26T08%3A30%3A00%2B08%3A00&order_by=updated_at&sort=asc&per_page=100&page=1"
-        );
-        assert_eq!(
-            normalize_gitlab_timestamp("2026-08-26 08:30:00"),
-            "2026-08-26T08:29:58Z"
-        );
-        assert_eq!(
-            normalize_gitlab_timestamp("2026-08-26T08:30:00+08:00"),
-            "2026-08-26T08:29:58+08:00"
-        );
-        assert_eq!(
-            recent_merge_request_sync_floor(
-                DateTime::parse_from_rfc3339("2026-08-26T08:30:00Z")
-                    .unwrap()
-                    .with_timezone(&Utc)
-            ),
-            "2026-08-12T08:30:00Z"
-        );
-    }
-
-    #[test]
-    fn builds_explicit_filtered_merge_request_query_without_an_internal_page_cap() {
-        let query = GitLabMergeRequestQueryDto {
-            state: Some("opened".into()),
-            draft: Some(false),
-            scope: Some("reviews_for_me".into()),
-            search: Some("runtime".into()),
-            search_in: Some(vec!["title".into(), "description".into()]),
-            author_username: Some("reviewer".into()),
-            labels: Some(vec!["backend".into(), "priority::high".into()]),
-            target_branch: Some("master".into()),
-            order_by: Some("updated_at".into()),
-            sort: Some("desc".into()),
-            page: Some(27),
-            per_page: Some(100),
-            ..Default::default()
-        };
-        let path = explicit_merge_request_list_path(&query).unwrap();
-        assert!(path.starts_with("merge_requests?"));
-        assert!(path.contains("state=opened"));
-        assert!(path.contains("draft=false"));
-        assert!(path.contains("scope=reviews_for_me"));
-        assert!(path.contains("search=runtime"));
-        assert!(path.contains("in=title%2Cdescription"));
-        assert!(path.contains("author_username=reviewer"));
-        assert!(path.contains("labels=backend%2Cpriority%3A%3Ahigh"));
-        assert!(path.contains("target_branch=master"));
-        assert!(path.contains("page=27"));
-        assert!(path.contains("per_page=100"));
-    }
-
-    #[test]
-    fn extracts_only_valid_outbox_markers() {
-        let id = Uuid::now_v7().to_string();
-        assert_eq!(
-            outbox_marker_id(&format!("comment\n\n<!-- miaogit-comment:{id} -->")),
-            Some(id)
-        );
-        assert_eq!(
-            outbox_marker_id("<!-- miaogit-comment:not-a-uuid -->"),
-            None
-        );
-        assert_eq!(outbox_marker_id("ordinary comment"), None);
-    }
-
-    #[test]
-    fn normalizes_instance_paths_without_credentials() {
-        let (base, api, origin) =
-            normalize_instance_url("https://gitlab.example.test/root/").unwrap();
-        assert_eq!(base, "https://gitlab.example.test/root");
-        assert_eq!(api, "https://gitlab.example.test/root/api/v4/");
-        assert_eq!(origin, "https://gitlab.example.test");
-        assert!(normalize_instance_url("http://gitlab.example.test").is_err());
-        assert!(normalize_instance_url("https://token@gitlab.example.test").is_err());
-    }
-
-    #[test]
-    fn parses_nul_delimited_renames() {
-        let files = parse_name_status(b"M\0src/main.rs\0R100\0old.rs\0new.rs\0").unwrap();
-        assert_eq!(files.len(), 2);
-        assert_eq!(files[1].old_path, "old.rs");
-        assert_eq!(files[1].new_path, "new.rs");
-    }
-
-    #[test]
-    fn applies_numstat_counts_for_regular_renamed_and_binary_files() {
-        let mut files =
-            parse_name_status(b"M\0src/main.rs\0R100\0old.rs\0new.rs\0M\0assets/photo.png\0")
-                .unwrap();
-        apply_numstat(
-            &mut files,
-            b"8\t27\tsrc/main.rs\0\
-              55\t36\t\0old.rs\0new.rs\0\
-              -\t-\tassets/photo.png\0",
-        )
-        .unwrap();
-
-        assert_eq!(
-            (files[0].additions, files[0].deletions),
-            (Some(8), Some(27))
-        );
-        assert_eq!(
-            (files[1].additions, files[1].deletions),
-            (Some(55), Some(36))
-        );
-        assert!(files[2].binary);
-        assert_eq!((files[2].additions, files[2].deletions), (None, None));
-    }
-
-    #[test]
-    fn detects_only_supported_raster_preview_formats() {
-        assert_eq!(
-            supported_image_media_type(b"\x89PNG\r\n\x1a\nrest"),
-            Some("image/png")
-        );
-        assert_eq!(
-            supported_image_media_type(b"\xff\xd8\xffrest"),
-            Some("image/jpeg")
-        );
-        assert_eq!(supported_image_media_type(b"GIF89arest"), Some("image/gif"));
-        assert_eq!(
-            supported_image_media_type(b"RIFF\x00\x00\x00\x00WEBPrest"),
-            Some("image/webp")
-        );
-        assert_eq!(supported_image_media_type(b"<svg onload='alert(1)'>"), None);
-        assert_eq!(supported_image_media_type(b"plain text"), None);
-    }
-
-    #[test]
-    fn rejects_inline_comments_pinned_to_an_old_version() {
-        let current = GitLabDiffRefsDto {
-            base_sha: "a".repeat(40),
-            start_sha: "a".repeat(40),
-            head_sha: "b".repeat(40),
-        };
-        let mut stale = serde_json::json!({
-            "position_type": "text",
-            "base_sha": "a".repeat(40), "start_sha": "a".repeat(40),
-            "head_sha": "c".repeat(40), "old_path": "src/main.rs",
-            "new_path": "src/main.rs", "new_line": 10
-        });
-        assert!(prepare_comment_position(&mut stale, Some(&current)).is_err());
-    }
-
-    #[test]
-    fn accepts_inline_comments_on_unchanged_lines_with_both_coordinates() {
-        let current = GitLabDiffRefsDto {
-            base_sha: "a".repeat(40),
-            start_sha: "a".repeat(40),
-            head_sha: "b".repeat(40),
-        };
-        let mut position = serde_json::json!({
-            "position_type": "text",
-            "base_sha": current.base_sha,
-            "start_sha": current.start_sha,
-            "head_sha": current.head_sha,
-            "old_path": "doc/role_related_permissions.md",
-            "new_path": "doc/role_related_permissions.md",
-            "old_line": 37,
-            "new_line": 33
-        });
-
-        assert!(prepare_comment_position(&mut position, Some(&current)).is_ok());
-    }
-
-    #[test]
-    fn prepares_old_side_and_multiline_comment_positions() {
-        let current = GitLabDiffRefsDto {
-            base_sha: "a".repeat(40),
-            start_sha: "a".repeat(40),
-            head_sha: "b".repeat(40),
-        };
-        let mut old = serde_json::json!({
-            "position_type": "text",
-            "base_sha": current.base_sha,
-            "start_sha": current.start_sha,
-            "head_sha": current.head_sha,
-            "old_path": "src/main.rs",
-            "new_path": "src/main.rs",
-            "old_line": 8
-        });
-        assert!(prepare_comment_position(&mut old, Some(&current)).is_ok());
-
-        let mut range = serde_json::json!({
-            "position_type": "text",
-            "base_sha": current.base_sha,
-            "start_sha": current.start_sha,
-            "head_sha": current.head_sha,
-            "old_path": "src/main.rs",
-            "new_path": "src/main.rs",
-            "new_line": 12,
-            "line_range": {
-                "start": { "type": "new", "new_line": 10 },
-                "end": { "type": "new", "new_line": 12 }
-            }
-        });
-        prepare_comment_position(&mut range, Some(&current)).unwrap();
-        assert_eq!(
-            range["line_range"]["start"]["line_code"],
-            Value::String(diff_line_code("src/main.rs", None, Some(10)))
-        );
-        assert_eq!(
-            range["line_range"]["end"]["line_code"],
-            Value::String(diff_line_code("src/main.rs", None, Some(12)))
-        );
-    }
-
-    #[test]
-    fn validates_requested_diff_context() {
-        assert_eq!(validate_diff_context_lines(None).unwrap(), 3);
-        assert_eq!(validate_diff_context_lines(Some(23)).unwrap(), 23);
-        assert!(validate_diff_context_lines(Some(MAX_DIFF_CONTEXT_LINES + 1)).is_err());
-    }
-
-    #[test]
-    fn validates_and_deduplicates_assignee_ids() {
-        assert_eq!(validated_assignee_ids(&[]).unwrap(), Vec::<i64>::new());
-        assert_eq!(
-            validated_assignee_ids(&["2".into(), "14".into(), "2".into()]).unwrap(),
-            vec![2, 14]
-        );
-        assert!(validated_assignee_ids(&["0".into()]).is_err());
-        assert!(validated_assignee_ids(&["not-an-id".into()]).is_err());
-        assert!(validated_assignee_ids(&vec!["1".into(); 101]).is_err());
-    }
-
-    #[test]
-    fn restricts_avatar_fetches_to_the_instance_and_gravatar() {
-        let connection = GitLabConnectionDto {
-            id: "test".into(),
-            display_name: "Test".into(),
-            base_url: "https://gitlab.example.test".into(),
-            api_base_url: "https://gitlab.example.test/api/v4/".into(),
-            normalized_origin: "https://gitlab.example.test".into(),
-            remote_user_id: None,
-            remote_username: None,
-            auth_state: "ready".into(),
-            enabled: true,
-            has_token: true,
-            last_tested_at: None,
-            last_success_at: None,
-            last_error_code: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let (_, authenticated) = validated_avatar_url(
-            &connection,
-            "https://gitlab.example.test/uploads/avatar.png",
-        )
-        .unwrap();
-        assert!(authenticated);
-        let (_, authenticated) = validated_avatar_url(
-            &connection,
-            "https://secure.gravatar.com/avatar/digest?s=80",
-        )
-        .unwrap();
-        assert!(!authenticated);
-        assert!(
-            validated_avatar_url(&connection, "http://gitlab.example.test/avatar.png").is_err()
-        );
-        assert!(validated_avatar_url(&connection, "https://127.0.0.1/avatar.png").is_err());
-        assert!(
-            validated_avatar_url(&connection, "https://gitlab.example.test.evil/avatar.png")
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn comment_digest_covers_context_and_canonicalizes_position_keys() {
-        let refs = GitLabDiffRefsDto {
-            base_sha: "a".repeat(40),
-            start_sha: "a".repeat(40),
-            head_sha: "b".repeat(40),
-        };
-        let first_position: Value = serde_json::from_str(
-            r#"{"new_path":"src/main.rs","new_line":28,"position_type":"text"}"#,
-        )
-        .unwrap();
-        let reordered_position: Value = serde_json::from_str(
-            r#"{"position_type":"text","new_line":28,"new_path":"src/main.rs"}"#,
-        )
-        .unwrap();
-        let first = comment_content_digest(
-            "connection-1",
-            42,
-            7,
-            None,
-            "Please update this call.",
-            Some(&first_position),
-            Some(&refs),
-        )
-        .unwrap();
-        let reordered = comment_content_digest(
-            "connection-1",
-            42,
-            7,
-            None,
-            "Please update this call.",
-            Some(&reordered_position),
-            Some(&refs),
-        )
-        .unwrap();
-        let reply = comment_content_digest(
-            "connection-1",
-            42,
-            7,
-            Some("discussion-1"),
-            "Please update this call.",
-            Some(&first_position),
-            Some(&refs),
-        )
-        .unwrap();
-
-        assert_eq!(first, reordered);
-        assert_ne!(first, reply);
-    }
-
-    #[test]
-    fn gitlab_status_errors_include_redacted_remote_detail() {
-        let detail = redact_gitlab_error_detail(
-            r#"{"message":"token glpat-secret cannot comment"}"#,
-            "glpat-secret",
-        );
-        let error = status_error(StatusCode::FORBIDDEN, Some(&detail)).to_string();
-        assert!(error.contains("GitLab token lacks the required permission (403)"));
-        assert!(error.contains("[REDACTED] cannot comment"));
-        assert!(!error.contains("glpat-secret"));
-    }
-
-    #[test]
-    fn web_session_auth_failures_refresh_without_misclassifying_missing_resources() {
-        assert!(web_session_status_may_need_refresh(
-            StatusCode::UNAUTHORIZED
-        ));
-        assert!(web_session_status_may_need_refresh(StatusCode::FORBIDDEN));
-        assert!(!web_session_status_may_need_refresh(StatusCode::NOT_FOUND));
-
-        let forbidden = status_error_for_auth(
-            StatusCode::FORBIDDEN,
-            Some(r#"{"message":"insufficient access"}"#),
-            true,
-        )
-        .to_string();
-        assert!(forbidden.contains("web session lacks permission"));
-        assert!(!forbidden.contains("expired"));
-
-        let missing = status_error_for_auth(
-            StatusCode::NOT_FOUND,
-            Some(r#"{"message":"404 Project Not Found"}"#),
-            true,
-        )
-        .to_string();
-        assert!(missing.contains("resource was not found or is not visible"));
-        assert!(!missing.contains("expired"));
-    }
-
-    #[test]
-    fn web_session_writes_use_csrf_tokens_from_gitlab_pages() {
-        assert!(!request_method_requires_csrf(&Method::GET));
-        assert!(!request_method_requires_csrf(&Method::HEAD));
-        assert!(request_method_requires_csrf(&Method::POST));
-        assert!(request_method_requires_csrf(&Method::PUT));
-        assert!(request_method_requires_csrf(&Method::DELETE));
-
-        assert_eq!(
-            gitlab_csrf_token_from_html(
-                r#"<html><head><meta name="csrf-token" content="masked/token+="></head></html>"#,
-            ),
-            Some("masked/token+=".into())
-        );
-        assert_eq!(
-            gitlab_csrf_token_from_html(
-                r#"<meta CONTENT='second-token' data-extra='x' NAME='csrf-token'>"#,
-            ),
-            Some("second-token".into())
-        );
-        assert_eq!(
-            gitlab_csrf_token_from_html(r#"<meta name="description" content="csrf-token">"#),
-            None
-        );
-    }
-
-    #[test]
-    fn repository_authentication_and_fetch_errors() {
-        let connection = GitLabConnectionDto {
-            id: "test".into(),
-            display_name: "Test".into(),
-            base_url: "https://gitlab.example.test/root".into(),
-            api_base_url: "https://gitlab.example.test/root/api/v4/".into(),
-            normalized_origin: "https://gitlab.example.test".into(),
-            remote_user_id: None,
-            remote_username: None,
-            auth_state: "ready".into(),
-            enabled: true,
-            has_token: false,
-            last_tested_at: None,
-            last_success_at: None,
-            last_error_code: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let web = GitLabAuthentication::WebSession(Zeroizing::new("session-secret".into()));
-        let token = GitLabAuthentication::Token(Zeroizing::new("token-secret".into()));
-
-        assert_eq!(
-            web.git_repository_transport(),
-            GitRepositoryTransport::SystemSsh
-        );
-        assert!(web.git_http_extra_header().is_none());
-        assert_eq!(
-            token.git_repository_transport(),
-            GitRepositoryTransport::TokenHttps
-        );
-        assert!(token
-            .git_http_extra_header()
-            .is_some_and(|header| header.starts_with("Authorization: Basic ")));
-        assert!(validate_ssh_repository_url(
-            &connection,
-            "git@gitlab.example.test:team/miaogit.git"
-        )
-        .is_ok());
-        assert!(validate_ssh_repository_url(
-            &connection,
-            "ssh://git@gitlab.example.test:2222/team/miaogit.git"
-        )
-        .is_ok());
-        assert!(
-            validate_ssh_repository_url(&connection, "git@evil.example.test:team/miaogit.git")
-                .is_err()
-        );
-
-        let error = git_operation_error(
-            &connection,
-            GitRepositoryTransport::SystemSsh,
-            &["fetch"],
-            128,
-            b"Permission denied (publickey): session-secret",
-            "session-secret",
-        )
-        .to_string();
-        assert!(error.contains("Configure an SSH key for git@gitlab.example.test"));
-        assert!(error.contains("token-authenticated GitLab connection"));
-        assert!(error.contains("read_repository"));
-        assert!(error.contains("Permission denied (publickey): [REDACTED]"));
-        assert!(!error.contains("session-secret"));
-
-        for (stderr, expected, permission_error) in [
-            (
-                "fatal: unable to access 'https://gitlab.example.test/team/miaogit.git/': LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to gitlab.example.test:443",
-                "HTTPS connection",
-                false,
-            ),
-            (
-                "fatal: unable to access repository: SSL_connect: certificate verify failed",
-                "could not verify the HTTPS certificate",
-                false,
-            ),
-            (
-                "remote: HTTP Basic: Access denied\nfatal: Authentication failed",
-                "read_repository",
-                true,
-            ),
-            (
-                "fatal: couldn't find remote ref refs/merge-requests/7/head",
-                "Git could not fetch this repository over HTTPS",
-                false,
-            ),
-        ] {
-            let error = git_operation_error(
-                &connection,
-                GitRepositoryTransport::TokenHttps,
-                &["fetch"],
-                128,
-                format!("{stderr}: token-secret").as_bytes(),
-                "token-secret",
-            )
-            .to_string();
-            assert!(error.contains(expected), "{error}");
-            assert_eq!(error.contains("read_repository"), permission_error, "{error}");
-            assert!(error.contains("[REDACTED]"));
-            assert!(!error.contains("token-secret"));
-        }
-    }
-
-    #[test]
-    fn approval_state_identifies_the_authenticated_user() {
-        let connection = GitLabConnectionDto {
-            id: "test".into(),
-            display_name: "Test".into(),
-            base_url: "https://gitlab.example.test".into(),
-            api_base_url: "https://gitlab.example.test/api/v4/".into(),
-            normalized_origin: "https://gitlab.example.test".into(),
-            remote_user_id: Some("9".into()),
-            remote_username: Some("reviewer".into()),
-            auth_state: "ready".into(),
-            enabled: true,
-            has_token: true,
-            last_tested_at: None,
-            last_success_at: None,
-            last_error_code: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let state = approval_state_from_value(
-            &connection,
-            &json!({
-                "approved": true,
-                "approvals_required": 1,
-                "approvals_left": 0,
-                "approved_by": [{"approved_at":"2026-08-25T10:00:00Z","user":{"id":9,"name":"Review User","username":"reviewer","avatar_url":"https://gitlab.example/avatar.png"}}]
-            }),
-        );
-
-        assert!(state.approved);
-        assert!(state.user_has_approved);
-        assert_eq!(state.approved_by[0].id, "9");
-        assert_eq!(state.approved_by[0].username, "reviewer");
-    }
-
-    #[test]
-    fn parses_same_instance_merge_request_references() {
-        let connection = GitLabConnectionDto {
-            id: "test".into(),
-            display_name: "Test".into(),
-            base_url: "https://gitlab.example.test/root".into(),
-            api_base_url: "https://gitlab.example.test/root/api/v4/".into(),
-            normalized_origin: "https://gitlab.example.test".into(),
-            remote_user_id: None,
-            remote_username: None,
-            auth_state: "ready".into(),
-            enabled: true,
-            has_token: true,
-            last_tested_at: None,
-            last_success_at: None,
-            last_error_code: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        assert_eq!(
-            parse_merge_request_reference(&connection, "team/miaogit!42").unwrap(),
-            ("team/miaogit".into(), 42)
-        );
-        assert_eq!(
-            parse_merge_request_reference(
-                &connection,
-                "https://gitlab.example.test/root/team/miaogit/-/merge_requests/7"
-            )
-            .unwrap(),
-            ("team/miaogit".into(), 7)
-        );
-        assert_eq!(
-            parse_merge_request_reference(
-                &connection,
-                "https://gitlab.example.test/root/team/miaogit/-/merge_requests/7/diffs?diff_id=19#file"
-            )
-            .unwrap(),
-            ("team/miaogit".into(), 7)
-        );
-        assert!(parse_merge_request_reference(
-            &connection,
-            "https://evil.example/team/miaogit/-/merge_requests/7"
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn isolates_and_validates_embedded_gitlab_page_labels() {
-        assert_eq!(
-            web_panel_label("connection-1", "page-2"),
-            "gitlab-panel-connection-1--page-2"
-        );
-        assert!(validate_web_page_id("main").is_ok());
-        assert!(validate_web_page_id("page-019f_test").is_ok());
-        assert!(validate_web_page_id("").is_err());
-        assert!(validate_web_page_id("../main").is_err());
-        assert!(validate_web_page_id(&"a".repeat(97)).is_err());
-    }
-
-    #[test]
-    fn embedded_gitlab_script_opens_shift_clicks_in_new_pages() {
-        assert!(GITLAB_DIFF_NAVIGATION_SCRIPT.contains("event.shiftKey"));
-        assert!(GITLAB_DIFF_NAVIGATION_SCRIPT.contains("window.open(url.href, '_blank')"));
-        assert!(GITLAB_DIFF_NAVIGATION_SCRIPT.contains("window.location.assign(url.href)"));
-        assert!(GITLAB_DIFF_NAVIGATION_SCRIPT.contains("event.metaKey || event.ctrlKey"));
-        assert!(GITLAB_DIFF_NAVIGATION_SCRIPT.contains("__miaogit_gitlab_page_shortcut="));
-        assert!(GITLAB_DIFF_NAVIGATION_SCRIPT.contains("window !== window.top"));
-        assert!(GITLAB_DIFF_NAVIGATION_SCRIPT.contains("current.origin !== base.origin"));
-        assert!(
-            GITLAB_DIFF_NAVIGATION_SCRIPT.contains("current.pathname.startsWith(`${basePath}/`)")
-        );
-    }
-
-    #[test]
-    fn recognizes_only_numbered_gitlab_page_shortcuts() {
-        let first =
-            Url::parse("https://gitlab.example.test/team/miaogit#__miaogit_gitlab_page_shortcut=1")
-                .unwrap();
-        assert_eq!(gitlab_web_page_shortcut(&first), Some(1));
-        let ninth =
-            Url::parse("https://gitlab.example.test/team/miaogit#__miaogit_gitlab_page_shortcut=9")
-                .unwrap();
-        assert_eq!(gitlab_web_page_shortcut(&ninth), Some(9));
-        let zero =
-            Url::parse("https://gitlab.example.test/team/miaogit#__miaogit_gitlab_page_shortcut=0")
-                .unwrap();
-        assert_eq!(gitlab_web_page_shortcut(&zero), None);
-        let ordinary = Url::parse("https://gitlab.example.test/team/miaogit#notes").unwrap();
-        assert_eq!(gitlab_web_page_shortcut(&ordinary), None);
-    }
-
-    #[test]
-    fn accepts_http_web_panel_reports_only_for_the_current_top_level_page() {
-        let report = |location: &str| {
-            let mut target = Url::parse(location)
-                .unwrap_or_else(|_| Url::parse("https://gitlab.example.test/root/").unwrap());
-            let encoded =
-                url::form_urlencoded::byte_serialize(location.as_bytes()).collect::<String>();
-            target.set_fragment(Some(&format!("__miaogit_gitlab_location={encoded}")));
-            target
-        };
-        for location in [
-            "https://gitlab.example.test/root/team/miaogit/-/merge_requests/7/diffs?diff_id=44&search=%E4%B8%AD+en#file-2",
-            "https://docs.example.test/guide?page=2#usage",
-            "http://localhost:8080/app/route?q=test#section",
-            "https://gitlab.example.test/outside-saved-base/",
-        ] {
-            let current = Url::parse(location).unwrap();
-            let marker = report(location);
-            assert!(is_web_panel_location_report(&marker));
-            assert_eq!(web_panel_reported_location(&marker, &current), Some(current));
-            assert!(!valid_web_panel_location(&marker));
-        }
-        let current = Url::parse("https://docs.example.test/guide?page=2#usage").unwrap();
-        let marker = report(current.as_str());
-        for invalid in [
-            "https://user:secret@gitlab.example.test/root/",
-            "http://tauri.localhost/",
-            "https://ipc.localhost/",
-            "javascript:alert(1)",
-            "data:text/html,hello",
-            "file:///tmp/test.html",
-            "not a url",
-        ] {
-            assert!(web_panel_reported_location(&report(invalid), &current).is_none());
-        }
-        let mut outside = marker.clone();
-        outside.set_host(Some("evil.example")).unwrap();
-        assert!(web_panel_reported_location(&outside, &current).is_none());
-        assert!(web_panel_reported_location(
-            &marker,
-            &Url::parse("https://gitlab.example.test/root/").unwrap(),
-        )
-        .is_none());
-        let mut forged_hash = current.clone();
-        forged_hash.set_fragment(Some("forged"));
-        assert!(web_panel_reported_location(&report(forged_hash.as_str()), &current).is_none());
-        let mut ambiguous = marker;
-        ambiguous.set_fragment(Some("__miaogit_gitlab_location=https%3A%2F%2Fdocs.example.test%2Fguide%3Fpage%3D2%23usage&extra=1"));
-        assert!(web_panel_reported_location(&ambiguous, &current).is_none());
-    }
-
-    #[test]
-    fn gitlab_detection_reports_require_exact_native_page_and_same_origin_https_base() {
-        let current =
-            Url::parse("https://code.example.test/gitlab/group/project/-/merge_requests/8#note_1")
-                .unwrap();
-        let carrier = |page: &Url, url: &str, base: &str| {
-            let mut target = page.clone();
-            let payload = json!({ "url": url, "baseUrl": base }).to_string();
-            let fragment = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("__miaogit_gitlab_detected", &payload)
-                .finish();
-            target.set_fragment(Some(&fragment));
-            target
-        };
-        let valid = carrier(
-            &current,
-            current.as_str(),
-            "https://code.example.test/gitlab/",
-        );
-        assert_eq!(
-            validated_gitlab_detection(&valid, &current)
-                .unwrap()
-                .as_str(),
-            "https://code.example.test/gitlab/"
-        );
-        assert!(!valid_web_panel_location(&valid));
-        for base in [
-            "http://code.example.test/gitlab/",
-            "https://other.example.test/gitlab/",
-            "https://user:private@code.example.test/gitlab/",
-            "https://code.example.test/not-gitlab/",
-            "https://code.example.test/gitlab/?extra=1",
-            "https://code.example.test/gitlab/#fragment",
-        ] {
-            assert!(
-                validated_gitlab_detection(&carrier(&current, current.as_str(), base), &current)
-                    .is_none(),
-                "{base}"
-            );
-        }
-        let other = Url::parse("https://code.example.test/gitlab/another").unwrap();
-        assert!(validated_gitlab_detection(&valid, &other).is_none());
-        assert!(validated_gitlab_detection(
-            &carrier(
-                &other,
-                current.as_str(),
-                "https://code.example.test/gitlab/"
-            ),
-            &current
-        )
-        .is_none());
-        let sibling_prefix = Url::parse("https://code.example.test/gitlab-other/project").unwrap();
-        assert!(validated_gitlab_detection(
-            &carrier(
-                &sibling_prefix,
-                sibling_prefix.as_str(),
-                "https://code.example.test/gitlab"
-            ),
-            &sibling_prefix
-        )
-        .is_none());
-        let reserved = Url::parse("https://tauri.localhost/").unwrap();
-        assert!(validated_gitlab_detection(
-            &carrier(&reserved, reserved.as_str(), reserved.as_str()),
-            &reserved
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn discovered_gitlab_sites_preserve_browser_profiles_existing_auth_and_cache_isolation() {
-        let db = Database::in_memory().unwrap();
-        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
-        let cache = tempfile::tempdir().unwrap();
-        let service = GitLabService::new(db.clone(), secrets.clone(), cache.path()).unwrap();
-        let site_a_lock = service.web_session_load_lock("browser-a");
-        let site_b_lock = service.web_session_load_lock("browser-b");
-        let _site_a_loading = site_a_lock.try_lock().unwrap();
-        assert!(
-            site_b_lock.try_lock().is_ok(),
-            "credential refresh must not serialize unrelated sites"
-        );
-        for (id, base, token) in [
-            ("browser-a", "https://original.example.test", None),
-            ("browser-b", "https://second.example.test", None),
-            (
-                "saved-token",
-                "https://token.example.test",
-                Some("synthetic-native-token"),
-            ),
-        ] {
-            service
-                .save_connection(GitLabConnectionInput {
-                    id: Some(id.into()),
-                    display_name: id.into(),
-                    base_url: base.into(),
-                    use_web_session: token.is_none(),
-                    token: token.map(str::to_owned),
-                    enabled: Some(true),
-                })
-                .unwrap();
-        }
-        db.gitlab_web_panel_url_set("browser-a", "main", "https://code.example.test/gitlab/")
-            .unwrap();
-        service.web_session_auth_cache.lock().insert(
-            "browser-a".into(),
-            Zeroizing::new("synthetic-cookie".into()),
-        );
-        service
-            .web_session_csrf_cache
-            .lock()
-            .insert("browser-a".into(), Zeroizing::new("synthetic-csrf".into()));
-        let base = Url::parse("https://code.example.test/gitlab/").unwrap();
-        let site = service
-            .confirm_detected_site(&base, "browser-a", "browser-a")
-            .unwrap();
-        assert_eq!(
-            site.id,
-            discovered_gitlab_site_id("https://code.example.test/gitlab")
-        );
-        assert!(!site.enabled);
-        assert!(!site.has_token);
-        assert!(web_session_source_signed_out(
-            &site,
-            &Url::parse("https://code.example.test/gitlab/users/sign_in").unwrap()
-        ));
-        assert!(!web_session_source_signed_out(
-            &site,
-            &Url::parse("https://original.example.test/users/sign_in").unwrap()
-        ));
-        assert_eq!(
-            db.gitlab_web_session_store_id(&site.id).unwrap(),
-            "browser-a"
-        );
-        assert_eq!(
-            db.gitlab_web_panel_url("browser-a", "main")
-                .unwrap()
-                .as_deref(),
-            Some("https://code.example.test/gitlab/")
-        );
-        let duplicate = service
-            .confirm_detected_site(&base, "browser-b", "browser-b")
-            .unwrap();
-        assert_eq!(site.id, duplicate.id);
-        assert_eq!(
-            db.gitlab_web_session_store_id(&site.id).unwrap(),
-            "browser-a",
-            "anonymous discovery in another profile must not replace existing auth"
-        );
-        let token_site = service
-            .confirm_detected_site(
-                &Url::parse("https://token.example.test/").unwrap(),
-                "browser-a",
-                "browser-a",
-            )
-            .unwrap();
-        assert_eq!(token_site.id, "saved-token");
-        assert_eq!(
-            db.gitlab_web_session_store_id("saved-token").unwrap(),
-            "saved-token"
-        );
-        assert!(service.get_connection("saved-token").unwrap().has_token);
-        assert!(service
-            .web_session_auth_cache
-            .lock()
-            .contains_key("browser-a"));
-        assert!(service
-            .web_session_csrf_cache
-            .lock()
-            .contains_key("browser-a"));
-        assert!(!service.web_session_auth_cache.lock().contains_key(&site.id));
-    }
-
-    #[test]
-    fn chooses_longest_gitlab_base_path_without_cross_site_diff_bypasses() {
-        let db = Database::in_memory().unwrap();
-        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
-        let cache = tempfile::tempdir().unwrap();
-        let service = GitLabService::new(db, secrets, cache.path()).unwrap();
-        for (id, base) in [
-            ("root-site", "https://code.example.test"),
-            ("nested-site", "https://code.example.test/gitlab"),
-        ] {
-            service
-                .save_connection(GitLabConnectionInput {
-                    id: Some(id.into()),
-                    display_name: id.into(),
-                    base_url: base.into(),
-                    use_web_session: true,
-                    token: None,
-                    enabled: Some(true),
-                })
-                .unwrap();
-        }
-        let nested =
-            Url::parse("https://code.example.test/gitlab/team/app/-/merge_requests/7/diffs")
-                .unwrap();
-        assert_eq!(service.site_for_url(&nested).unwrap().id, "nested-site");
-        let other_prefix =
-            Url::parse("https://code.example.test/gitlab-other/team/app/-/merge_requests/7/diffs")
-                .unwrap();
-        assert_eq!(service.site_for_url(&other_prefix).unwrap().id, "root-site");
-        let foreign =
-            Url::parse("https://other.example.test/gitlab/team/app/-/merge_requests/7/diffs")
-                .unwrap();
-        assert!(service.site_for_url(&foreign).is_none());
-        let site = service.site_for_url(&nested).unwrap();
-        let bypass = Mutex::new(HashMap::from([(
-            "panel".into(),
-            WebPanelNavigationBypass {
-                route_key: local_diff_route_key(&site, &nested).unwrap(),
-            },
-        )]));
-        assert!(!take_web_panel_navigation_bypass(
-            &bypass, "panel", &foreign
-        ));
-        let intercepted = Mutex::new(HashMap::new());
-        assert!(begin_web_panel_diff_interception(
-            &intercepted,
-            "panel",
-            &nested
-        ));
-        assert!(begin_web_panel_diff_interception(
-            &intercepted,
-            "panel",
-            &foreign
-        ));
-    }
-
-    #[test]
-    fn host_only_gitlab_cookies_are_not_shared_with_sibling_or_child_instances() {
-        let mut cookie = WebSessionCookie {
-            name: "_gitlab_session".into(),
-            value: "synthetic".into(),
-            domain: "gitlab.example.test".into(),
-            path: "/gitlab".into(),
-            secure: true,
-        };
-        let own = Url::parse("https://gitlab.example.test/gitlab/api/v4/user").unwrap();
-        let child = Url::parse("https://child.gitlab.example.test/gitlab/api/v4/user").unwrap();
-        assert!(web_session_cookie_matches(&cookie, &own));
-        assert!(!web_session_cookie_matches(&cookie, &child));
-        cookie.domain = ".gitlab.example.test".into();
-        assert!(web_session_cookie_matches(&cookie, &child));
-        cookie.domain.clear();
-        assert!(!web_session_cookie_matches(&cookie, &own));
-        assert!(!web_session_cookie_matches(&cookie, &child));
-    }
-
-    #[test]
-    fn embedded_browser_accepts_arbitrary_http_sites_but_not_local_app_origins_or_credentials() {
-        for allowed in [
-            "https://example.com/",
-            "http://example.com:8080/site?q=test#section",
-            "http://localhost:3000/",
-            "http://127.0.0.1:8080/",
-            "http://[::1]:8080/",
-        ] {
-            assert!(
-                valid_web_panel_location(&Url::parse(allowed).unwrap()),
-                "{allowed}"
-            );
-        }
-        for blocked in [
-            "https://user@example.com/",
-            "https://user:password@example.com/",
-            "http://tauri.localhost/",
-            "https://tauri.localhost./",
-            "http://ipc.localhost/",
-            "https://asset.localhost:9999/",
-            "javascript:alert(1)",
-            "data:text/html,hello",
-            "file:///tmp/test.html",
-            "mailto:test@example.com",
-            "tauri://localhost/",
-            "https://example.com/#__miaogit_gitlab_location=spoofed",
-        ] {
-            assert!(
-                !valid_web_panel_location(&Url::parse(blocked).unwrap()),
-                "{blocked}"
-            );
-        }
-    }
-
-    #[test]
-    fn identifies_same_instance_local_diff_navigation() {
-        let connection = GitLabConnectionDto {
-            id: "test".into(),
-            display_name: "Test".into(),
-            base_url: "https://gitlab.example.test/root".into(),
-            api_base_url: "https://gitlab.example.test/root/api/v4/".into(),
-            normalized_origin: "https://gitlab.example.test".into(),
-            remote_user_id: None,
-            remote_username: None,
-            auth_state: "ready".into(),
-            enabled: true,
-            has_token: false,
-            last_tested_at: None,
-            last_success_at: None,
-            last_error_code: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let current = Url::parse(
-            "https://gitlab.example.test/root/team/miaogit/-/merge_requests/7/diffs#file",
-        )
-        .unwrap();
-        let current = local_diff_request("test", "main", &connection, &current).unwrap();
-        assert_eq!(current.connection_id, "test");
-        assert_eq!(current.page_id, "main");
-        assert_eq!(current.version_id, None);
-
-        let historical = Url::parse(
-            "https://gitlab.example.test/root/nested/team/miaogit/-/merge_requests/9/changes?diff_id=44&start_sha=abc",
-        )
-        .unwrap();
-        assert_eq!(
-            local_diff_request("test", "main", &connection, &historical)
-                .unwrap()
-                .version_id,
-            Some("44".into())
-        );
-
-        let overview =
-            Url::parse("https://gitlab.example.test/root/team/miaogit/-/merge_requests/7").unwrap();
-        assert!(local_diff_request("test", "main", &connection, &overview).is_none());
-        let outside =
-            Url::parse("https://gitlab.example.test/other/team/miaogit/-/merge_requests/7/diffs")
-                .unwrap();
-        assert!(!same_gitlab_instance(&connection, &outside));
-        assert!(local_diff_request("test", "main", &connection, &outside).is_none());
-        let hostile =
-            Url::parse("https://evil.example/root/team/miaogit/-/merge_requests/7/diffs").unwrap();
-        assert!(local_diff_request("test", "main", &connection, &hostile).is_none());
-        assert!(valid_web_panel_location(&hostile));
-        assert!(!native_local_diff_navigation_allowed(
-            &connection,
-            Some(&hostile),
-            false
-        ));
-        assert!(!native_local_diff_navigation_allowed(
-            &connection,
-            Some(&outside),
-            false
-        ));
-        assert!(!native_local_diff_navigation_allowed(
-            &connection,
-            None,
-            false
-        ));
-        assert!(native_local_diff_navigation_allowed(
-            &connection,
-            Some(&hostile),
-            true
-        ));
-        assert!(native_local_diff_navigation_allowed(
-            &connection,
-            Some(&overview),
-            false
-        ));
-        let credentialed = Url::parse(
-            "https://user:secret@gitlab.example.test/root/team/miaogit/-/merge_requests/7/diffs",
-        )
-        .unwrap();
-        assert!(local_diff_request("test", "main", &connection, &credentialed).is_none());
-
-        let current =
-            Url::parse("https://gitlab.example.test/root/team/miaogit/-/issues/3#note_1").unwrap();
-        let mut shortcut = current.clone();
-        shortcut.set_fragment(Some("__miaogit_gitlab_page_shortcut=1"));
-        assert!(gitlab_web_page_action_allowed(
-            &connection,
-            &current,
-            &shortcut
-        ));
-        assert!(!gitlab_web_page_action_allowed(
-            &connection,
-            &hostile,
-            &shortcut
-        ));
-        assert!(!gitlab_web_page_action_allowed(
-            &connection,
-            &current,
-            &hostile
-        ));
-        assert!(!gitlab_web_page_action_allowed(
-            &connection,
-            &current,
-            &outside
-        ));
-        let mut different_route = shortcut;
-        different_route.set_path("/root/team/miaogit/-/issues/4");
-        assert!(!gitlab_web_page_action_allowed(
-            &connection,
-            &current,
-            &different_route
-        ));
-
-        let script = gitlab_diff_navigation_script(&connection);
-        assert!(script.contains("new URL(\"https://gitlab.example.test/root\")"));
-        assert!(!script.contains("__MIAOGIT_GITLAB_BASE_URL__"));
-    }
-
-    #[test]
-    fn keeps_web_fallback_on_the_same_diff_route_during_redirects() {
-        let connection = GitLabConnectionDto {
-            id: "test".into(),
-            display_name: "Test".into(),
-            base_url: "https://gitlab.example.test/root".into(),
-            api_base_url: "https://gitlab.example.test/root/api/v4/".into(),
-            normalized_origin: "https://gitlab.example.test".into(),
-            remote_user_id: None,
-            remote_username: None,
-            auth_state: "ready".into(),
-            enabled: true,
-            has_token: false,
-            last_tested_at: None,
-            last_success_at: None,
-            last_error_code: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let original = Url::parse(
-            "https://gitlab.example.test/root/team/miaogit/-/merge_requests/7/changes?diff_id=44",
-        )
-        .unwrap();
-        let redirected = Url::parse(
-            "https://gitlab.example.test/root/team/miaogit/-/merge_requests/7/diffs?diff_id=44&view=parallel",
-        )
-        .unwrap();
-        let other =
-            Url::parse("https://gitlab.example.test/root/team/miaogit/-/merge_requests/8/diffs")
-                .unwrap();
-        let bypass = Mutex::new(HashMap::from([(
-            "panel".to_owned(),
-            WebPanelNavigationBypass {
-                route_key: local_diff_route_key(&connection, &original).unwrap(),
-            },
-        )]));
-
-        assert!(take_web_panel_navigation_bypass(
-            &bypass,
-            "panel",
-            &redirected
-        ));
-        assert!(!take_web_panel_navigation_bypass(&bypass, "panel", &other));
-        assert!(bypass.lock().get("panel").is_none());
-    }
-
-    #[test]
-    fn explicit_native_diff_navigation_is_exact_short_lived_and_single_use() {
-        let target = Url::parse(
-            "https://gitlab.example.test/root/team/miaogit/-/merge_requests/7/diffs?diff_id=44",
-        )
-        .unwrap();
-        let other = Url::parse(
-            "https://gitlab.example.test/root/team/miaogit/-/merge_requests/7/diffs?diff_id=45",
-        )
-        .unwrap();
-        let requests = Mutex::new(HashMap::from([(
-            "panel".to_owned(),
-            WebPanelDiffNavigationRequest {
-                url: target.to_string(),
-                expires_at: Instant::now() + GITLAB_WEB_PANEL_INTERCEPTION_DURATION,
-            },
-        )]));
-        assert!(!take_web_panel_diff_navigation_request(
-            &requests,
-            "other-panel",
-            &target
-        ));
-        assert!(!take_web_panel_diff_navigation_request(
-            &requests, "panel", &other
-        ));
-        assert!(take_web_panel_diff_navigation_request(
-            &requests, "panel", &target
-        ));
-        assert!(!take_web_panel_diff_navigation_request(
-            &requests, "panel", &target
-        ));
-        requests.lock().insert(
-            "panel".into(),
-            WebPanelDiffNavigationRequest {
-                url: target.to_string(),
-                expires_at: Instant::now() - Duration::from_secs(1),
-            },
-        );
-        assert!(!take_web_panel_diff_navigation_request(
-            &requests, "panel", &target
-        ));
-        assert!(requests.lock().is_empty());
-    }
-
-    #[test]
-    fn reconciles_web_fallback_only_after_a_top_level_page_commits() {
-        let route_key = "/root/team/miaogit/-/merge_requests/7";
-        let bypass = Mutex::new(HashMap::from([(
-            "panel".to_owned(),
-            WebPanelNavigationBypass {
-                route_key: route_key.into(),
-            },
-        )]));
-        let interceptions = Mutex::new(HashMap::from([(
-            "panel".to_owned(),
-            WebPanelDiffInterception {
-                route_key: route_key.into(),
-                expires_at: Instant::now() + GITLAB_WEB_PANEL_INTERCEPTION_DURATION,
-            },
-        )]));
-        reconcile_committed_web_panel_navigation(&bypass, &interceptions, "panel", Some(route_key));
-        assert!(bypass.lock().contains_key("panel"));
-        assert!(interceptions.lock().is_empty());
-        reconcile_committed_web_panel_navigation(&bypass, &interceptions, "other-panel", None);
-        assert!(bypass.lock().contains_key("panel"));
-        reconcile_committed_web_panel_navigation(&bypass, &interceptions, "panel", None);
-        assert!(bypass.lock().is_empty());
-    }
-
-    #[test]
-    fn suppresses_repeated_local_diff_callbacks_while_switching_surfaces() {
-        let current = Url::parse(
-            "https://gitlab.example.test/root/team/miaogit/-/merge_requests/7/diffs?view=parallel",
-        )
-        .unwrap();
-        let repeated = Url::parse(
-            "https://gitlab.example.test/root/team/miaogit/-/merge_requests/7/changes?diff_id=44",
-        )
-        .unwrap();
-        let other =
-            Url::parse("https://gitlab.example.test/root/team/miaogit/-/merge_requests/8/diffs")
-                .unwrap();
-        let interceptions = Mutex::new(HashMap::new());
-
-        assert!(begin_web_panel_diff_interception(
-            &interceptions,
-            "panel",
-            &current,
-        ));
-        assert!(!begin_web_panel_diff_interception(
-            &interceptions,
-            "panel",
-            &repeated,
-        ));
-        assert!(begin_web_panel_diff_interception(
-            &interceptions,
-            "panel",
-            &other,
-        ));
-    }
-
-    #[test]
-    fn keeps_each_web_connection_in_a_stable_isolated_data_store() {
-        assert_eq!(
-            web_data_store_identifier("connection-a"),
-            web_data_store_identifier("connection-a")
-        );
-        assert_ne!(
-            web_data_store_identifier("connection-a"),
-            web_data_store_identifier("connection-b")
-        );
-    }
-
-    #[test]
-    fn restores_saved_http_urls_from_any_website_without_expanding_gitlab_identity() {
-        let connection = GitLabConnectionDto {
-            id: "test".into(),
-            display_name: "Test".into(),
-            base_url: "https://gitlab.example.test/root".into(),
-            api_base_url: "https://gitlab.example.test/root/api/v4/".into(),
-            normalized_origin: "https://gitlab.example.test".into(),
-            remote_user_id: None,
-            remote_username: None,
-            auth_state: "ready".into(),
-            enabled: true,
-            has_token: false,
-            last_tested_at: None,
-            last_success_at: None,
-            last_error_code: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let saved = "https://gitlab.example.test/root/team/miaogit/-/merge_requests/11";
-
-        assert_eq!(
-            validated_web_panel_url(&connection, Some(saved))
-                .unwrap()
-                .as_str(),
-            saved,
-        );
-        assert_eq!(
-            validated_web_panel_url(
-                &connection,
-                Some("https://gitlab.example.test/other/team/miaogit"),
-            )
-            .unwrap()
-            .as_str(),
-            "https://gitlab.example.test/other/team/miaogit",
-        );
-        assert_eq!(
-            validated_web_panel_url(&connection, Some("https://evil.example/root"))
-                .unwrap()
-                .as_str(),
-            "https://evil.example/root",
-        );
-        for invalid in [
-            "file:///tmp/page.html",
-            "javascript:alert(1)",
-            "https://user:secret@example.com/",
-            "https://tauri.localhost/",
-            "not a url",
-        ] {
-            assert_eq!(
-                validated_web_panel_url(&connection, Some(invalid))
-                    .unwrap()
-                    .as_str(),
-                connection.base_url,
-            );
-        }
-    }
-
-    #[test]
-    fn stores_the_last_web_panel_url_per_page() {
-        let db = Database::in_memory().unwrap();
-        db.gitlab_connection_upsert(&GitLabConnectionDto {
-            id: "gitlab-web".into(),
-            display_name: "GitLab web".into(),
-            base_url: "https://gitlab.example.test".into(),
-            api_base_url: "https://gitlab.example.test/api/v4/".into(),
-            normalized_origin: "https://gitlab.example.test".into(),
-            remote_user_id: None,
-            remote_username: None,
-            auth_state: "ready".into(),
-            enabled: true,
-            has_token: false,
-            last_tested_at: None,
-            last_success_at: None,
-            last_error_code: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-        })
-        .unwrap();
-        assert_eq!(db.gitlab_web_panel_url("gitlab-web", "main").unwrap(), None,);
-
-        let url = "https://gitlab.example.test/team/miaogit/-/merge_requests/11";
-        let issue_url = "https://gitlab.example.test/team/miaogit/-/issues/3";
-        db.gitlab_web_panel_url_set("gitlab-web", "main", url)
-            .unwrap();
-        db.gitlab_web_panel_url_set("gitlab-web", "page-2", issue_url)
-            .unwrap();
-
-        assert_eq!(
-            db.gitlab_web_panel_url("gitlab-web", "main")
-                .unwrap()
-                .as_deref(),
-            Some(url),
-        );
-        assert_eq!(
-            db.gitlab_web_panel_url("gitlab-web", "page-2")
-                .unwrap()
-                .as_deref(),
-            Some(issue_url),
-        );
-    }
-
-    #[test]
-    fn recognizes_gitlab_sign_in_routes_with_instance_prefixes() {
-        assert!(is_gitlab_sign_in_url(
-            &Url::parse("https://gitlab.example.test/users/sign_in").unwrap()
-        ));
-        assert!(is_gitlab_sign_in_url(
-            &Url::parse("https://gitlab.example.test/root/users/sign_in/").unwrap()
-        ));
-        assert!(!is_gitlab_sign_in_url(
-            &Url::parse("https://gitlab.example.test/root/dashboard/projects").unwrap()
-        ));
-    }
-
-    #[test]
-    fn recognizes_only_gitlab_remember_login_cookies() {
-        assert!(is_gitlab_remember_cookie("remember_user_token"));
-        assert!(is_gitlab_remember_cookie("remember_user_token_gitlab"));
-        assert!(!is_gitlab_remember_cookie("_gitlab_session"));
-        assert!(!is_gitlab_remember_cookie("preferred_language"));
-    }
-
-    #[test]
-    fn filters_web_session_cookies_by_origin_path_and_transport() {
-        let cookie = WebSessionCookie {
-            name: "_gitlab_session".into(),
-            value: "secret".into(),
-            domain: ".example.test".into(),
-            path: "/gitlab".into(),
-            secure: true,
-        };
-
-        assert!(web_session_cookie_matches(
-            &cookie,
-            &Url::parse("https://gitlab.example.test/gitlab/api/v4/user").unwrap()
-        ));
-        assert!(!web_session_cookie_matches(
-            &cookie,
-            &Url::parse("http://gitlab.example.test/gitlab/api/v4/user").unwrap()
-        ));
-        assert!(!web_session_cookie_matches(
-            &cookie,
-            &Url::parse("https://gitlab.example.test/gitlab-other").unwrap()
-        ));
-        assert!(!web_session_cookie_matches(
-            &cookie,
-            &Url::parse("https://example.invalid/gitlab/api/v4/user").unwrap()
-        ));
-    }
-
-    #[test]
-    fn offsets_child_panel_below_the_native_window_decoration() {
-        let bounds = GitLabWebPanelBoundsDto {
-            x: 0.0,
-            y: 56.0,
-            width: 1200.0,
-            height: 744.0,
-        };
-        assert_eq!(
-            translated_web_panel_position(&bounds, 0.0, 28.0),
-            LogicalPosition::new(0.0, 84.0)
-        );
-        assert_eq!(
-            translated_web_panel_position(&bounds, -4.0, -8.0),
-            LogicalPosition::new(0.0, 56.0)
-        );
-    }
-
-    #[test]
-    fn sign_out_and_connection_removal_preserve_sibling_host_sessions_in_shared_store() {
-        let db = Database::in_memory().unwrap();
-        let secrets = Arc::new(MemorySecretStore::default());
-        let dir = tempfile::tempdir().unwrap();
-        let service = GitLabService::new(db.clone(), secrets, dir.path()).unwrap();
-        let primary = service
-            .save_connection(GitLabConnectionInput {
-                id: Some("store-owner".into()),
-                display_name: "Primary".into(),
-                base_url: "https://gitlab.aiyou178.com".into(),
-                token: None,
-                enabled: Some(true),
-                use_web_session: true,
-            })
-            .unwrap();
-        let sibling = service
-            .confirm_detected_site(
-                &Url::parse("https://gitlab.idatatlas.com").unwrap(),
-                &primary.id,
-                &primary.id,
-            )
-            .unwrap();
-
-        save_persisted_session_cookies(
-            &service.web_sessions_root,
-            &primary.id,
-            &[
-                PersistedSessionCookie {
-                    name: "_gitlab_session".into(),
-                    value: "primary-session".into(),
-                    domain: "gitlab.aiyou178.com".into(),
-                    path: "/".into(),
-                    secure: true,
-                    http_only: true,
-                    same_site: Some("Lax".into()),
-                },
-                PersistedSessionCookie {
-                    name: "_gitlab_session".into(),
-                    value: "sibling-session".into(),
-                    domain: "gitlab.idatatlas.com".into(),
-                    path: "/".into(),
-                    secure: true,
-                    http_only: true,
-                    same_site: Some("Lax".into()),
-                },
-            ],
-        )
-        .unwrap();
-
-        service.record_web_session_page_load(
-            &primary.id,
-            &Url::parse("https://gitlab.aiyou178.com/users/sign_in").unwrap(),
-        );
-        let remaining = load_persisted_session_cookies(&service.web_sessions_root, &primary.id);
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].domain, "gitlab.idatatlas.com");
-
-        service.delete_connection(&primary.id).unwrap();
-        let still_preserved =
-            load_persisted_session_cookies(&service.web_sessions_root, &primary.id);
-        assert_eq!(still_preserved.len(), 1);
-        assert_eq!(still_preserved[0].domain, "gitlab.idatatlas.com");
-
-        service.delete_connection(&sibling.id).unwrap();
-        assert!(load_persisted_session_cookies(&service.web_sessions_root, &primary.id).is_empty());
-    }
-}
+#[path = "../test/forge/gitlab.rs"]
+mod tests;

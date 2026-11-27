@@ -1,0 +1,2 @@
+export function isReviewCommitRoute(url:string):boolean {try {const path=new URL(url).pathname;return /\/(?:-\/)?commit\/[a-f0-9]{7,64}\/?$/i.test(path);}catch{return false;}}
+export function isReviewMergeRequestDiffRoute(url:string):boolean {try {const path=new URL(url).pathname;return /\/-\/merge_requests\/\d+\/(?:diffs|changes)\/?$/i.test(path)||/^\/[^/]+\/[^/]+\/pull\/\d+(?:\/files)?\/?$/i.test(path);}catch{return false;}}

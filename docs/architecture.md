@@ -1,62 +1,51 @@
 # MiaoGit (喵叽) architecture
 
-MiaoGit is a Tauri desktop app. React renders the application shell and native review views; Rust owns GitLab requests, embedded WebViews, Git processes, SQLite and the OS credential store.
+MiaoGit is a Tauri desktop app for GitLab and GitHub.com. Its [navigation specification](website-review.md) makes a persistent tab showing the real website the primary workspace. The native viewer takes over supported diff and commit routes. System-browser OAuth authorizes native API access independently of website sign-in.
 
-## Source layout
+**Implementation status:** the dual-forge shell currently starts in the native review list and opens site links externally. The earlier GitLab embedded navigation handler and session stores still exist. Restoring that path as the default and extending it to GitHub are requirements of the navigation specification, not behavior of the current build.
 
-```text
-src/
-  app/                    App entry, shell, appearance and their tests
-  features/gitlab/        GitLab UI, typed Tauri client, models and tests
-  styles/                 Theme tokens, base rules, controls and review styles
-  test/                   In-memory GitLab fixtures and shared test setup
-src-tauri/
-  src/gitlab/             GitLab service and embedded-browser scripts
-  src/                    Commands, database, credentials and native window setup
-  capabilities/           Tauri permissions
-  icons/                  Generated desktop icons
-assets/branding/          Original approved artwork
-public/branding/          Generated browser and header assets
-scripts/                  Local app builds and icon generation
-.github/workflows/        PR and main-branch checks
-```
+## Boundaries
 
-Components call `src/features/gitlab/client.ts` directly. That client invokes Tauri commands and subscribes to native events. There is one desktop runtime, with no provider or platform-selection layer. Frontend tests mock the client module with in-memory GitLab fixtures; backend tests use temporary databases, Git repositories and loopback HTTP fixtures.
+`forge/` contains the shared connection/review orchestration, typed command protocol, OAuth lifecycle and GitHub adapter. Small repository/review/CI contracts isolate host-specific requests and identity conversion. The existing GitLab service also owns the original child WebView navigation policy and persistent browser-store bindings. Reuse these for website navigation; do not move route policy or credentials into React. New OAuth-authenticated review paths use the shared `git/` engine; legacy sessions keep their existing fetch behavior while migrating.
 
-Styles have one entry point, `src/styles/index.css`. `theme.css` defines appearance and diff colors, `base.css` defines document defaults, `components.css` contains reusable controls, and `gitlab.css` contains browser/review-specific layout and syntax highlighting.
+`git/` owns bare repositories, immutable file lists, patches, images, object restoration and derived cache. `review/markdown.rs` owns Markdown block parsing/matching and source coordinates. Both hosts use these modules; remote file-list truncation cannot truncate the local review. Mermaid SVG generation, syntax highlighting, scrolling and zoom remain in the WebView.
+
+`src/features/review/` contains shared diff, Markdown, file tree and comment components, a review controller, separate connection/review-action/CI components, models and one typed native client. Rust returns capabilities for the resource and user. GitLab-only actions are not issued on GitHub.
 
 ## Authentication
 
-Each saved connection belongs to a GitLab origin. Users can sign in inside the app or provide a personal access token. The embedded browser uses its own persistent cookie store; the operating system's default browser has a separate session.
+GitHub.com uses a MiaoGit OAuth App with device authorization (`repo read:org offline_access`). Build with public `MIAOGIT_GITHUB_CLIENT_ID` or enter a client ID in the connection dialog. No client secret is shipped.
 
-On macOS, the cookie bridge lets native GitLab requests use the embedded browser session. Write requests also obtain GitLab's CSRF token. API token authentication does not sign in embedded web pages. Local Git fetches use HTTPS token authentication or the user's existing Git SSH configuration; website cookies are not exported to Git credentials.
+GitLab.com and each self-managed GitLab instance require their own public OAuth application with `api read_repository`. The device flow is preferred; an explicitly unsupported device endpoint falls back to PKCE S256 and the registered callback `miaogit://oauth/gitlab/callback`. Configure `MIAOGIT_GITLAB_CLIENT_ID` for gitlab.com or enter an instance-specific client ID. Invalid client IDs, transport failures and denied permission do not trigger a flow fallback. Register applications in the site's application settings before live sign-in.
 
-The cookie bridge and packaged app have been validated on macOS. Other desktop targets require native qualification. Live sign-in and remote review operations require a user-provided GitLab instance and credentials.
+Rust validates the verification origin and PKCE state, opens the default browser, manages expiry/cancellation and verifies `/user` before replacing an account's authentication. Reconnecting an existing account cannot switch its user identity. The keychain stores OAuth access/refresh token bundles. Refresh is serialized per connection and rotates tokens together. Frontend status contains only an authorization code, verification URL and progress/error state.
 
-## Storage
+OAuth API authentication uses Bearer, while GitLab PAT compatibility retains its prior authentication. Git HTTPS requests use native credentials. The system browser and embedded site use separate sessions. Changing native API credentials must not clear or reassign a website profile; website cookies are neither exported to the system browser nor substituted for OAuth tokens.
 
-The application identity is `app.aiyou178.miaogit`. It uses its own application data directory and does not migrate another application's profile.
+## Storage and migration
 
-- `miaogit.sqlite` stores connections, WebView store bindings, review caches, notifications, viewed state and the comment outbox. SQLite uses WAL, foreign keys and transactions. A send interrupted in flight is marked ambiguous to avoid silently posting it twice.
-- Access tokens live in the OS credential store under the MiaoGit service name.
-- Native WebView stores contain cookies and website data.
-- `cache/gitlab/` holds disposable Git objects.
-- Main-window local storage contains tab state, theme and editor preferences.
+The bundle ID remains `app.aiyou178.miaogit`. SQLite uses WAL and transactions. A version-1 database is backed up to `miaogit.pre-forge-v1.sqlite` using SQLite's consistent `VACUUM INTO` before upgrading.
 
-The database contains private repository metadata and comment text. Deleting a connection removes its application records and saved token; it does not necessarily log out a browser store shared by surviving tabs.
+Version 2 introduces shared connections, request/thread/snapshot caches, viewed/read state, favorites, notifications, comment outbox and conditional HTTP cache. It imports existing GitLab IDs and state transactionally. Original GitLab tables remain for compatibility and GitLab-only data; normal review results and legacy comment outcomes are mirrored to shared storage. Interrupted sends become ambiguous and are never blindly replayed.
 
-## Diff fetching and freshness
+GitHub repository identities are `owner/name` strings, distinct from issue/PR numbers and REST/GraphQL comment identities. GitLab numeric conversion is confined to its adapter. A comment outbox records a stable marker before submission; refreshing threads reconciles ambiguous GitHub writes using that marker.
 
-Opening a merge-request diff or using Refresh (Cmd/Ctrl+R) reads GitLab's current MR refs and latest diff-version refs. The base/start/head SHAs identify the snapshot; inconsistent responses are rejected instead of mixing revisions. New commits, force pushes and changed comparison bases produce a new snapshot and file list. Discussions and other MR metadata refresh separately, so a new comment does not invalidate unchanged code. There is no background diff polling.
+## Snapshots and limits
 
-Git objects are fetched into a bare repository only when the required commits are absent. File patches, context expansion, search and image previews use the displayed snapshot's exact SHAs and need no additional GitLab metadata requests while its objects remain cached. An unchanged refresh retains the current diff, selected file, expanded context and scroll position. Historical versions and commit-only comparisons remain pinned until the user chooses another comparison or refreshes to Latest.
+Opening or refreshing checks exact refs; unchanged code reuses the snapshot while discussion/CI metadata refresh separately. There is no background diff polling. GitHub PR comparisons pin target/head SHAs and merge base; fetches use the upstream PR ref so fork objects are available. Force pushes and target changes create another snapshot. Historical GitHub snapshots are only the revisions actually observed locally, and historical/commit previews are read-only.
 
-Derived file lists, patches and image previews persist under each repository's `miaogit-diffs-v1/` directory. Keys include the GitLab origin, immutable comparison SHAs, paths and relevant whitespace/context options. Concurrent computations of the same entry share one result; repository fetches are serialized. Each repository's derived cache is limited to 64 MiB, with entries capped at 8 MiB and older accesses evicted first. Corrupt entries or cache-write failures fall back to recomputation. Existing repository pruning includes this data in its 5 GiB budget, and deleting a connection or changing its GitLab origin removes its repository caches.
+File patches, images and Markdown use the displayed immutable SHAs. Missing objects are restored for those exact SHAs rather than substituted with the newest revision. Comment coordinates are prepared in Rust; GitHub comments additionally must fall within PR diff hunks. A changed head rejects stale submissions and retains the frontend draft.
 
-Markdown review models are also prepared and cached in Rust (`src-tauri/src/gitlab/markdown.rs`). Native commands read both complete text blobs at the displayed SHAs, parse Markdown block ranges and reference dependencies, compare blocks, and calculate comment coordinates from Git's blob diff. Context anchors carry both old and new line numbers; changed blocks prefer an actual changed line. A block matching on both sides retains both source ranges so discussions on either side remain visible. Rendering never reconstructs a file by joining partial patch hunks.
+Each repository's derived cache has a 64 MiB budget and 8 MiB per-entry cap; repository storage shares a 5 GiB pruning budget. Metadata caching is bounded to 64 MiB per connection. Corrupt/disposable derived entries are recomputed. GitHub REST uses API version `2026-03-10`, ETags and server rate-limit waiting periods. Mutation requests are not automatically retried, and credentials are not forwarded through cross-origin artifact redirects.
 
-Markdown preparation runs in blocking workers with at most two concurrent computations and a deadline for block matching. Files are limited to 1 MiB per side, with at most 4,096 output blocks and 4 MiB of rendered Markdown. The React view receives this typed model, defers offscreen content, and memoizes Markdown rendering while comments or selections change. It retains only view-local loading and image state; snapshot caching and request coalescing use the native cache. SVG generation and zoom gestures for Mermaid remain in the WebView because they depend on the DOM. Comment drafts use one persistent editor while a selected range changes.
+Markdown supports at most 1 MiB per source, 4,096 output blocks and 4 MiB of rendered source. Native preparation has a global two-worker bound. React defers offscreen blocks and preserves one comment editor through selection changes.
 
-## Building and packaging
+## Tests and packaging
 
-The root npm scripts build and test the frontend and invoke Cargo/Tauri for native work. `npm run tauri:build` produces an app bundle on macOS and uses Tauri's default bundle targets elsewhere. Pull requests and pushes to `main` run frontend checks and native tests on Intel and Apple Silicon. License and source notices are included in the desktop bundle. Generated icon assets are checked in, so ordinary builds do not require the icon generator's Python tools. See [branding.md](branding.md) for regeneration.
+All TypeScript tests/helpers/fixtures live under `src/test/`; all Rust test bodies and helpers live under `src-tauri/src/test/`. Rust test files retain logical child-module access behind `cfg(test)`. Frontend production and test typechecking configurations are separate. The production module graph rejects test/runner imports.
+
+PR/main checks validate layout, test types, builds, frontend tests and Rust tests on Intel/Apple Silicon, then inspect app/distribution contents. Tauri resources explicitly include only LICENSE and NOTICE in addition to the production frontend. No test source or fixtures are copied into application artifacts. Test sources remain in Git for contributors.
+
+`npm run check:package -- <targets...>` checks application/frontend directories, ZIP/tar distribution archives and, on macOS, verified read-only mounted DMGs. Regression tests inject a forbidden test file into temporary packages and an indirect test import into a temporary production build to verify both boundaries.
+
+Live identity, private-repository access and remote review writes need registered OAuth client IDs and a designated test account/PR; loopback API fixtures and temporary real Git repositories provide repeatable offline regression coverage.

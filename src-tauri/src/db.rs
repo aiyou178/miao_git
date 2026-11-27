@@ -1,31 +1,36 @@
+mod forge;
 use crate::{
     error::{AppError, AppResult},
     models::*,
 };
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection as SqlConnection, OptionalExtension, Row};
 use serde_json::Value;
 use std::{path::Path, sync::Arc, time::Duration};
 use uuid::Uuid;
 #[derive(Clone)]
 pub struct Database {
-    connection: Arc<Mutex<Connection>>,
+    connection: Arc<Mutex<SqlConnection>>,
 }
 impl Database {
     pub fn open(path: &Path) -> AppResult<Self> {
-        Self::initialize(Connection::open(path)?)
+        let connection = SqlConnection::open(path)?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version == 1 {
+            let backup = path.with_extension("pre-forge-v1.sqlite");
+            if !backup.exists() {
+                connection.execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])?;
+            }
+        }
+        Self::initialize(connection)
     }
-    #[cfg(test)]
-    pub fn in_memory() -> AppResult<Self> {
-        Self::initialize(Connection::open_in_memory()?)
-    }
-    fn initialize(mut connection: Connection) -> AppResult<Self> {
+    fn initialize(mut connection: SqlConnection) -> AppResult<Self> {
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
         )?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 1 {
+        if version > 2 {
             return Err(AppError::InvalidInput(
                 "This database needs a newer MiaoGit version".into(),
             ));
@@ -36,19 +41,21 @@ impl Database {
             tx.pragma_update(None, "user_version", 1)?;
             tx.commit()?;
         }
+        forge::migrate(&mut connection)?;
         connection.execute(
             "UPDATE gitlab_comment_outbox SET state='ambiguous' WHERE state='sending'",
             [],
         )?;
+        connection.execute("UPDATE review_outbox SET state='ambiguous',payload=json_set(payload,'$.state','ambiguous') WHERE state='sending'",[])?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
     }
-    pub fn gitlab_notification_preferences(&self) -> AppResult<GitLabNotificationPreferencesDto> {
+    pub fn gitlab_notification_preferences(&self) -> AppResult<ReviewNotificationPreferences> {
         self.connection.lock().query_row(
             "SELECT native_enabled,show_private_details,suppress_while_focused,poll_interval_seconds FROM gitlab_notification_preferences WHERE id='default'",
             [],
-            |row| Ok(GitLabNotificationPreferencesDto {
+            |row| Ok(ReviewNotificationPreferences {
                 native_enabled: row.get(0)?,
                 show_private_details: row.get(1)?,
                 suppress_while_focused: row.get(2)?,
@@ -59,8 +66,8 @@ impl Database {
 
     pub fn gitlab_notification_preferences_set(
         &self,
-        preferences: &GitLabNotificationPreferencesDto,
-    ) -> AppResult<GitLabNotificationPreferencesDto> {
+        preferences: &ReviewNotificationPreferences,
+    ) -> AppResult<ReviewNotificationPreferences> {
         if !(60..=3600).contains(&preferences.poll_interval_seconds) {
             return Err(AppError::InvalidInput(
                 "GitLab poll interval must be between 60 and 3600 seconds".into(),
@@ -81,14 +88,14 @@ impl Database {
         self.gitlab_notification_preferences()
     }
 
-    pub fn gitlab_connection_list(&self) -> AppResult<Vec<GitLabConnectionDto>> {
+    pub fn gitlab_connection_list(&self) -> AppResult<Vec<Connection>> {
         let connection = self.connection.lock();
         let mut statement = connection.prepare(GITLAB_CONNECTION_SELECT)?;
         let rows = statement.query_map([], gitlab_connection_from_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    pub fn gitlab_connection_get(&self, id: &str) -> AppResult<GitLabConnectionDto> {
+    pub fn gitlab_connection_get(&self, id: &str) -> AppResult<Connection> {
         self.connection
             .lock()
             .query_row(
@@ -100,10 +107,7 @@ impl Database {
             .ok_or_else(|| AppError::NotFound(format!("GitLab connection {id}")))
     }
 
-    pub fn gitlab_connection_upsert(
-        &self,
-        value: &GitLabConnectionDto,
-    ) -> AppResult<GitLabConnectionDto> {
+    pub fn gitlab_connection_upsert(&self, value: &Connection) -> AppResult<Connection> {
         let connection = self.connection.lock();
         connection.execute(
             r#"INSERT INTO gitlab_connections(
@@ -154,7 +158,7 @@ impl Database {
         remote_username: Option<&str>,
         server_version: Option<&str>,
         error_code: Option<&str>,
-    ) -> AppResult<GitLabConnectionDto> {
+    ) -> AppResult<Connection> {
         self.connection.lock().execute(
             r#"UPDATE gitlab_connections SET auth_state=?2,remote_user_id=?3,
                  remote_username=?4,server_version=?5,last_tested_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
@@ -336,7 +340,7 @@ impl Database {
     pub fn gitlab_watch_rules(
         &self,
         connection_id: Option<&str>,
-    ) -> AppResult<Vec<GitLabWatchRuleDto>> {
+    ) -> AppResult<Vec<ReviewWatchRule>> {
         let connection = self.connection.lock();
         let sql = if connection_id.is_some() {
             format!("{GITLAB_WATCH_SELECT} WHERE connection_id=?1 ORDER BY created_at")
@@ -360,7 +364,7 @@ impl Database {
         project_id: i64,
         project_path: &str,
         enabled: bool,
-    ) -> AppResult<GitLabWatchRuleDto> {
+    ) -> AppResult<ReviewWatchRule> {
         let id = format!("{connection_id}:project:{project_id}");
         self.connection.lock().execute(
             r#"INSERT INTO gitlab_watch_rules(
@@ -406,7 +410,7 @@ impl Database {
         Ok(())
     }
 
-    pub fn gitlab_merge_request_upsert(&self, mr: &GitLabMergeRequestDto) -> AppResult<()> {
+    pub fn gitlab_merge_request_upsert(&self, mr: &ReviewRequest) -> AppResult<()> {
         let project_id = parse_i64(&mr.project_id, "GitLab project id")?;
         let iid = parse_i64(&mr.iid, "GitLab merge request iid")?;
         let remote_id = parse_i64(&mr.remote_id, "GitLab merge request id")?;
@@ -489,7 +493,7 @@ impl Database {
     pub fn gitlab_cached_merge_requests(
         &self,
         connection_id: &str,
-    ) -> AppResult<Vec<GitLabMergeRequestDto>> {
+    ) -> AppResult<Vec<ReviewRequest>> {
         let connection = self.connection.lock();
         let mut statement = connection.prepare(&format!(
             "{GITLAB_MR_SELECT} WHERE m.connection_id=?1 AND m.state!='deleted'
@@ -538,7 +542,7 @@ impl Database {
         connection_id: &str,
         project_id: i64,
         iid: i64,
-        discussions: &[GitLabDiscussionDto],
+        discussions: &[ReviewThread],
     ) -> AppResult<()> {
         let mut connection = self.connection.lock();
         let tx = connection.transaction()?;
@@ -561,7 +565,7 @@ impl Database {
         connection_id: &str,
         project_id: i64,
         iid: i64,
-        discussion: &GitLabDiscussionDto,
+        discussion: &ReviewThread,
     ) -> AppResult<()> {
         let connection = self.connection.lock();
         let existing = connection
@@ -601,7 +605,7 @@ impl Database {
         connection_id: &str,
         project_id: i64,
         iid: i64,
-    ) -> AppResult<Vec<GitLabDiscussionDto>> {
+    ) -> AppResult<Vec<ReviewThread>> {
         let connection = self.connection.lock();
         let mut statement = connection.prepare(
             r#"SELECT discussion_id,individual_note,CAST(notes_json AS VARCHAR)
@@ -612,7 +616,7 @@ impl Database {
         )?;
         let rows = statement.query_map(params![connection_id, project_id, iid], |row| {
             let notes: String = row.get(2)?;
-            Ok(GitLabDiscussionDto {
+            Ok(ReviewThread {
                 id: row.get(0)?,
                 individual_note: row.get(1)?,
                 notes: serde_json::from_str(&notes).unwrap_or_else(|_| Value::Array(Vec::new())),
@@ -623,8 +627,8 @@ impl Database {
 
     pub fn gitlab_observe_merge_request(
         &self,
-        rule: &GitLabWatchRuleDto,
-        mr: &GitLabMergeRequestDto,
+        rule: &ReviewWatchRule,
+        mr: &ReviewRequest,
     ) -> AppResult<Option<String>> {
         let project_id = parse_i64(&mr.project_id, "GitLab project id")?;
         let iid = parse_i64(&mr.iid, "GitLab merge request iid")?;
@@ -762,7 +766,7 @@ impl Database {
         parent_discussion_id: Option<&str>,
         body: &str,
         position: Option<&Value>,
-        refs: Option<&GitLabDiffRefsDto>,
+        refs: Option<&DiffRefs>,
         digest: &str,
     ) -> AppResult<String> {
         let mut connection = self.connection.lock();
@@ -869,7 +873,7 @@ impl Database {
         connection_id: &str,
         project_id: i64,
         iid: i64,
-    ) -> AppResult<Vec<GitLabOutboxItemDto>> {
+    ) -> AppResult<Vec<ReviewOutboxItem>> {
         let connection = self.connection.lock();
         let mut statement = connection.prepare(
             r#"SELECT id,connection_id,target_project_id,merge_request_iid,
@@ -915,7 +919,7 @@ impl Database {
                 created_at,
                 updated_at,
             ) = row?;
-            Ok(GitLabOutboxItemDto {
+            Ok(ReviewOutboxItem {
                 id,
                 connection_id,
                 project_id: project_id.to_string(),
@@ -1007,8 +1011,8 @@ fn parse_i64(value: &str, label: &str) -> AppResult<i64> {
         .map_err(|_| AppError::InvalidInput(format!("{label} is invalid")))
 }
 
-fn gitlab_connection_from_row(row: &Row<'_>) -> rusqlite::Result<GitLabConnectionDto> {
-    Ok(GitLabConnectionDto {
+fn gitlab_connection_from_row(row: &Row<'_>) -> rusqlite::Result<Connection> {
+    Ok(Connection {
         id: row.get(0)?,
         display_name: row.get(1)?,
         base_url: row.get(2)?,
@@ -1027,8 +1031,8 @@ fn gitlab_connection_from_row(row: &Row<'_>) -> rusqlite::Result<GitLabConnectio
     })
 }
 
-fn gitlab_watch_from_row(row: &Row<'_>) -> rusqlite::Result<GitLabWatchRuleDto> {
-    Ok(GitLabWatchRuleDto {
+fn gitlab_watch_from_row(row: &Row<'_>) -> rusqlite::Result<ReviewWatchRule> {
+    Ok(ReviewWatchRule {
         id: row.get(0)?,
         connection_id: row.get(1)?,
         scope_kind: row.get(2)?,
@@ -1042,11 +1046,11 @@ fn gitlab_watch_from_row(row: &Row<'_>) -> rusqlite::Result<GitLabWatchRuleDto> 
 }
 
 fn gitlab_discussion_cache_upsert(
-    connection: &Connection,
+    connection: &SqlConnection,
     connection_id: &str,
     project_id: i64,
     iid: i64,
-    discussion: &GitLabDiscussionDto,
+    discussion: &ReviewThread,
 ) -> AppResult<()> {
     let resolved = discussion.notes.as_array().and_then(|notes| {
         notes
@@ -1075,7 +1079,7 @@ fn gitlab_discussion_cache_upsert(
     Ok(())
 }
 
-fn gitlab_mr_from_row(row: &Row<'_>) -> rusqlite::Result<GitLabMergeRequestDto> {
+fn gitlab_mr_from_row(row: &Row<'_>) -> rusqlite::Result<ReviewRequest> {
     let author: String = row.get(11)?;
     let assignees: String = row.get(12)?;
     let reviewers: String = row.get(13)?;
@@ -1085,7 +1089,7 @@ fn gitlab_mr_from_row(row: &Row<'_>) -> rusqlite::Result<GitLabMergeRequestDto> 
     let start_sha: Option<String> = row.get(21)?;
     let head_sha: Option<String> = row.get(22)?;
     let diff_refs = match (base_sha, start_sha, head_sha) {
-        (Some(base_sha), Some(start_sha), Some(head_sha)) => Some(GitLabDiffRefsDto {
+        (Some(base_sha), Some(start_sha), Some(head_sha)) => Some(DiffRefs {
             base_sha,
             start_sha,
             head_sha,
@@ -1096,7 +1100,7 @@ fn gitlab_mr_from_row(row: &Row<'_>) -> rusqlite::Result<GitLabMergeRequestDto> 
         .get::<_, Option<String>>(44)?
         .and_then(|value| serde_json::from_str::<Value>(&value).ok())
         .unwrap_or_else(|| serde_json::json!({}));
-    Ok(GitLabMergeRequestDto {
+    Ok(ReviewRequest {
         connection_id: row.get(0)?,
         project_id: row.get::<_, i64>(1)?.to_string(),
         project_path: row.get(2)?,
@@ -1199,128 +1203,9 @@ fn gitlab_mr_from_row(row: &Row<'_>) -> rusqlite::Result<GitLabMergeRequestDto> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "test/db/database.rs"]
+mod tests;
 
-    fn connection(id: &str) -> GitLabConnectionDto {
-        GitLabConnectionDto {
-            id: id.into(),
-            display_name: "Test GitLab".into(),
-            base_url: "https://gitlab.example.test".into(),
-            api_base_url: "https://gitlab.example.test/api/v4/".into(),
-            normalized_origin: "https://gitlab.example.test".into(),
-            remote_user_id: None,
-            remote_username: None,
-            auth_state: "unverified".into(),
-            enabled: true,
-            last_tested_at: None,
-            last_success_at: None,
-            last_error_code: None,
-            created_at: String::new(),
-            updated_at: String::new(),
-            has_token: false,
-        }
-    }
-
-    #[test]
-    fn sqlite_reopen_preserves_browser_identity_and_viewed_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("miaogit.sqlite");
-        {
-            let db = Database::open(&path).unwrap();
-            db.gitlab_connection_upsert(&connection("site")).unwrap();
-            db.gitlab_web_panel_url_set("site", "tab", "https://gitlab.example.test/group/project")
-                .unwrap();
-            db.gitlab_viewed_file_set("site", 1, 2, "version", "src/lib.rs", true)
-                .unwrap();
-        }
-        let db = Database::open(&path).unwrap();
-        assert_eq!(
-            db.gitlab_connection_get("site").unwrap().base_url,
-            "https://gitlab.example.test"
-        );
-        assert_eq!(
-            db.gitlab_web_panel_url("site", "tab").unwrap().as_deref(),
-            Some("https://gitlab.example.test/group/project")
-        );
-        assert_eq!(
-            db.gitlab_viewed_file_list("site", 1, 2, "version").unwrap(),
-            vec!["src/lib.rs"]
-        );
-        let names: Vec<String> = db
-            .connection
-            .lock()
-            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        assert!(
-            names
-                .iter()
-                .all(|n| n == "app_metadata" || n.starts_with("gitlab_")),
-            "{names:?}"
-        );
-    }
-
-    #[test]
-    fn interrupted_comment_is_ambiguous_and_never_automatically_resent() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("miaogit.sqlite");
-        {
-            let db = Database::open(&path).unwrap();
-            db.gitlab_outbox_prepare(
-                "send-1", "site", 42, 7, None, "Review", None, None, "digest",
-            )
-            .unwrap();
-        }
-        let db = Database::open(&path).unwrap();
-        let outbox = db.gitlab_outbox_list("site", 42, 7).unwrap();
-        assert_eq!(outbox.len(), 1);
-        assert_eq!(outbox[0].state, "ambiguous");
-        assert!(db
-            .gitlab_outbox_prepare("send-2", "site", 42, 7, None, "Review", None, None, "digest")
-            .is_err());
-        db.gitlab_outbox_reconcile_marker("send-1", "discussion", Some(10))
-            .unwrap();
-        assert_eq!(
-            db.gitlab_outbox_list("site", 42, 7).unwrap()[0].state,
-            "synced"
-        );
-        assert!(db
-            .gitlab_outbox_prepare("send-3", "site", 42, 7, None, "Review", None, None, "digest")
-            .is_err());
-    }
-
-    #[test]
-    fn deleting_connection_clears_only_its_saved_review_state() {
-        let db = Database::in_memory().unwrap();
-        for id in ["a", "b"] {
-            db.gitlab_connection_upsert(&connection(id)).unwrap();
-            db.gitlab_viewed_file_set(id, 1, 2, "version", "file", true)
-                .unwrap();
-        }
-        db.gitlab_connection_delete("a", None).unwrap();
-        assert!(db
-            .gitlab_viewed_file_list("a", 1, 2, "version")
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            db.gitlab_viewed_file_list("b", 1, 2, "version").unwrap(),
-            vec!["file"]
-        );
-        assert_eq!(db.gitlab_connection_list().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn sqlite_preserves_remote_timestamp_strings() {
-        let db = Database::in_memory().unwrap();
-        db.gitlab_poll_cursor_success("cursor", "2026-11-13T01:02:03.456Z")
-            .unwrap();
-        assert_eq!(
-            db.gitlab_poll_cursor("cursor").unwrap().as_deref(),
-            Some("2026-11-13T01:02:03.456Z")
-        );
-    }
-}
+#[cfg(test)]
+#[path = "test/support/database.rs"]
+mod test_support;

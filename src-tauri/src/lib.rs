@@ -2,17 +2,28 @@ mod commands;
 mod crypto;
 mod db;
 mod error;
+mod forge;
+mod git;
 mod gitlab;
 #[cfg(target_os = "macos")]
 mod macos_titlebar;
 mod models;
+mod review;
 use commands::AppState;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
+use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_notification::NotificationExt;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -21,9 +32,39 @@ pub fn run() {
             std::fs::create_dir_all(&data)?;
             let db = db::Database::open(&data.join("miaogit.sqlite"))?;
             let secrets: Arc<dyn crypto::SecretStore> = Arc::new(crypto::KeyringSecretStore);
-            let gitlab = gitlab::GitLabService::new(db.clone(), secrets, &data)?
+            let oauth = Arc::new(forge::oauth::OAuthManager::new(
+                db.clone(),
+                secrets.clone(),
+            )?);
+            oauth.with_app(app.handle().clone());
+            let gitlab = gitlab::GitLabService::new(db.clone(), secrets.clone(), &data)?
+                .with_oauth(oauth.clone())
                 .with_app(app.handle().clone());
-            let state = Arc::new(AppState { db, gitlab });
+            let forge = forge::ForgeService::new(
+                db.clone(),
+                secrets,
+                gitlab.clone(),
+                oauth.clone(),
+                &data,
+            )?;
+            let state = Arc::new(AppState { db, gitlab, forge });
+            let auth = oauth.clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    let auth = auth.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = auth.callback(url.as_str()).await;
+                    });
+                }
+            });
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                for url in urls {
+                    let auth = oauth.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = auth.callback(url.as_str()).await;
+                    });
+                }
+            }
             app.manage(state.clone());
             #[cfg(target_os = "macos")]
             if let Some(window) = app.get_webview_window("main") {
@@ -34,6 +75,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            forge::commands::review_invoke,
             commands::gitlab_connection_list,
             commands::gitlab_connection_save,
             commands::gitlab_web_login_start,
@@ -128,7 +170,7 @@ async fn run_gitlab_poll(state: Arc<AppState>, app: tauri::AppHandle) {
             .as_ref()
             .map_or(120, |value| value.poll_interval_seconds.clamp(60, 3600));
         tokio::time::sleep(std::time::Duration::from_secs(interval as u64)).await;
-        let poll_result = match state.gitlab.poll().await {
+        let poll_result = match state.forge.poll().await {
             Ok(value) => value,
             Err(_) => continue,
         };
@@ -137,9 +179,10 @@ async fn run_gitlab_poll(state: Arc<AppState>, app: tauri::AppHandle) {
         }
         let discovered = poll_result.events;
         let updated_merge_requests = poll_result.updated_merge_requests;
-        let unread_count = state.gitlab.unread_count().unwrap_or_default();
+        let unread_count = state.gitlab.unread_count().unwrap_or_default()
+            + state.db.review_unread_count().unwrap_or_default();
         let _ = app.emit(
-            "gitlab://new-merge-request",
+            "review://updated",
             serde_json::json!({
                 "unreadCount": unread_count,
                 "items": &updated_merge_requests,
@@ -164,20 +207,24 @@ async fn run_gitlab_poll(state: Arc<AppState>, app: tauri::AppHandle) {
             format!("{} !{} · {}", mr.project_path, mr.iid, mr.title)
         } else {
             format!(
-                "{} GitLab update{}",
+                "{} review update{}",
                 discovered.len(),
                 if discovered.len() == 1 { "" } else { "s" }
             )
         };
         let title = if discovered.len() == 1 {
             match discovered[0].event_kind.as_str() {
-                "merge_request_created" => "New GitLab merge request",
-                "discussion_created" => "New GitLab discussion",
-                _ => "GitLab merge request updated",
+                "merge_request_created" => "New review request",
+                "discussion_created" => "New review discussion",
+                _ => "Review request updated",
             }
         } else {
-            "GitLab updates"
+            "review updates"
         };
         let _ = app.notification().builder().title(title).body(body).show();
     }
 }
+
+#[cfg(test)]
+#[path = "test/support/forge.rs"]
+mod test_support;
