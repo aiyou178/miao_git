@@ -3,6 +3,7 @@ mod contracts;
 pub mod github;
 pub mod oauth;
 pub mod types;
+pub(crate) mod website;
 use crate::{
     crypto::SecretStore,
     db::Database,
@@ -138,6 +139,8 @@ impl ForgeService {
         self.oauth.disconnect(id).await?;
         if value.forge == ForgeKind::Gitlab {
             self.gitlab.delete_connection(id)?;
+        } else {
+            self.gitlab.close_web_panel(id);
         }
         self.git.remove_connection(&value)?;
         self.db.forge_connection_delete(id)?;

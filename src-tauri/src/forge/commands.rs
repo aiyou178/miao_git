@@ -754,7 +754,18 @@ pub async fn review_invoke(
         .or_else(|| serialized["args"]["input"]["connectionId"].as_str());
     if let Some(id) = connection_id {
         let connection = forge.db.forge_connection(id).map_err(command_error)?;
-        if connection.forge == ForgeKind::Github {
+        if connection.forge == ForgeKind::Github
+            && !matches!(
+                &input,
+                WebPanelShow { .. }
+                    | WebPanelHide { .. }
+                    | WebPanelResize { .. }
+                    | WebPanelNavigate { .. }
+                    | WebPanelReload { .. }
+                    | WebPanelHistory { .. }
+                    | WebPanelClose { .. }
+            )
+        {
             let value = github_dispatch(forge, &input, id).await?;
             return if matches!(
                 input,

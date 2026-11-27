@@ -52,6 +52,8 @@ pub struct ReviewLocalDiffRequest {
     pub page_id: String,
     pub url: String,
     pub version_id: Option<String>,
+    pub commit: bool,
+    pub committed_navigation: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

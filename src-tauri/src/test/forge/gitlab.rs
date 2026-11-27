@@ -1889,7 +1889,7 @@ fn identifies_same_instance_local_diff_navigation() {
         &different_route
     ));
 
-    let script = gitlab_diff_navigation_script(&connection);
+    let script = gitlab_diff_navigation_script(&connection, "test-key");
     assert!(script.contains("new URL(\"https://gitlab.example.test/root\")"));
     assert!(!script.contains("__MIAOGIT_GITLAB_BASE_URL__"));
 }

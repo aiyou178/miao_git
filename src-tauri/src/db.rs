@@ -177,7 +177,7 @@ impl Database {
     }
 
     pub fn gitlab_web_panel_url(&self, id: &str, page_id: &str) -> AppResult<Option<String>> {
-        self.gitlab_connection_get(id)?;
+        self.browser_connection(id)?;
         let connection = self.connection.lock();
         let page_url = connection
             .query_row(
@@ -199,7 +199,7 @@ impl Database {
     }
 
     pub fn gitlab_web_panel_url_set(&self, id: &str, page_id: &str, url: &str) -> AppResult<()> {
-        self.gitlab_connection_get(id)?;
+        self.browser_connection(id)?;
         self.connection.lock().execute(
             r#"INSERT INTO app_metadata (key,value,updated_at) VALUES (?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'))
                ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"#,

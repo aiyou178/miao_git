@@ -68,6 +68,14 @@ pub(super) fn migrate(connection: &mut rusqlite::Connection) -> AppResult<()> {
     Ok(())
 }
 impl Database {
+    pub fn browser_connection(&self, id: &str) -> AppResult<Connection> {
+        match self.forge_connection(id) {
+            Ok(value) => Ok(value.connection),
+            Err(AppError::NotFound(_)) => self.gitlab_connection_get(id),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn forge_connections(&self) -> AppResult<Vec<ForgeConnection>> {
         let c = self.connection.lock();
         let mut s = c.prepare("SELECT payload FROM forge_connections ORDER BY rowid")?;
@@ -108,6 +116,13 @@ impl Database {
             tx.execute(&format!("DELETE FROM {table} WHERE connection_id=?1"), [id])?;
         }
         tx.execute("DELETE FROM forge_connections WHERE id=?1", [id])?;
+        tx.execute(
+            "DELETE FROM app_metadata WHERE key=?1 OR substr(key,1,length(?2))=?2",
+            params![
+                format!("gitlab_web_panel_url:{id}"),
+                format!("gitlab_web_panel_url:{id}:")
+            ],
+        )?;
         tx.commit()?;
         Ok(())
     }

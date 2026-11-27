@@ -19,7 +19,7 @@ MiaoGit (喵叽) is a Tauri desktop application for working on the real GitLab a
 - Use small Rust repository/review/CI contracts with GitLab/GitHub adapters. Keep the shared review engine independent of remote API payloads.
 - Keep React/TypeScript thin: render typed state, collect input, keep view-local state and invoke the shared native client. Do not add frontend provider injection or a platform/service-selection layer.
 - Treat remote identifiers as opaque strings outside each adapter. Resolve permissions and unsupported features in Rust and expose capabilities.
-- Follow the [website-first navigation specification](docs/website-review.md). Keep the actual website in a persistent child WebView as the main surface. Only supported diff and commit routes switch to native review; preserve the originating tab and a way to open the exact web diff without re-interception.
+- Follow the [two-workspace navigation specification](docs/website-review.md). Keep the actual website in persistent child WebView tabs and keep the Aggregated reviews workspace for cross-site native data and actions. Only supported diff and commit routes switch from a website tab to native review; preserve the originating tab and a way to open the exact web diff without re-interception.
 - Use the system browser for native API OAuth and explicitly requested external navigation. Keep embedded website sessions independent of OAuth. Keep access/refresh tokens in the OS credential store, out of pages, frontend storage, logs and URLs. Preserve existing GitLab credentials until OAuth identity verification succeeds.
 - Keep application identity `app.aiyou178.miaogit` and existing stored account/review state.
 

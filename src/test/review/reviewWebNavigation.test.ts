@@ -21,6 +21,20 @@ function setup(options: { href?: string; baseUrl?: string; child?: boolean } = {
 }
 
 describe('embedded Review keyboard navigation', () => {
+  it.each(['files', 'changes'])('keeps GitHub PR %s links in the same authenticated website tab for native interception', (tab) => {
+    const { assign, click } = setup({
+      href: 'https://github.com/owner/repo/pull/42',
+      baseUrl: 'https://github.com',
+    });
+    const anchor = document.createElement('a');
+    anchor.href = `https://github.com/owner/repo/pull/42/${tab}`;
+    const event = new MouseEvent('click', { button: 0, cancelable: true });
+    Object.defineProperty(event, 'target', { value: anchor });
+    click(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(assign).toHaveBeenCalledExactlyOnceWith(anchor.href);
+  });
+
   it('intercepts repository history commit links without inventing MR context', () => {
     const { assign, click } = setup({ href: 'https://gitlab.example.test/root/team/app/-/commits/main?ref_type=heads', baseUrl: 'https://gitlab.example.test/root' });
     const anchor = document.createElement('a');

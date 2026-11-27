@@ -1,8 +1,8 @@
 # MiaoGit (喵叽) architecture
 
-MiaoGit is a Tauri desktop app for GitLab and GitHub.com. Its [navigation specification](website-review.md) makes a persistent tab showing the real website the primary workspace. The native viewer takes over supported diff and commit routes. System-browser OAuth authorizes native API access independently of website sign-in.
+MiaoGit is a Tauri desktop app for GitLab and GitHub.com. Its [navigation specification](website-review.md) preserves two workspaces: persistent tabs showing the real websites, and a native aggregate review workspace. The native viewer takes over supported diff and commit routes from either workspace. System-browser OAuth authorizes native API access independently of website sign-in.
 
-**Implementation status:** the dual-forge shell currently starts in the native review list and opens site links externally. The earlier GitLab embedded navigation handler and session stores still exist. Restoring that path as the default and extending it to GitHub are requirements of the navigation specification, not behavior of the current build.
+**Implementation status:** the dual-forge shell now has separate Web tabs and Aggregated reviews surfaces. The GitLab embedded navigation handler and session stores are retained, and the same tab/diff interception contract is shared with GitHub. Native aggregation remains available rather than being folded into the website surface.
 
 ## Boundaries
 
@@ -10,7 +10,7 @@ MiaoGit is a Tauri desktop app for GitLab and GitHub.com. Its [navigation specif
 
 `git/` owns bare repositories, immutable file lists, patches, images, object restoration and derived cache. `review/markdown.rs` owns Markdown block parsing/matching and source coordinates. Both hosts use these modules; remote file-list truncation cannot truncate the local review. Mermaid SVG generation, syntax highlighting, scrolling and zoom remain in the WebView.
 
-`src/features/review/` contains shared diff, Markdown, file tree and comment components, a review controller, separate connection/review-action/CI components, models and one typed native client. Rust returns capabilities for the resource and user. GitLab-only actions are not issued on GitHub.
+`src/features/review/` contains shared diff, Markdown, file tree and comment components, the Aggregated reviews controller, separate connection/review-action/CI components, models and one typed native client. `src/app/WebsiteWorkspace.tsx` owns the Web tabs surface and switches into the shared diff view when Rust emits a supported route. Rust returns capabilities for the resource and user. GitLab-only actions are not issued on GitHub.
 
 ## Authentication
 

@@ -58,6 +58,10 @@ use crate::{
     crypto::SecretStore,
     db::Database,
     error::{AppError, AppResult},
+    forge::{
+        types::{Capabilities, ForgeConnection, ForgeKind},
+        website,
+    },
     models::{
         CiRun, Connection, ConnectionInput, DiffFile, DiffRefs, DiffSnapshot,
         ReviewApprovalRuleInput, ReviewApprovalState, ReviewApprovalUser,
@@ -127,13 +131,16 @@ const GITLAB_DIFF_NAVIGATION_SCRIPT: &str = r#"
     const current = new URL(window.location.href);
     const mr = current.pathname.match(/^(.*)\/-\/merge_requests\/(\d+)(?:\/|$)/);
     const commit = url.pathname.match(/^(.*)\/-\/commit\/([a-f0-9]{7,64})\/?$/i);
-    if (mr && commit && mr[1] === commit[1]) {
+    if (mr && commit && mr[1] === commit[1] && !url.search && !url.hash) {
       url.pathname = `${mr[1]}/-/merge_requests/${mr[2]}/diffs`;
       url.search = '';
       url.searchParams.set('commit_id', commit[2]);
       url.hash = '';
     }
-    if (!commit && !/\/-\/merge_requests\/\d+\/(?:diffs|changes)(?:\/|$)/.test(url.pathname)) return;
+    const review = base.origin === 'https://github.com'
+      ? /^\/[^/]+\/[^/]+\/(?:pull\/\d+\/(?:files|changes)|commit\/[a-f0-9]{7,40})\/?$/i.test(url.pathname)
+      : commit || /\/-\/merge_requests\/\d+\/(?:diffs|changes)\/?$/.test(url.pathname);
+    if (!review || url.username || url.password || anchor.hasAttribute('download') || event.metaKey || event.ctrlKey || event.altKey || anchor.target.toLowerCase() === '_blank') return;
     event.preventDefault();
     event.stopImmediatePropagation();
     window.location.assign(url.href);
@@ -170,6 +177,7 @@ pub struct GitLabService {
     web_panel_navigation_bypass: Arc<Mutex<HashMap<String, WebPanelNavigationBypass>>>,
     web_panel_diff_navigation_requests: Arc<Mutex<HashMap<String, WebPanelDiffNavigationRequest>>>,
     web_panel_diff_interceptions: Arc<Mutex<HashMap<String, WebPanelDiffInterception>>>,
+    web_panel_locations: Arc<Mutex<HashMap<String, Url>>>,
     web_panel_active_pages: Arc<Mutex<HashMap<String, String>>>,
     // Actual persistent store used when a panel was created. A discovered site
     // may later change its mapping, but existing WKWebViews never move stores.
@@ -369,6 +377,7 @@ impl GitLabService {
             web_panel_navigation_bypass: Arc::new(Mutex::new(HashMap::new())),
             web_panel_diff_navigation_requests: Arc::new(Mutex::new(HashMap::new())),
             web_panel_diff_interceptions: Arc::new(Mutex::new(HashMap::new())),
+            web_panel_locations: Arc::new(Mutex::new(HashMap::new())),
             web_panel_active_pages: Arc::new(Mutex::new(HashMap::new())),
             web_panel_store_owners: Arc::new(Mutex::new(HashMap::new())),
             web_session_auth_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -557,7 +566,7 @@ impl GitLabService {
         Ok(())
     }
 
-    fn close_web_panel(&self, id: &str) {
+    pub(crate) fn close_web_panel(&self, id: &str) {
         let prefix = web_panel_connection_prefix(id);
         self.web_panel_active_pages.lock().remove(id);
         let Some(app) = self.app.as_ref() else {
@@ -565,6 +574,7 @@ impl GitLabService {
         };
         for (label, webview) in app.webviews() {
             if label.starts_with(&prefix) {
+                self.web_panel_locations.lock().remove(&label);
                 self.web_panel_navigation_bypass.lock().remove(&label);
                 self.web_panel_diff_navigation_requests
                     .lock()
@@ -579,6 +589,7 @@ impl GitLabService {
     pub fn close_web_page(&self, id: &str, page_id: &str) -> AppResult<()> {
         validate_web_page_id(page_id)?;
         let label = web_panel_label(id, page_id);
+        self.web_panel_locations.lock().remove(&label);
         let store_id = self
             .web_panel_store_owners
             .lock()
@@ -667,8 +678,18 @@ impl GitLabService {
         validate_web_page_id(page_id)?;
         let connection = self.web_panel_connection(id)?;
         let bounds = validate_web_panel_bounds(bounds)?;
-        let store_id = self.db.gitlab_web_session_store_id(id)?;
-        self.restore_web_session_cookies_if_needed(&store_id).await;
+        let github = self
+            .db
+            .forge_connection(id)
+            .is_ok_and(|value| value.forge == ForgeKind::Github);
+        let store_id = if github {
+            id.to_owned()
+        } else {
+            self.db.gitlab_web_session_store_id(id)?
+        };
+        if !github {
+            self.restore_web_session_cookies_if_needed(&store_id).await;
+        }
         let app = self.app.as_ref().ok_or_else(|| {
             AppError::Runtime("GitLab web panel is unavailable in this runtime".into())
         })?;
@@ -688,8 +709,8 @@ impl GitLabService {
         self.web_panel_active_pages
             .lock()
             .insert(id.to_owned(), page_id.to_owned());
-        let (webview, created) = if let Some(webview) = app.get_webview(&label) {
-            (webview, false)
+        let webview = if let Some(webview) = app.get_webview(&label) {
+            webview
         } else {
             let restored_url = self.db.gitlab_web_panel_url(id, page_id)?;
             let initial_url =
@@ -706,7 +727,7 @@ impl GitLabService {
                 fallback
             };
             let initial_site = self
-                .site_for_url(&initial_url)
+                .panel_site_for_url(&connection, &initial_url)
                 .unwrap_or_else(|| connection.clone());
             if let Some(route_key) = local_diff_route_key(&initial_site, &initial_url) {
                 self.web_panel_navigation_bypass
@@ -720,9 +741,11 @@ impl GitLabService {
             let navigation_label = label.clone();
             let navigation_db = self.db.clone();
             let navigation_service = self.clone();
-            let navigation_bypass = self.web_panel_navigation_bypass.clone();
+            let panel_key = Uuid::new_v4().to_string();
+            let navigation_key = panel_key.clone();
+            let popup_key = panel_key.clone();
+            let popup_owner = connection.clone();
             let navigation_requests = self.web_panel_diff_navigation_requests.clone();
-            let navigation_interceptions = self.web_panel_diff_interceptions.clone();
             let new_window_app = app.clone();
             let new_window_connection_id = id.to_owned();
             let new_window_page_id = page_id.to_owned();
@@ -746,10 +769,13 @@ impl GitLabService {
             let builder = WebviewBuilder::new(&label, WebviewUrl::External(initial_url))
                 .data_store_identifier(web_data_store_identifier(&store_id))
                 .general_autofill_enabled(true)
-                .initialization_script(gitlab_diff_navigation_script(&connection))
+                .initialization_script(gitlab_diff_navigation_script(&connection, &panel_key))
                 .initialization_script(include_str!("webview/find.js"))
                 .on_navigation(move |target| {
                     if is_gitlab_detection_report(target) {
+                        if github {
+                            return false;
+                        }
                         let current = navigation_app
                             .get_webview(&navigation_label)
                             .and_then(|webview| webview_current_url(&webview).ok())
@@ -759,11 +785,27 @@ impl GitLabService {
                         if let Some((base, current)) = current.as_ref().and_then(|current| {
                             validated_gitlab_detection(target, current).map(|base| (base, current))
                         }) {
-                            if let Ok(site) = navigation_service.confirm_detected_site(
-                                &base,
-                                &navigation_connection_id,
-                                &navigation_store_id,
-                            ) {
+                            let scoped = navigation_service
+                                .panel_site_for_url(&navigation_connection, current);
+                            let site = if scoped.as_ref().is_some_and(|site| {
+                                site.base_url.trim_end_matches('/')
+                                    == base.as_str().trim_end_matches('/')
+                            }) {
+                                scoped
+                            } else {
+                                navigation_service
+                                    .confirm_detected_site(
+                                        &base,
+                                        &navigation_connection_id,
+                                        &navigation_store_id,
+                                    )
+                                    .ok()
+                                    .and_then(|_| {
+                                        navigation_service
+                                            .panel_site_for_url(&navigation_connection, current)
+                                    })
+                            };
+                            if let Some(site) = site {
                                 navigation_service.emit_web_panel_instance(
                                     &navigation_app,
                                     &navigation_connection_id,
@@ -773,36 +815,10 @@ impl GitLabService {
                                 );
                                 if let Some(webview) = navigation_app.get_webview(&navigation_label)
                                 {
-                                    let _ = webview.eval(gitlab_diff_navigation_script(&site));
-                                }
-                                if let Some(mut request) = local_diff_request(
-                                    &site.id,
-                                    &navigation_page_id,
-                                    &site,
-                                    current,
-                                ) {
-                                    if !take_web_panel_navigation_bypass(
-                                        &navigation_bypass,
-                                        &navigation_label,
-                                        current,
-                                    ) && begin_web_panel_diff_interception(
-                                        &navigation_interceptions,
-                                        &navigation_label,
-                                        current,
-                                    ) {
-                                        if let Some(webview) =
-                                            navigation_app.get_webview(&navigation_label)
-                                        {
-                                            let _ = webview.hide();
-                                        }
-                                        request.browser_connection_id =
-                                            Some(navigation_connection_id.clone());
-                                        let _ = navigation_app.emit_to(
-                                            "main",
-                                            "gitlab://local-diff-requested",
-                                            request,
-                                        );
-                                    }
+                                    let _ = webview.eval(gitlab_diff_navigation_script(
+                                        &site,
+                                        &navigation_key,
+                                    ));
                                 }
                             }
                         }
@@ -819,6 +835,12 @@ impl GitLabService {
                             .as_ref()
                             .and_then(|current| web_panel_reported_location(target, current))
                         {
+                            navigation_service.observe_panel_location(
+                                &navigation_app,
+                                &navigation_connection,
+                                &navigation_page_id,
+                                &url,
+                            );
                             emit_web_panel_location(
                                 &navigation_app,
                                 &navigation_connection,
@@ -830,7 +852,7 @@ impl GitLabService {
                                 .lock()
                                 .get(&navigation_connection_id)
                                 .is_some_and(|active| active == &navigation_page_id)
-                                && !is_gitlab_sign_in_url(&url)
+                                && restorable_panel_url(&url)
                             {
                                 let _ = navigation_db.gitlab_web_panel_url_set(
                                     &navigation_connection_id,
@@ -844,61 +866,44 @@ impl GitLabService {
                     if !valid_web_panel_url_for_app(&navigation_app, target) {
                         return false;
                     }
-                    let site = navigation_service.site_for_url(target);
-                    if let Some((site, mut request)) = site.as_ref().and_then(|site| {
-                        local_diff_request(&site.id, &navigation_page_id, site, target)
-                            .map(|request| (site, request))
-                    }) {
-                        request.browser_connection_id = Some(navigation_connection_id.clone());
-                        let explicitly_requested = take_web_panel_diff_navigation_request(
-                            &navigation_requests,
-                            &navigation_label,
-                            target,
-                        );
-                        let current_url = navigation_app
-                            .get_webview(&navigation_label)
-                            .and_then(|webview| webview_current_url(&webview).ok());
-                        if !native_local_diff_navigation_allowed(
-                            site,
-                            current_url.as_ref(),
-                            explicitly_requested,
-                        ) {
-                            // An arbitrary website (including its subframes)
-                            // cannot activate native GitLab fetching. Ordinary
-                            // cross-site links still navigate as web pages.
-                            return true;
-                        }
-                        if take_web_panel_navigation_bypass(
-                            &navigation_bypass,
-                            &navigation_label,
-                            target,
-                        ) {
-                            return true;
-                        }
-                        if !begin_web_panel_diff_interception(
-                            &navigation_interceptions,
-                            &navigation_label,
-                            target,
-                        ) {
-                            return false;
-                        }
-                        if let Some(webview) = navigation_app.get_webview(&navigation_label) {
-                            let _ = webview.hide();
-                        }
-                        let _ = navigation_app.emit_to(
-                            "main",
-                            "gitlab://local-diff-requested",
-                            request,
-                        );
-                        return false;
-                    }
-                    // A navigation policy callback also sees subframes. Only
-                    // committed main-page loads, native history and validated
-                    // top-level SPA reports may update the address or restore
-                    // state; an embedded site's iframes must not overwrite it.
-                    true
+                    !take_web_panel_diff_navigation_request(
+                        &navigation_requests,
+                        &navigation_label,
+                        target,
+                    ) || !navigation_service.intercept_panel_diff(
+                        &navigation_app,
+                        &navigation_connection,
+                        &navigation_page_id,
+                        target,
+                        false,
+                    )
                 })
                 .on_new_window(move |target, _| {
+                    if target
+                        .fragment()
+                        .is_some_and(|fragment| fragment.starts_with(website::LINK_MARKER))
+                    {
+                        if let Some(panel) = new_window_app.get_webview(&new_window_label) {
+                            if let Some(url) =
+                                webview_current_url(&panel).ok().and_then(|current| {
+                                    website::clicked_url(&target, &current, &popup_key)
+                                })
+                            {
+                                if valid_web_panel_url_for_app(&new_window_app, &url)
+                                    && !new_window_service.intercept_panel_diff(
+                                        &new_window_app,
+                                        &popup_owner,
+                                        &new_window_page_id,
+                                        &url,
+                                        false,
+                                    )
+                                {
+                                    let _ = panel.navigate(url);
+                                }
+                            }
+                        }
+                        return NewWindowResponse::Deny;
+                    }
                     if !valid_web_panel_url_for_app(&new_window_app, &target) {
                         return NewWindowResponse::Deny;
                     }
@@ -907,7 +912,7 @@ impl GitLabService {
                         .and_then(|webview| webview_current_url(&webview).ok());
                     let page_action_allowed = current_url.as_ref().is_some_and(|current| {
                         new_window_service
-                            .site_for_url(current)
+                            .panel_site_for_url(&popup_owner, current)
                             .is_some_and(|site| {
                                 gitlab_web_page_action_allowed(&site, current, &target)
                             })
@@ -957,7 +962,7 @@ impl GitLabService {
                     }
                     if payload.event() == PageLoadEvent::Started {
                         let route_key = page_load_service
-                            .site_for_url(payload.url())
+                            .panel_site_for_url(&page_load_connection, payload.url())
                             .and_then(|site| local_diff_route_key(&site, payload.url()));
                         reconcile_committed_web_panel_navigation(
                             &page_load_bypass,
@@ -984,9 +989,19 @@ impl GitLabService {
                         }),
                     );
                     if payload.event() == PageLoadEvent::Finished {
-                        page_load_service
-                            .record_web_session_page_load(&page_load_store_id, payload.url());
-                        if let Some(site) = page_load_service.site_for_url(payload.url()) {
+                        page_load_service.observe_panel_location(
+                            &page_load_app,
+                            &page_load_connection,
+                            &page_load_page_id,
+                            payload.url(),
+                        );
+                        if !github {
+                            page_load_service
+                                .record_web_session_page_load(&page_load_store_id, payload.url());
+                        }
+                        if let Some(site) = page_load_service
+                            .panel_site_for_url(&page_load_connection, payload.url())
+                        {
                             // Only the saved GitLab instance can rotate native
                             // API authentication; ordinary browser pages never
                             // supply or receive GitLab API credentials.
@@ -1004,7 +1019,7 @@ impl GitLabService {
                             .lock()
                             .get(&page_load_connection_id)
                             .is_some_and(|active| active == &page_load_page_id)
-                            && !is_gitlab_sign_in_url(payload.url())
+                            && restorable_panel_url(payload.url())
                         {
                             let _ = page_load_db.gitlab_web_panel_url_set(
                                 &page_load_connection_id,
@@ -1027,23 +1042,13 @@ impl GitLabService {
             let webview = window
                 .add_child(builder, panel_position, panel_size)
                 .map_err(|error| AppError::Runtime(error.to_string()))?;
-            self.web_panel_store_owners
-                .lock()
-                .insert(label.clone(), store_id);
-            (webview, true)
-        };
-        let showing_sign_in = webview_current_url(&webview).ok().is_some_and(|url| {
-            same_gitlab_instance(&connection, &url) && is_gitlab_sign_in_url(&url)
-        });
-        // The login and panel webviews use the same persistent WebKit data
-        // store, so the panel already sees the authenticated session. Avoid
-        // synchronously copying cookies here: WebKit's cookie getter spins a
-        // nested run loop and can deadlock AppKit while this child is drawn.
-        if !created && showing_sign_in {
+            if !github {
+                self.web_panel_store_owners
+                    .lock()
+                    .insert(label.clone(), store_id);
+            }
             webview
-                .navigate(Url::parse(&connection.base_url)?)
-                .map_err(|error| AppError::Runtime(error.to_string()))?;
-        }
+        };
         webview
             .set_bounds(tauri::Rect {
                 position: panel_position.into(),
@@ -1058,7 +1063,7 @@ impl GitLabService {
             .map_err(|error| AppError::Runtime(error.to_string()))?;
         if let Ok(url) = webview_current_url(&webview) {
             emit_web_panel_location(app, &connection, id, page_id, &url);
-            if let Some(site) = self.site_for_url(&url) {
+            if let Some(site) = self.panel_site_for_url(&connection, &url) {
                 self.emit_web_panel_instance(app, id, page_id, &url, &site);
             }
         }
@@ -1172,7 +1177,9 @@ impl GitLabService {
         self.web_panel_diff_navigation_requests
             .lock()
             .remove(&label);
-        let target_site = self.site_for_url(&target).unwrap_or(connection);
+        let target_site = self
+            .panel_site_for_url(&connection, &target)
+            .unwrap_or(connection);
         if let Some(route_key) = local_diff_route_key(&target_site, &target) {
             if allow_diff_navigation {
                 self.web_panel_navigation_bypass
@@ -1210,6 +1217,7 @@ impl GitLabService {
         // The frontend already queries native history once per second. Read
         // the actual URL here too, including SPA changes on every platform.
         if let Ok(url) = webview_current_url(&webview) {
+            self.observe_panel_location(app, &connection, page_id, &url);
             emit_web_panel_location(app, &connection, id, page_id, &url);
         }
         #[cfg(target_os = "macos")]
@@ -1249,7 +1257,9 @@ impl GitLabService {
         })?;
         let target = webview_current_url(&webview)?;
         // Reload a web fallback in place instead of reopening the local diff.
-        let target_site = self.site_for_url(&target).unwrap_or(connection);
+        let target_site = self
+            .panel_site_for_url(&connection, &target)
+            .unwrap_or(connection);
         if let Some(route_key) = local_diff_route_key(&target_site, &target) {
             self.web_panel_diff_interceptions.lock().remove(&label);
             self.web_panel_navigation_bypass
@@ -1270,7 +1280,7 @@ impl GitLabService {
         {
             return;
         }
-        if self.get_connection(id).is_err() {
+        if self.web_panel_connection(id).is_err() {
             return;
         }
         let Ok(url) = webview_current_url(webview) else {
@@ -1280,7 +1290,7 @@ impl GitLabService {
             .app
             .as_ref()
             .is_some_and(|app| valid_web_panel_url_for_app(app, &url))
-            && !is_gitlab_sign_in_url(&url)
+            && restorable_panel_url(&url)
         {
             let _ = self.db.gitlab_web_panel_url_set(id, page_id, url.as_str());
         }
@@ -1290,7 +1300,114 @@ impl GitLabService {
         // The browser has its own isolated cookie store. It can show GitLab's
         // sign-in page even before API authentication succeeds, and API tokens
         // remain in the native secret store rather than entering the webview.
-        self.get_connection(id)
+        let mut connection = self.db.browser_connection(id)?;
+        connection.has_token = self.secrets.get(&token_account(id))?.is_some();
+        Ok(connection)
+    }
+
+    fn panel_site_for_url(&self, owner: &Connection, target: &Url) -> Option<Connection> {
+        if !valid_web_panel_location(target) {
+            return None;
+        }
+        let Some(best) = self.site_for_url(target) else {
+            return same_gitlab_instance(owner, target).then(|| owner.clone());
+        };
+        if owner.base_url == best.base_url && same_gitlab_instance(owner, target) {
+            return Some(owner.clone());
+        }
+        let store_id = self.db.gitlab_web_session_store_id(&owner.id).ok()?;
+        let mut candidates = self
+            .db
+            .gitlab_connection_list()
+            .ok()?
+            .into_iter()
+            .filter(|site| {
+                site.base_url == best.base_url
+                    && self.db.gitlab_web_session_store_id(&site.id).ok().as_ref()
+                        == Some(&store_id)
+            });
+        let site = candidates.next()?;
+        candidates.next().is_none().then_some(site)
+    }
+
+    fn observe_panel_location(&self, app: &AppHandle, owner: &Connection, page: &str, url: &Url) {
+        let label = web_panel_label(&owner.id, page);
+        let previous = self
+            .web_panel_locations
+            .lock()
+            .insert(label.clone(), url.clone());
+        if previous.as_ref() == Some(url) {
+            return;
+        }
+        let site = self.panel_site_for_url(owner, url);
+        let key = site
+            .as_ref()
+            .and_then(|site| local_diff_route_key(site, url));
+        reconcile_committed_web_panel_navigation(
+            &self.web_panel_navigation_bypass,
+            &self.web_panel_diff_interceptions,
+            &label,
+            key.as_deref(),
+        );
+        if site.as_ref().is_some_and(|site| {
+            native_local_diff_navigation_allowed(site, previous.as_ref(), false)
+        }) {
+            self.intercept_panel_diff(app, owner, page, url, true);
+        }
+    }
+
+    fn intercept_panel_diff(
+        &self,
+        app: &AppHandle,
+        owner: &Connection,
+        page: &str,
+        target: &Url,
+        committed: bool,
+    ) -> bool {
+        if !self
+            .web_panel_active_pages
+            .lock()
+            .get(&owner.id)
+            .is_some_and(|active| active == page)
+        {
+            return false;
+        }
+        let Some(site) = self.panel_site_for_url(owner, target) else {
+            return false;
+        };
+        let Some(mut request) = local_diff_request(&site.id, page, &site, target) else {
+            return false;
+        };
+        if !website::supported_selection(
+            target,
+            site.base_url == "https://github.com",
+            request.commit,
+        ) {
+            return false;
+        }
+        if site.base_url == "https://github.com"
+            && !self
+                .db
+                .forge_connection(&site.id)
+                .is_ok_and(|value| value.forge == ForgeKind::Github && value.auth_method == "oauth")
+        {
+            return false;
+        }
+        let label = web_panel_label(&owner.id, page);
+        if take_web_panel_navigation_bypass(&self.web_panel_navigation_bypass, &label, target) {
+            return false;
+        }
+        if begin_web_panel_diff_interception(&self.web_panel_diff_interceptions, &label, target) {
+            request.browser_connection_id = Some(owner.id.clone());
+            request.committed_navigation = committed;
+            if app
+                .emit_to("main", "gitlab://local-diff-requested", request)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn site_for_url(&self, target: &Url) -> Option<Connection> {
@@ -1343,6 +1460,18 @@ impl GitLabService {
                 .gitlab_web_session_store_set_physical(&site.id, physical_store_id)?;
             self.web_session_auth_cache.lock().remove(&site.id);
             self.web_session_csrf_cache.lock().remove(&site.id);
+        }
+        if matches!(
+            self.db.forge_connection(&site.id),
+            Err(AppError::NotFound(_))
+        ) {
+            self.db.forge_connection_save(&ForgeConnection {
+                connection: site.clone(),
+                forge: ForgeKind::Gitlab,
+                auth_method: "legacy".into(),
+                oauth_client_id: None,
+                capabilities: Capabilities::gitlab(),
+            })?;
         }
         Ok(site)
     }
@@ -6825,7 +6954,7 @@ fn matching_gitlab_site(
         })
 }
 
-fn gitlab_diff_navigation_script(connection: &Connection) -> String {
+fn gitlab_diff_navigation_script(connection: &Connection, _key: &str) -> String {
     GITLAB_DIFF_NAVIGATION_SCRIPT.replace(
         "__MIAOGIT_GITLAB_BASE_URL__",
         &json!(connection.base_url).to_string(),
@@ -6874,6 +7003,30 @@ fn valid_web_panel_location(target: &Url) -> bool {
     safe_web_panel_url(target)
         && !is_web_panel_location_report(target)
         && !is_gitlab_detection_report(target)
+        && !target
+            .fragment()
+            .is_some_and(|fragment| fragment.starts_with(website::LINK_MARKER))
+}
+
+fn restorable_panel_url(target: &Url) -> bool {
+    valid_web_panel_location(target)
+        && !is_gitlab_sign_in_url(target)
+        && !matches!(
+            target.path().trim_end_matches('/'),
+            "/login" | "/session" | "/login/oauth/authorize" | "/oauth/authorize"
+        )
+        && !target.query_pairs().any(|(key, _)| {
+            matches!(
+                key.as_ref(),
+                "code"
+                    | "access_token"
+                    | "refresh_token"
+                    | "id_token"
+                    | "SAMLResponse"
+                    | "SAMLRequest"
+                    | "state"
+            )
+        })
 }
 
 fn valid_web_panel_url_for_app(app: &AppHandle, target: &Url) -> bool {
@@ -6942,7 +7095,7 @@ fn validated_web_panel_url(connection: &Connection, saved_url: Option<&str>) -> 
     let Ok(saved_url) = Url::parse(saved_url) else {
         return Ok(fallback);
     };
-    Ok(if valid_web_panel_location(&saved_url) {
+    Ok(if restorable_panel_url(&saved_url) {
         saved_url
     } else {
         fallback
@@ -7014,23 +7167,34 @@ fn local_diff_request(
         .strip_prefix(base_path)
         .unwrap_or(target.path())
         .trim_start_matches('/');
-    if parse_commit_url(connection, target).is_err() {
-        let (_, tail) = relative.split_once("/-/merge_requests/")?;
+    let commit = if connection.base_url.trim_end_matches('/') == "https://github.com" {
+        website::github_diff(target)?
+    } else if parse_commit_url(connection, target).is_ok() {
+        true
+    } else {
+        let (project, tail) = relative.split_once("/-/merge_requests/")?;
+        if project.split('/').any(str::is_empty) {
+            return None;
+        }
+        let tail = tail.trim_end_matches('/');
         let mut parts = tail.split('/');
         let iid = parts.next()?;
         if iid.parse::<i64>().ok().filter(|value| *value > 0).is_none() {
             return None;
         }
-        if !matches!(parts.next(), Some("diffs" | "changes")) {
+        if !matches!(parts.next(), Some("diffs" | "changes")) || parts.next().is_some() {
             return None;
         }
-    }
+        false
+    };
     Some(ReviewLocalDiffRequest {
         request_id: Uuid::now_v7().to_string(),
         connection_id: connection_id.to_owned(),
         browser_connection_id: None,
         page_id: page_id.to_owned(),
         url: target.to_string(),
+        commit,
+        committed_navigation: false,
         version_id: target.query_pairs().find_map(|(key, value)| {
             (key == "diff_id" && !value.is_empty()).then(|| value.into_owned())
         }),
@@ -7055,6 +7219,18 @@ fn local_diff_route_key(connection: &Connection, target: &Url) -> Option<String>
 
 fn web_panel_diff_route_key(target: &Url) -> Option<String> {
     let path = target.path();
+    if let Some(commit) = website::github_diff(target) {
+        let path = path.trim_end_matches('/');
+        return Some(format!(
+            "{}{}",
+            target.origin().ascii_serialization(),
+            if commit {
+                path
+            } else {
+                path.rsplit_once('/')?.0
+            }
+        ));
+    }
     if let Some((_, sha)) = path.rsplit_once("/-/commit/") {
         if valid_commit_reference(sha.trim_end_matches('/')) {
             return Some(format!(
@@ -7082,10 +7258,7 @@ fn same_web_panel_diff_route(left: &str, right: &str) -> bool {
     if left == right {
         return true;
     }
-    match (
-        left.rsplit_once("/-/commit/"),
-        right.rsplit_once("/-/commit/"),
-    ) {
+    match (left.rsplit_once("/commit/"), right.rsplit_once("/commit/")) {
         (Some((left_project, left_sha)), Some((right_project, right_sha)))
             if left_project == right_project
                 && valid_commit_reference(left_sha)

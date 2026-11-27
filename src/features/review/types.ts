@@ -88,6 +88,8 @@ export interface ReviewLocalDiffRequest {
   pageId: string;
   url: string;
   versionId?: string | null;
+  commit?: boolean;
+  committedNavigation?: boolean;
 }
 
 export interface ReviewWebPageOpenRequest {
