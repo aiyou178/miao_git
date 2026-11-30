@@ -71,6 +71,8 @@ pub fn run() {
             }
             app.manage(state.clone());
             #[cfg(target_os = "macos")]
+            storage::install_quit_menu(app.handle())?;
+            #[cfg(target_os = "macos")]
             if let Some(window) = app.get_webview_window("main") {
                 macos_titlebar::install(&window)?;
                 macos_shortcuts::install(&window)?;
@@ -174,10 +176,12 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("failed to build MiaoGit")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                storage::exit_requested(app, api, code);
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                storage::exit_requested(app, api, code)
             }
+            tauri::RunEvent::Exit => storage::final_exit(app),
+            _ => {}
         });
 }
 

@@ -167,6 +167,37 @@ pub(crate) fn document_loaded(app: &AppHandle, label: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn install_quit_menu(app: &AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind};
+
+    // The predefined macOS Quit item calls NSApplication.terminate directly;
+    // it bypasses Tauri's cancellable ExitRequested event. Keep the standard
+    // menus and route just this item/accelerator through AppHandle::exit.
+    let menu = Menu::default(app)?;
+    if let Some(MenuItemKind::Submenu(application)) = menu.items()?.first() {
+        let items = application.items()?;
+        if let Some(MenuItemKind::Predefined(quit)) = items.last() {
+            let item = MenuItem::with_id(
+                app,
+                "miaogit.storage.quit",
+                quit.text()?,
+                true,
+                Some("CmdOrCtrl+Q"),
+            )?;
+            application.remove_at(items.len() - 1)?;
+            application.append(&item)?;
+        }
+    }
+    app.set_menu(menu)?;
+    app.on_menu_event(|app, event| {
+        if event.id().as_ref() == "miaogit.storage.quit" {
+            app.exit(0);
+        }
+    });
+    Ok(())
+}
+
 impl StorageBudget {
     fn paused(&self, profile: &str) -> bool {
         let state = self.state.lock();
@@ -175,6 +206,10 @@ impl StorageBudget {
 
     fn maintain(&self, db: &Database, all: bool) -> bool {
         let _guard = self.maintenance.lock();
+        self.maintain_locked(db, all)
+    }
+
+    fn maintain_locked(&self, db: &Database, all: bool) -> bool {
         let mut snapshot = self.root.as_deref().map_or_else(
             || Snapshot {
                 complete: true,
@@ -225,6 +260,26 @@ impl StorageBudget {
             let _ = main.eval(format!("globalThis.__miaogitStorageReadOnly = {blocked};"));
         }
     }
+}
+
+pub(crate) fn final_exit(app: &AppHandle) {
+    let Some(budget) = app.try_state::<Arc<StorageBudget>>() else {
+        return;
+    };
+    if budget.exit_ready.load(Ordering::Acquire) {
+        return;
+    }
+    // Dock/system termination may reach Exit without ExitRequested. Do one
+    // non-waiting attempt there; a still-busy WebKit reader is retried on
+    // launch. Never block the terminating UI on an existing maintenance job.
+    budget.stopping.store(true, Ordering::Release);
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    let _ = budget
+        .maintenance
+        .try_lock()
+        .map(|_guard| budget.maintain_locked(&state.db, true));
 }
 
 fn paused_profiles(snapshot: &Snapshot) -> HashSet<String> {
@@ -301,7 +356,7 @@ fn visit(
         if let Some(profile) = local_storage_profile(root, path) {
             let wal = sidecar(path, "-wal");
             let before = file_bytes(&wal);
-            let checkpoint = if all || before > CHECKPOINT_BYTES {
+            let checkpoint = if before > 0 && (all || before > CHECKPOINT_BYTES) {
                 checkpoint(path)
             } else {
                 Checkpoint::NotNeeded
