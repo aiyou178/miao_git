@@ -116,7 +116,8 @@ describe("website Chrome login entry", () => {
     expect(supported).toHaveBeenCalledOnce();
     expect(list).not.toHaveBeenCalled();
     await userEvent.click(entry);
-    expect(await screen.findByRole("alert")).toHaveTextContent("Chrome profiles could not be read");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not read Chrome profiles. Choose a profile folder to continue.");
+    expect(screen.getByRole("alert")).not.toHaveTextContent("Chrome profiles could not be read");
     expect(list).toHaveBeenCalledOnce();
     expect(screen.getByRole("button", { name: "Import login" })).toBeDisabled();
     expect(importLogin).not.toHaveBeenCalled();

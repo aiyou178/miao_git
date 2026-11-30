@@ -60,3 +60,23 @@ fn chrome_import_wire_exposes_static_support_separately_from_profile_discovery()
         _ => panic!("wrong import operation"),
     }
 }
+
+#[test]
+fn chrome_profile_catalog_exposes_permission_recovery_as_normal_typed_state() {
+    let catalog = super::super::types::ChromeSessionProfiles {
+        supported: true,
+        profiles: vec![super::super::chrome_session_import::ChromeProfile {
+            id: "Default".into(),
+            name: "Default".into(),
+        }],
+        access_required: true,
+    };
+    assert_eq!(
+        serde_json::to_value(catalog).unwrap(),
+        json!({
+            "supported":true,
+            "profiles":[{"id":"Default","name":"Default"}],
+            "accessRequired":true
+        })
+    );
+}

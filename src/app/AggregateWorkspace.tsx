@@ -144,6 +144,7 @@ export function AggregateWorkspace({ active, onOpenWebsite, onCatalogChange }: {
             />
           ) : (
             <ReviewPanel
+              active={active}
               routeRequest={route}
               onConnectionChange={handleConnectionChange}
               onOpenWebUrl={onOpenWebsite}

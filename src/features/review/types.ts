@@ -81,6 +81,7 @@ export interface ChromeSessionProfile {
 export interface ChromeSessionProfiles {
   supported: boolean;
   profiles: ChromeSessionProfile[];
+  accessRequired?: boolean;
 }
 
 export interface ChromeSessionImportResult {

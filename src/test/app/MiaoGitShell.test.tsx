@@ -25,8 +25,9 @@ const connection: Connection = {
 vi.mock("../../features/review/ReviewPanel", async importOriginal => ({
   ...await importOriginal<typeof import("../../features/review/ReviewPanel")>(),
   ReviewPanel: ({
-    onConnectionChange, routeRequest,
+    active = true, onConnectionChange, routeRequest,
   }: {
+    active?: boolean;
     onConnectionChange?: (
       connection: Connection,
       all: Connection[],
@@ -39,7 +40,7 @@ vi.mock("../../features/review/ReviewPanel", async importOriginal => ({
       [onConnectionChange],
     );
     if (routeRequest) return <section aria-label={`Native diff for ${routeRequest.pageId}`}><input aria-label="Native draft" value={draft} onChange={event => setDraft(event.target.value)} /></section>;
-    return <div>Native reviews</div>;
+    return <div data-active={active}>Native reviews</div>;
   },
 }));
 
@@ -215,11 +216,15 @@ describe("MiaoGit shell", () => {
       expect(screen.getByRole("button", { name: "Web tabs" })).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Aggregated reviews" }));
       expect(await screen.findByText("Native reviews")).toBeVisible();
+      expect(screen.getByText("Native reviews")).toHaveAttribute("data-active", "true");
       fireEvent.click(screen.getByRole("button", { name: "Web tabs" }));
+      expect(screen.getByText("Native reviews")).toHaveAttribute("data-active", "false");
       expect(screen.getByRole("button", { name: "Web tabs" })).toHaveAttribute(
         "aria-pressed",
         "true",
       );
+      fireEvent.click(screen.getByRole("button", { name: "Aggregated reviews" }));
+      expect(screen.getByText("Native reviews")).toHaveAttribute("data-active", "true");
     } finally {
       rect.mockRestore();
     }

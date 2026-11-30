@@ -28,19 +28,52 @@ export function ChromeSessionImportDialog({ connection, browserContext, onClose,
   const [selecting, setSelecting] = useState(false);
   const [error, setError] = useState("");
   const working = busy || selecting;
+  const accessRequired = catalog?.accessRequired === true;
+  const showProfileRecovery = !accessRequired && (
+    catalog?.supported && (!catalog.profiles.length || Boolean(error)) ||
+    !catalog && Boolean(error)
+  );
   const alive = useRef(true);
+  const accessRequested = useRef(false);
+  const pickerPending = useRef(false);
   useEffect(() => {
+    let stopped = false;
     alive.current = true;
     void reviewClient.chromeSessionProfiles().then(result => {
-      if (!alive.current) return;
+      if (stopped || !alive.current) return;
       setCatalog(result);
       setProfile(result.profiles.find(item => item.id === "Default")?.id ?? result.profiles[0]?.id ?? "");
-    }).catch(reason => { if (alive.current) setError(String(reason)); });
-    return () => { alive.current = false; };
+      if (result.supported && result.accessRequired && !accessRequested.current) {
+        accessRequested.current = true;
+        void chooseProfile();
+      }
+    }).catch(() => { if (!stopped && alive.current) setError("Could not read Chrome profiles. Choose a profile folder to continue."); });
+    return () => { stopped = true; alive.current = false; };
   }, []);
+  const chooseProfile = async () => {
+    if (working || pickerPending.current) return;
+    pickerPending.current = true;
+    setSelecting(true);
+    try {
+      const selected = await reviewClient.selectChromeSessionProfile();
+      if (!alive.current || !selected) return;
+      setCatalog(current => ({ supported: true, accessRequired: false,
+        profiles: current?.profiles.some(item => item.id === selected.id)
+          ? current.profiles.map(item => item.id === selected.id ? selected : item)
+          : [...(current?.profiles ?? []), selected] }));
+      setProfile(selected.id);
+      setError("");
+    } catch (reason) {
+      if (alive.current) setError(String(reason));
+    } finally {
+      pickerPending.current = false;
+      if (alive.current) setSelecting(false);
+    }
+  };
   return <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Import Chrome login">
     <form className="modal-card max-w-lg" onSubmit={async event => {
       event.preventDefault();
+      if (accessRequired) { await chooseProfile(); return; }
       if (working || !catalog?.supported || !profile) return;
       setBusy(true); setError("");
       try {
@@ -64,33 +97,18 @@ export function ChromeSessionImportDialog({ connection, browserContext, onClose,
             {catalog?.profiles.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>
         </label>
-        {(catalog?.supported || !catalog && Boolean(error)) && <button type="button" className="secondary-button" disabled={working} onClick={async () => {
-          if (working) return;
-          setSelecting(true);
-          try {
-            const selected = await reviewClient.selectChromeSessionProfile();
-            if (!alive.current || !selected) return;
-            setCatalog(current => ({ supported: true, profiles: current?.profiles.some(item => item.id === selected.id)
-              ? current.profiles.map(item => item.id === selected.id ? selected : item)
-              : [...(current?.profiles ?? []), selected] }));
-            setProfile(selected.id);
-            setError("");
-          } catch (reason) {
-            if (alive.current) setError(String(reason));
-          } finally {
-            if (alive.current) setSelecting(false);
-          }
-        }}>Choose Chrome profile folder</button>}
+        {showProfileRecovery && <button type="button" className="secondary-button" disabled={working} onClick={() => void chooseProfile()}>Choose Chrome profile folder</button>}
+        {accessRequired && !selecting && <div role="status" className="rounded-lg border bg-muted/40 px-3 py-2 text-sm text-muted-foreground">Allow MiaoGit to read the selected Chrome profile.</div>}
         {!catalog && !error && <div role="status" className="flex items-center gap-2 text-sm"><Loader2 className="h-4 w-4 animate-spin" />Loading Chrome profiles</div>}
         {catalog && !catalog.supported && <p role="status" className="text-sm">Chrome login import is not supported on this platform.</p>}
-        {catalog?.supported && !catalog.profiles.length && <p role="status" className="text-sm">No Chrome profiles found.</p>}
+        {catalog?.supported && !accessRequired && !catalog.profiles.length && <p role="status" className="text-sm">No Chrome profiles found.</p>}
         {busy && <div role="status" className="flex items-center gap-2 text-sm"><Loader2 className="h-4 w-4 animate-spin" />Importing login…</div>}
-        {selecting && <div role="status" className="flex items-center gap-2 text-sm"><Loader2 className="h-4 w-4 animate-spin" />Choosing Chrome profile…</div>}
+        {selecting && <div role="status" className="flex items-center gap-2 text-sm"><Loader2 className="h-4 w-4 animate-spin" />Waiting for Chrome access…</div>}
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       </div>
       <div className="mt-6 flex justify-end gap-2">
         <button type="button" className="secondary-button" disabled={working} onClick={onClose}>Cancel</button>
-        <button className="primary-button" disabled={working || !catalog?.supported || !profile}>Import login</button>
+        <button className="primary-button" disabled={working || !catalog?.supported || !accessRequired && !profile}>{accessRequired ? "Grant Chrome access" : "Import login"}</button>
       </div>
     </form>
   </div>;

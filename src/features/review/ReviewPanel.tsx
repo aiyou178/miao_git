@@ -237,6 +237,7 @@ export interface ReviewPanelRouteResult {
 }
 
 export function ReviewPanel({
+  active = true,
   unreadCount,
   routeRequest,
   onConnectionChange,
@@ -250,6 +251,7 @@ export function ReviewPanel({
   onOverlayChange,
   onExitLocalDiff,
 }: {
+  active?: boolean;
   unreadCount?: number;
   routeRequest?: ReviewLocalDiffRequest | null;
   onConnectionChange?: (
@@ -289,6 +291,8 @@ export function ReviewPanel({
   );
   const currentConnectionId = useRef(connectionId);
   currentConnectionId.current = connectionId;
+  const mergeRequestLoadGeneration = useRef(0);
+  const previouslyActive = useRef(active);
   const [mergeRequests, setMergeRequests] = useState<ReviewRequest[]>([]);
   const [pageInfo, setPageInfo] = useState<ReviewPageInfo>({
     page: 1,
@@ -530,9 +534,26 @@ export function ReviewPanel({
     void refreshConnections().catch((reason) => setError(formatError(reason)));
   }, [connectionRevision, refreshConnections]);
 
+  useEffect(() => {
+    const reactivated = active && !previouslyActive.current;
+    previouslyActive.current = active;
+    if (!reactivated) return;
+    const generation = ++mergeRequestLoadGeneration.current;
+    // Updating the catalog reuses the existing list-loading effect with fresh
+    // connection metadata while preserving the user's selected connection.
+    void refreshConnections().catch((reason) => {
+      if (!previouslyActive.current || generation !== mergeRequestLoadGeneration.current) return;
+      setError(formatError(reason));
+      setBusy(null);
+    });
+  }, [active, refreshConnections]);
+
   const refreshMergeRequests = useCallback(
-    async (id: string, requestedPage = 1) => {
+    async (id: string, requestedPage = 1, requestedGeneration?: number) => {
       if (id !== currentConnectionId.current) return;
+      const generation = requestedGeneration ?? ++mergeRequestLoadGeneration.current;
+      const applies = () => id === currentConnectionId.current && generation === mergeRequestLoadGeneration.current;
+      if (!applies()) return;
       if (!id) {
         setMergeRequests([]);
         return;
@@ -553,6 +574,7 @@ export function ReviewPanel({
           query,
           visibleScopes,
         );
+        if (!applies()) return;
         let items = result.items;
         const restoreKey = restoredTab.current?.mergeRequestKey;
         if (restoreKey && !items.some((item) => mrKey(item) === restoreKey)) {
@@ -569,7 +591,7 @@ export function ReviewPanel({
                 ...items.filter((item) => mrKey(item) !== restoreKey),
               ];
             } catch {
-              if (id !== currentConnectionId.current) return;
+              if (!applies()) return;
               restoredTab.current = null;
               setDirectKey(null);
             }
@@ -577,7 +599,7 @@ export function ReviewPanel({
         }
         // A site discovered while this list was loading can already have
         // opened its routed diff. The previous site's response is obsolete.
-        if (id !== currentConnectionId.current) return;
+        if (!applies()) return;
         setMergeRequests(items);
         setLoginRequiredConnectionId((current) =>
           current === id ? null : current,
@@ -595,11 +617,13 @@ export function ReviewPanel({
               : null,
         );
       } catch (reason) {
-        if (id !== currentConnectionId.current) return;
+        if (!applies()) return;
         const message = formatError(reason);
         const connection = connections.find((item) => item.id === id);
         if (
           connection &&
+          (connection.forge ?? "gitlab") === "gitlab" &&
+          (connection.authMethod ?? "legacy") === "legacy" &&
           !connection.hasToken &&
           isWebSessionAuthenticationError(message)
         ) {
@@ -608,15 +632,15 @@ export function ReviewPanel({
           setSelectedKey(null);
           setLoginRequiredConnectionId(id);
           if (!promptedWebLogin.current.has(id)) {
-            setConnectionEditor(connection);
             promptedWebLogin.current.add(id);
             void onWebLoginRequired?.(connection);
           }
         } else {
+          setLoginRequiredConnectionId((current) => current === id ? null : current);
           setError(message);
         }
       } finally {
-        if (id === currentConnectionId.current) setBusy(null);
+        if (applies()) setBusy(null);
       }
     },
     [
@@ -633,13 +657,16 @@ export function ReviewPanel({
 
   const loadMergeRequests = useCallback(
     async (id: string) => {
+      if (id !== currentConnectionId.current) return;
+      const generation = ++mergeRequestLoadGeneration.current;
+      const applies = () => id === currentConnectionId.current && generation === mergeRequestLoadGeneration.current;
       if (!id) {
         setMergeRequests([]);
         return;
       }
       try {
         const cached = await reviewClient.listCachedReviewMergeRequests(id);
-        if (id !== currentConnectionId.current) return;
+        if (!applies()) return;
         if (cached.length) {
           setMergeRequests(cached);
           setSelectedKey((current) =>
@@ -655,7 +682,7 @@ export function ReviewPanel({
       } catch {
         // A missing cache is expected for a newly configured connection.
       }
-      await refreshMergeRequests(id, 1);
+      if (applies()) await refreshMergeRequests(id, 1, generation);
     },
     [refreshMergeRequests],
   );
@@ -2085,11 +2112,9 @@ export function ReviewPanel({
             <span className="mx-auto grid h-11 w-11 place-items-center rounded-xl bg-primary/10 text-primary">
               <LogIn className="h-5 w-5" />
             </span>
-            <h2 className="mt-4 text-lg font-semibold">Sign in to Review</h2>
+            <h2 className="mt-4 text-lg font-semibold">GitLab session unavailable</h2>
             <p className="mt-2 text-sm leading-6 text-muted-foreground">
-              The saved web session for {loginRequiredConnection.displayName} is
-              no longer active. Sign in to load the aggregate workspace, or stay
-              here and try again later.
+              Open {loginRequiredConnection.displayName}, then retry loading reviews.
             </p>
             <div className="mt-5 flex justify-center gap-2">
               <button
@@ -2100,14 +2125,14 @@ export function ReviewPanel({
                 }
               >
                 <RefreshCw className="h-4 w-4" />
-                Try again
+                Retry
               </button>
               <button
                 className="primary-button"
-                onClick={() => setConnectionEditor(loginRequiredConnection)}
+                onClick={() => void openReviewUrl(loginRequiredConnection.id, loginRequiredConnection.baseUrl).catch(reason => setError(formatError(reason)))}
               >
                 <LogIn className="h-4 w-4" />
-                Open sign-in
+                Open GitLab website
               </button>
             </div>
           </div>
@@ -11079,5 +11104,6 @@ function formatError(reason: unknown) {
 }
 
 function isWebSessionAuthenticationError(message: string) {
-  return /web session|authorization|sign in|oauth/i.test(message);
+  if (/\b403\b|\bpermission\b|\bforbidden\b/i.test(message)) return false;
+  return /web session\s+(?:is\s+)?(?:expired|missing|unavailable|not available)\b/i.test(message);
 }

@@ -37,8 +37,8 @@ impl std::fmt::Debug for ImportedCookie {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn profiles() -> AppResult<Vec<ChromeProfile>> {
-    Ok(Vec::new())
+pub(crate) fn discover_profiles() -> AppResult<(Vec<ChromeProfile>, bool)> {
+    Ok((Vec::new(), false))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -56,7 +56,7 @@ pub(crate) async fn select_profile(_app: tauri::AppHandle) -> AppResult<Option<C
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{profiles, read_cookies, select_profile};
+pub(crate) use mac::{discover_profiles, read_cookies, select_profile};
 
 #[cfg(target_os = "macos")]
 #[path = "chrome_session_import/macos.rs"]

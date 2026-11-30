@@ -6,7 +6,7 @@ use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     ffi::{c_char, c_void},
     fs,
     path::{Path, PathBuf},
@@ -18,6 +18,10 @@ use std::{
 thread_local! {
     static PROFILE_ACCESS: RefCell<HashMap<String,DirectoryAccess<Retained<NSURL>>>> = RefCell::new(HashMap::new());
 }
+// Only native-picker selections enter this process-lifetime metadata cache.
+// NSURL objects and their scope leases remain exclusively on the main thread.
+static SELECTED_PROFILE_IDS: parking_lot::Mutex<BTreeSet<String>> =
+    parking_lot::Mutex::new(BTreeSet::new());
 
 struct DirectoryAccess<T> {
     resource: T,
@@ -97,6 +101,7 @@ fn select_profile_on_main_thread() -> AppResult<Option<ChromeProfile>> {
         // Replacing a lease drops it on this main thread and balances its start.
         registry.borrow_mut().insert(profile.id.clone(), access);
     });
+    SELECTED_PROFILE_IDS.lock().insert(profile.id.clone());
     Ok(Some(profile))
 }
 
@@ -200,13 +205,97 @@ fn profile_path(root: &Path, id: &str) -> AppResult<PathBuf> {
     Ok(profile)
 }
 
-fn list_profiles(root: &Path) -> AppResult<Vec<ChromeProfile>> {
-    if !root.exists() {
-        return Ok(Vec::new());
+fn access_denied(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(1 | 13))
+}
+
+fn default_profile_candidate() -> ChromeProfile {
+    ChromeProfile {
+        id: "Default".into(),
+        name: "Default".into(),
     }
-    let entries = fs::read_dir(root).map_err(|error| profile_read_error(&error))?;
+}
+
+fn access_catalog(
+    default_metadata: std::io::Result<bool>,
+) -> AppResult<(Vec<ChromeProfile>, bool)> {
+    match default_metadata {
+        // An access-required result is a fixed candidate, not a claim that
+        // directory enumeration or cookie reading succeeded.
+        Ok(true) => Ok((vec![default_profile_candidate()], true)),
+        Ok(false) => Ok((Vec::new(), true)),
+        Err(error) if access_denied(&error) => Ok((vec![default_profile_candidate()], true)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((Vec::new(), true)),
+        Err(_) => Err(invalid("Chrome profile discovery could not be completed")),
+    }
+}
+
+fn directory_read_failure(
+    root: &Path,
+    error: &std::io::Error,
+) -> AppResult<(Vec<ChromeProfile>, bool)> {
+    catalog_after_denial(root, error, &SELECTED_PROFILE_IDS.lock())
+}
+
+fn catalog_after_denial(
+    root: &Path,
+    error: &std::io::Error,
+    selected_ids: &BTreeSet<String>,
+) -> AppResult<(Vec<ChromeProfile>, bool)> {
+    if !access_denied(error) {
+        return Err(invalid("Chrome profile discovery could not be completed"));
+    }
+    let selected: Vec<_> = selected_ids
+        .iter()
+        .filter(|id| safe_profile_id(id))
+        .filter_map(|id| {
+            // Revalidate fixed directory metadata only. A cache entry never
+            // bypasses path checks, reads cookies, or grants filesystem access.
+            selected_profile(root, &root.join(id))
+                .ok()
+                .filter(|profile| profile.id == *id)
+        })
+        .collect();
+    if !selected.is_empty() {
+        return Ok((selected, false));
+    }
+    // The caller has already confirmed the root directory. TCC can deny its
+    // enumeration while allowing metadata, or deny the child metadata as well.
+    access_catalog(fs::metadata(root.join("Default")).map(|meta| meta.is_dir()))
+}
+
+fn discover_profiles_at(root: &Path) -> AppResult<(Vec<ChromeProfile>, bool)> {
+    let metadata = match fs::metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), false));
+        }
+        Err(error) if access_denied(&error) => {
+            return directory_read_failure(root, &error);
+        }
+        Err(_) => return Err(invalid("Chrome profile discovery could not be completed")),
+    };
+    if !metadata.is_dir() {
+        return Err(invalid("Chrome profile discovery could not be completed"));
+    }
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            // The root is known to exist. TCC can still reject enumeration or
+            // metadata for Default; retain its conventional fixed location and
+            // let the native folder panel acquire permission on explicit click.
+            return directory_read_failure(root, &error);
+        }
+    };
     let mut result = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                return directory_read_failure(root, &error);
+            }
+        };
         let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -218,21 +307,11 @@ fn list_profiles(root: &Path) -> AppResult<Vec<ChromeProfile>> {
         }
     }
     result.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(result)
+    Ok((result, false))
 }
 
-fn profile_read_error(error: &std::io::Error) -> AppError {
-    // Kind and errno identify OS permission denials without echoing a path,
-    // caller-supplied error string, or any data read from the profile.
-    AppError::InvalidInput(format!(
-        "Chrome profiles could not be read (kind={:?}, errno={:?})",
-        error.kind(),
-        error.raw_os_error()
-    ))
-}
-
-pub(crate) fn profiles() -> AppResult<Vec<ChromeProfile>> {
-    list_profiles(&chrome_root())
+pub(crate) fn discover_profiles() -> AppResult<(Vec<ChromeProfile>, bool)> {
+    discover_profiles_at(&chrome_root())
 }
 
 pub(crate) fn read_cookies(profile_id: &str, target: &Url) -> AppResult<Vec<ImportedCookie>> {

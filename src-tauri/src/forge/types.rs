@@ -104,6 +104,7 @@ pub struct ForgeConnectionInput {
 pub(crate) struct ChromeSessionProfiles {
     pub supported: bool,
     pub profiles: Vec<super::chrome_session_import::ChromeProfile>,
+    pub access_required: bool,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

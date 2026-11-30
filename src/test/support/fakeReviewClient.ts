@@ -333,7 +333,7 @@ export class FakeReviewClient implements ReviewClient {
       id: input.id ?? `gitlab-${this.gitlabConnections.length + 1}`,
       forge: input.forge ?? "gitlab",
       authMethod: previous?.authMethod,
-      oauthClientId: input.oauthClientId,
+      oauthClientId: input.oauthClientId ?? previous?.oauthClientId,
       displayName: input.displayName,
       baseUrl: input.baseUrl,
       apiBaseUrl: `${input.baseUrl.replace(/\/$/, "")}/api/v4/`,

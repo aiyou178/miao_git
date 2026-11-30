@@ -608,17 +608,18 @@ pub async fn review_invoke(
             return encode(super::chrome_session_import::select_profile(app.clone()).await);
         }
         ChromeSessionProfiles => {
-            let profiles = if cfg!(target_os = "macos") {
-                tokio::task::spawn_blocking(super::chrome_session_import::profiles)
+            let (profiles, access_required) = if cfg!(target_os = "macos") {
+                tokio::task::spawn_blocking(super::chrome_session_import::discover_profiles)
                     .await
                     .map_err(|_| "Could not inspect Chrome profiles".to_owned())?
                     .map_err(command_error)?
             } else {
-                Vec::new()
+                (Vec::new(), false)
             };
             return encode(Ok(super::types::ChromeSessionProfiles {
                 supported: cfg!(target_os = "macos"),
                 profiles,
+                access_required,
             }));
         }
         ChromeSessionImport {

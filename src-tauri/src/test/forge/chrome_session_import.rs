@@ -367,7 +367,8 @@ fn profile_discovery_is_metadata_only_and_rejects_traversal_or_external_symlinks
     let outside = directory.path().join("outside");
     fs::create_dir(&outside).unwrap();
     symlink(&outside, root.join("Profile 3")).unwrap();
-    let profiles = list_profiles(&root).unwrap();
+    let (profiles, access_required) = discover_profiles_at(&root).unwrap();
+    assert!(!access_required);
     assert_eq!(
         profiles.into_iter().map(|p| p.id).collect::<Vec<_>>(),
         ["Default", "Profile 10", "Profile 2"]
@@ -388,24 +389,113 @@ fn profile_discovery_is_metadata_only_and_rejects_traversal_or_external_symlinks
 }
 
 #[test]
-fn profile_io_diagnostics_expose_only_kind_and_errno() {
-    let os_error = profile_read_error(&std::io::Error::from_raw_os_error(1)).to_string();
-    assert!(os_error.contains("PermissionDenied"));
-    assert!(os_error.contains("errno=Some(1)"));
-    let supplied = std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        "/private/SYNTHETIC_PRIVATE_PROFILE_PATH",
+fn permission_denial_returns_the_fixed_default_candidate_without_an_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("Chrome");
+    fs::create_dir_all(root.join("Default")).unwrap();
+    for error in [
+        std::io::Error::from_raw_os_error(1),
+        std::io::Error::from_raw_os_error(13),
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "/private/SYNTHETIC_PRIVATE_PATH",
+        ),
+    ] {
+        let (profiles, access_required) = directory_read_failure(&root, &error).unwrap();
+        assert!(access_required);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, "Default");
+        assert_eq!(profiles[0].name, "Default");
+        assert_eq!(root.join(&profiles[0].id), root.join("Default"));
+    }
+    // Root metadata may succeed while TCC also blocks Default's metadata.
+    let (profiles, access_required) =
+        access_catalog(Err(std::io::Error::from_raw_os_error(1))).unwrap();
+    assert!(access_required);
+    assert_eq!(profiles[0].id, "Default");
+}
+
+#[test]
+fn missing_chrome_is_not_misreported_as_a_permission_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let (profiles, access_required) =
+        discover_profiles_at(&directory.path().join("not-installed")).unwrap();
+    assert!(profiles.is_empty());
+    assert!(!access_required);
+    let (profiles, access_required) = discover_profiles_at(directory.path()).unwrap();
+    assert!(profiles.is_empty());
+    assert!(!access_required);
+}
+
+#[test]
+fn reopening_after_an_explicit_profile_grant_does_not_require_parent_enumeration() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("Chrome");
+    fs::create_dir_all(root.join("Default")).unwrap();
+    fs::create_dir(root.join("Profile 7")).unwrap();
+    let denied = std::io::Error::from_raw_os_error(1);
+    let mut selected = BTreeSet::new();
+    let (candidate, access_required) = catalog_after_denial(&root, &denied, &selected).unwrap();
+    assert!(access_required);
+    assert_eq!(candidate[0].id, "Default");
+    // Knowing the conventional Default location never records a grant.
+    assert!(selected.is_empty());
+    selected.insert("Profile 7".into());
+    let (profiles, access_required) = catalog_after_denial(&root, &denied, &selected).unwrap();
+    assert!(!access_required);
+    assert_eq!(
+        profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        ["Profile 7"]
     );
-    let text = profile_read_error(&supplied).to_string();
-    assert!(text.contains("PermissionDenied"));
-    assert!(!text.contains("SYNTHETIC_PRIVATE_PROFILE_PATH"));
+    selected.insert("Default".into());
+    let (profiles, access_required) = catalog_after_denial(&root, &denied, &selected).unwrap();
+    assert!(!access_required);
+    assert_eq!(
+        profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        ["Default", "Profile 7"]
+    );
+}
+
+#[test]
+fn selected_id_cache_still_rejects_invalid_missing_or_escaped_profile_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("Chrome");
+    fs::create_dir_all(root.join("Default")).unwrap();
+    let outside = directory.path().join("Profile 5");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, root.join("Profile 5")).unwrap();
+    let selected = BTreeSet::from([
+        "../Profile 5".into(),
+        "Profile 5".into(),
+        "Profile missing".into(),
+        "Profile 8".into(),
+    ]);
+    let (profiles, access_required) =
+        catalog_after_denial(&root, &std::io::Error::from_raw_os_error(13), &selected).unwrap();
+    assert!(access_required);
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].id, "Default");
+    let unexpected = std::io::Error::new(std::io::ErrorKind::Other, "synthetic unexpected IO");
+    assert!(catalog_after_denial(&root, &unexpected, &BTreeSet::from(["Default".into()])).is_err());
+}
+
+#[test]
+fn unexpected_discovery_errors_are_static_and_do_not_expose_errno_or_paths() {
     let directory = tempfile::tempdir().unwrap();
     let not_a_directory = directory.path().join("SYNTHETIC_NOT_A_DIRECTORY");
     fs::write(&not_a_directory, b"synthetic metadata only").unwrap();
-    let text = list_profiles(&not_a_directory).unwrap_err().to_string();
-    assert!(text.contains("Chrome profiles could not be read (kind="));
-    assert!(text.contains("errno=Some("));
-    assert!(!text.contains("SYNTHETIC_NOT_A_DIRECTORY"));
+    let supplied =
+        std::io::Error::new(std::io::ErrorKind::Other, "/private/SYNTHETIC_PRIVATE_PATH");
+    for error in [
+        discover_profiles_at(&not_a_directory).unwrap_err(),
+        directory_read_failure(directory.path(), &supplied).unwrap_err(),
+        access_catalog(Err(supplied)).unwrap_err(),
+    ] {
+        assert_eq!(
+            error.to_string(),
+            "invalid input: Chrome profile discovery could not be completed"
+        );
+    }
 }
 
 #[test]
