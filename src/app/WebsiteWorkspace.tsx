@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Copy, ExternalLink, Globe, Loader2, Plus, RotateCw, X } from "lucide-react";
+import { createPortal } from "react-dom";
+import { ArrowLeft, ArrowRight, Copy, ExternalLink, Globe, Loader2, Pencil, Plus, RotateCw, X } from "lucide-react";
 import { ConnectionDialog } from "../features/review/ConnectionDialog";
 import { reviewClient } from "../features/review/client";
 import type { Connection, ReviewLocalDiffRequest, ReviewWebPanelBounds, ReviewWebPanelEvent, WebsiteReview } from "../features/review/types";
@@ -18,8 +19,9 @@ function enqueue(operation: () => Promise<void>) {
   return pending;
 }
 
-export function WebsiteWorkspace({ active, owner, connections, tabsOpen, ready, catalogError, onOwner, onRefresh, target, onTargetHandled }: {
+export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail, onActivate, ready, catalogError, onOwner, onRefresh, target, onTargetHandled }: {
   active: boolean; owner?: Connection; connections: Connection[]; tabsOpen: boolean; ready: boolean; catalogError: string;
+  tabRail: HTMLElement | null; onActivate: () => void;
   onOwner: (id: string) => void; onRefresh: () => Promise<void>; target: WebsiteTarget | null; onTargetHandled: (id: string) => void;
 }) {
   const ownerId = owner?.id;
@@ -27,24 +29,26 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, ready, 
   const page = tabs.activePageId;
   const tab = tabs.pages.find(item => item.id === page)!;
   const [editingTab, setEditingTab] = useState("");
+  const renameCancelled = useRef(false);
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [dialog, setDialog] = useState(false);
   const [routes, setRoutes] = useState<Record<string, ReviewLocalDiffRequest | undefined>>({});
-  const [patchView, setPatchView] = useState<{ page: string; url: string; review: WebsiteReview } | null>(null);
+  const [patchViews, setPatchViews] = useState<Record<string, { url: string; review: WebsiteReview } | undefined>>({});
   const observed = useRef({ page: "", url: "" });
   const bypass = useRef(new Map<string, string>());
-  const patch = patchView?.page === page && patchView.url === tab.initialUrl ? patchView : null;
+  const patchView = patchViews[page];
+  const patch = patchView?.url === tab.initialUrl ? patchView : null;
   const route = routes[page];
-  const [routeSite, setRouteSite] = useState<Connection>();
+  const [routeSites, setRouteSites] = useState<Record<string, Connection | undefined>>({});
   const [subscribed, setSubscribed] = useState(false);
   const [history, setHistory] = useState({ page: "", back: false });
-  const [navigation, setNavigation] = useState(0);
-  const pending = useRef<{ page: string; url: string; bypass: boolean; back?: boolean } | null>(null);
+  const [navigation, setNavigation] = useState<Record<string, number>>({});
+  const pending = useRef(new Map<string, { url: string; bypass: boolean; back?: boolean }>());
   const content = useRef<HTMLElement>(null);
   const alive = useRef(true);
-  const current = useRef({ active, dialog, route, patch, page, tabs, connections });
-  current.current = { active, dialog, route, patch, page, tabs, connections };
+  const current = useRef({ active, dialog, route, patch, routes, page, tabs, connections, onActivate });
+  current.current = { active, dialog, route, patch, routes, page, tabs, connections, onActivate };
   const url = route?.url || patch?.url || tab.initialUrl || owner?.baseUrl || "";
   const visible = Boolean(active && subscribed && owner && !route && !patch && !dialog);
   const report = (reason: unknown) => { if (alive.current) setError(String(reason)); };
@@ -52,25 +56,28 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, ready, 
   useEffect(() => { if (ownerId) persistTabs(ownerId, tabs); }, [ownerId, tabs]);
 
   const select = (id: string) => {
-    setTabs(session => session.pages.some(item => item.id === id) ? { ...session, activePageId: id } : session);
+    setTabs(session => session.activePageId !== id && session.pages.some(item => item.id === id) ? { ...session, activePageId: id } : session);
     setDraft(null); setError(""); setEditingTab("");
+  };
+  const renameTab = (id: string) => {
+    renameCancelled.current = false;
+    setEditingTab(id);
   };
   const newTab = (initialUrl?: string, id = `page-${crypto.randomUUID()}`) => {
     if (current.current.tabs.pages.length >= 32) return;
-    if (initialUrl) pending.current = { page: id, url: initialUrl, bypass: false };
+    if (initialUrl) pending.current.set(id, { url: initialUrl, bypass: false });
     setTabs(session => ({ pages: [...session.pages, { id }], activePageId: id }));
     setDraft(null); setError("");
   };
-  const navigate = useCallback((address: string, useWebsite = false, back = false) => {
-    const selected = current.current.page;
+  const navigate = useCallback((address: string, useWebsite = false, back = false, selected = current.current.page) => {
     const destination = webAddress(address);
     if (!destination) { setError("Invalid website URL"); return; }
     if (useWebsite) bypass.current.set(selected, destination);
     else bypass.current.delete(selected);
-    setPatchView(null);
-    pending.current = { page: selected, url: destination, bypass: useWebsite, back };
+    setPatchViews(values => ({ ...values, [selected]: undefined }));
+    pending.current.set(selected, { url: destination, bypass: useWebsite, back });
     setRoutes(values => ({ ...values, [selected]: undefined }));
-    setError(""); setDraft(null); setNavigation(version => version + 1);
+    setError(""); setDraft(null); setNavigation(versions => ({ ...versions, [selected]: (versions[selected] ?? 0) + 1 }));
   }, []);
   useEffect(() => {
     if (!active || !target || target.owner !== ownerId) return;
@@ -110,7 +117,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, ready, 
         let site = current.current.connections.find(c => c.id === request.connectionId);
         if (!site) site = (await reviewClient.listReviewConnections().catch(() => [])).find(c => c.id === request.connectionId);
         if (!applies() || !site) return;
-        setDraft(null); setError(""); setRouteSite(site);
+        setDraft(null); setError(""); setRouteSites(values => ({ ...values, [request.pageId]: site }));
         setRoutes(values => ({ ...values, [request.pageId]: request }));
       })),
       listen(reviewClient.onReviewWebPageOpenRequest(request => {
@@ -120,6 +127,14 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, ready, 
       listen(reviewClient.onReviewWebPageShortcutRequest(request => {
         const next = current.current.tabs.pages[request.shortcutNumber - 1];
         if (next && relevant(request.connectionId, request.sourcePageId)) select(next.id);
+      })),
+      listen(reviewClient.onWebTabShortcut(number => {
+        if (stopped || current.current.dialog || !Number.isInteger(number)) return;
+        const next = current.current.tabs.pages[number - 1];
+        if (next) {
+          select(next.id);
+          current.current.onActivate();
+        }
       })),
     ]).then(() => { if (!stopped) setSubscribed(true); }).catch(report);
     return () => { stopped = true; removers.forEach(off => off()); };
@@ -144,9 +159,9 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, ready, 
         await reviewClient.showReviewWebPanel(ownerId, page, rect, initial);
         if (stopped) return;
         shown = true;
-        const command = pending.current;
-        if (command?.page === page) {
-          pending.current = null;
+        const command = pending.current.get(page);
+        if (command) {
+          pending.current.delete(page);
           if (command.back && await reviewClient.reviewWebPanelHistory(ownerId, page, true)) return;
           await reviewClient.navigateReviewWebPanel(ownerId, page, command.url, command.bypass);
         }
@@ -166,8 +181,8 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, ready, 
         if (location.page === page && location !== attempted && bypass.current.get(page) !== location.url && location.url.startsWith("https://github.com/")) {
           attempted = location;
           void reviewClient.websitePatch(ownerId, page, location.url).then(review => {
-            if (review && !stopped && current.current.active && !current.current.route && current.current.page === page && observed.current === location && !pending.current && !bypass.current.has(page)) {
-              setPatchView({ page, url: location.url, review });
+            if (review && !stopped && current.current.active && !current.current.route && current.current.page === page && observed.current === location && !pending.current.has(page) && !bypass.current.has(page)) {
+              setPatchViews(values => ({ ...values, [page]: { url: location.url, review } }));
             }
           }).catch(() => {}); // The original website stays available on failure.
         }
@@ -180,26 +195,28 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, ready, 
       stopped = true; clearTimeout(timer); resize.disconnect(); window.removeEventListener("resize", sync);
       void enqueue(() => reviewClient.hideReviewWebPanel(ownerId, page)).catch(() => {});
     };
-  }, [ownerId, page, visible, navigation, tabsOpen]);
+  }, [ownerId, page, visible, navigation[page]]);
 
-  const exit = () => {
-    if (patch) { navigate(patch.url, true, true); return; }
-    if (!route) return;
-    if (route.committedNavigation) navigate(route.url, true, true);
-    else setRoutes(values => ({ ...values, [page]: undefined }));
+  const exit = (selected = page) => {
+    const selectedPatch = patchViews[selected];
+    const selectedRoute = routes[selected];
+    if (selectedPatch) { navigate(selectedPatch.url, true, true, selected); return; }
+    if (!selectedRoute) return;
+    if (selectedRoute.committedNavigation) navigate(selectedRoute.url, true, true, selected);
+    else setRoutes(values => ({ ...values, [selected]: undefined }));
     setDraft(null);
   };
   const result = ({ request, ok }: { request: ReviewLocalDiffRequest; ok: boolean }) => {
-    if (ok || current.current.route?.requestId !== request.requestId) return;
-    navigate(request.url, true);
+    if (ok || current.current.routes[request.pageId]?.requestId !== request.requestId) return;
+    navigate(request.url, true, false, request.pageId);
   };
   useEffect(() => {
     if (!active || dialog || !ownerId) return;
     const keydown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || !event.metaKey && !event.ctrlKey || event.altKey || event.shiftKey) return;
+      if (event.defaultPrevented || event.isComposing || !event.metaKey && !event.ctrlKey || event.altKey || event.shiftKey) return;
       if (/^[1-9]$/.test(event.key)) {
         const next = current.current.tabs.pages[Number(event.key) - 1];
-        if (next) { event.preventDefault(); select(next.id); }
+        if (next) { event.preventDefault(); event.stopPropagation(); if (!event.repeat) select(next.id); }
       } else if (!current.current.route && event.key.toLowerCase() === "r") {
         event.preventDefault();
         if (!current.current.patch) void reviewClient.reloadReviewWebPanel(ownerId, current.current.page).catch(report);
@@ -214,10 +231,29 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, ready, 
     const remaining = tabs.pages.filter(item => item.id !== id);
     setTabs({ pages: remaining, activePageId: page === id ? remaining[Math.max(0, tabs.pages.findIndex(item => item.id === id) - 1)].id : page });
     setRoutes(values => ({ ...values, [id]: undefined })); setDraft(null);
+    setPatchViews(values => ({ ...values, [id]: undefined }));
+    setRouteSites(values => ({ ...values, [id]: undefined }));
+    pending.current.delete(id);
     void enqueue(() => reviewClient.closeReviewWebPanel(ownerId, id)).catch(report);
   };
   const saved = async (connection: Connection) => { await onRefresh(); onOwner(connection.id); setDialog(false); };
+  const tabLabel = (item: typeof tab, index: number) => item.title || (item.id === "main" ? owner?.displayName || "Page 1" : item.initialUrl ? new URL(item.initialUrl).pathname.split("/").filter(Boolean).slice(-2).join(" / ") || `Page ${index + 1}` : `Page ${index + 1}`);
   return <div className="flex h-full min-h-0 flex-col">
+    {active && !tabsOpen && owner && tabRail && createPortal(<>
+      <div role="tablist" aria-label="Web pages" aria-orientation="vertical" className="scrollbar-thin flex min-h-0 flex-1 flex-col items-center gap-1 overflow-auto px-1">
+        {tabs.pages.map((item, index) => {
+          const label = tabLabel(item, index);
+          return <button key={item.id} role="tab" aria-label={label} aria-selected={page === item.id}
+            title={`${label}${index < 9 ? ` (⌘${index + 1})` : ""}`}
+            className={`relative flex h-9 w-10 shrink-0 flex-col items-center justify-center rounded border text-[10px] leading-3 ${page === item.id ? "border-primary/50 bg-accent text-foreground" : "border-transparent text-muted-foreground hover:bg-accent"}`}
+            onClick={() => select(item.id)}>
+            <span className="text-[9px] tabular-nums opacity-70">{index + 1}</span>
+            <span className="max-w-full truncate px-0.5">{label.slice(0, 3)}</span>
+          </button>;
+        })}
+      </div>
+      <button className="icon-button mx-auto mt-1 h-7 w-7 shrink-0" aria-label="New tab" title="New tab" disabled={tabs.pages.length >= 32} onClick={() => newTab()}><Plus className="h-3 w-3" /></button>
+    </>, tabRail)}
     <ShellHeader>
       {owner && <>
         <button className="icon-button" aria-label={(route || patch) ? "Back to website" : "Go back"} title={(route || patch) ? "Back to website" : "Go back"} disabled={!patch && !route && (history.page !== page || !history.back)}
@@ -239,21 +275,65 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, ready, 
     {(error || catalogError) && <div role="alert" className="ml-12 px-3 py-1 text-sm text-destructive">{error || catalogError}</div>}
     <div className="ml-12 flex min-h-0 flex-1">
       {tabsOpen && owner && <aside className="flex w-56 flex-none flex-col gap-2 border-r bg-card p-2" aria-label="Website tabs">
-        <div className="flex items-center gap-1"><select className="field h-8 min-w-0 flex-1 text-sm" aria-label="Website account" value={owner.id} onChange={event => onOwner(event.target.value)}>{connections.map(c => <option key={c.id} value={c.id}>{c.displayName}</option>)}</select>
+        <div className="flex items-center gap-1"><span className="min-w-0 flex-1 px-2 text-xs font-medium">Web tabs</span>
           <button className="icon-button" aria-label="Add connection" title="Add connection" onClick={() => setDialog(true)}><Plus className="h-4 w-4" /></button></div>
-        <div role="tablist" aria-label="Web pages" className="min-h-0 overflow-auto">{tabs.pages.map((item, index) => <div key={item.id} className="flex items-center gap-1">
-          {editingTab === item.id ? <input className="field h-8 min-w-0 flex-1" aria-label="Tab name" autoFocus maxLength={120} defaultValue={item.title ?? ""} onBlur={event => { const title = event.target.value.trim(); setTabs(s => ({ ...s, pages: s.pages.map(p => p.id === item.id ? { ...p, title } : p) })); setEditingTab(""); }} onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); else if (event.key === "Escape") setEditingTab(""); }} /> :
-            <button className={`min-w-0 flex-1 truncate rounded px-2 py-1.5 text-left text-sm ${page === item.id ? "bg-accent" : ""}`} role="tab" aria-selected={page === item.id} title={item.initialUrl ?? owner.baseUrl} onClick={() => select(item.id)} onDoubleClick={() => setEditingTab(item.id)}>{item.title || (item.id === "main" ? owner.displayName : item.initialUrl ? new URL(item.initialUrl).pathname.split("/").filter(Boolean).slice(-2).join(" / ") || `Page ${index + 1}` : `Page ${index + 1}`)}</button>}
-          {tabs.pages.length > 1 && <button className="icon-button h-6 w-6" aria-label={`Close tab ${index + 1}`} onClick={() => closeTab(item.id)}><X className="h-3 w-3" /></button>}
-        </div>)}</div>
+        <div role="tablist" aria-label="Web pages" className="min-h-0 overflow-auto">{tabs.pages.map((item, index) => {
+          const label = tabLabel(item, index);
+          return <div key={item.id} className="flex min-h-8 items-center gap-1">
+            {editingTab === item.id ? <input
+              className="field h-8 min-w-0 flex-1 text-sm"
+              aria-label="Tab name"
+              autoFocus
+              maxLength={120}
+              defaultValue={label.slice(0, 120)}
+              onFocus={event => event.currentTarget.select()}
+              onBlur={event => {
+                if (!renameCancelled.current) {
+                  const title = event.currentTarget.value.trim().slice(0, 120);
+                  setTabs(session => ({ ...session, pages: session.pages.map(p => p.id === item.id ? { ...p, title } : p) }));
+                }
+                setEditingTab("");
+              }}
+              onKeyDown={event => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  event.currentTarget.blur();
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  renameCancelled.current = true;
+                  setEditingTab("");
+                }
+              }}
+            /> : <>
+              <button className={`min-w-0 flex-1 truncate rounded px-2 py-1.5 text-left text-sm ${page === item.id ? "bg-accent" : ""}`} role="tab" aria-selected={page === item.id} title={item.initialUrl ?? owner.baseUrl} onClick={() => select(item.id)} onDoubleClick={() => renameTab(item.id)}>{label}</button>
+              <button className="icon-button h-6 w-6 shrink-0" aria-label={`Rename ${label}`} title={`Rename ${label}`} onClick={() => renameTab(item.id)}><Pencil className="h-3 w-3" /></button>
+            </>}
+            {tabs.pages.length > 1 && <button className="icon-button h-6 w-6 shrink-0" aria-label={`Close tab ${index + 1}`} onClick={() => closeTab(item.id)}><X className="h-3 w-3" /></button>}
+          </div>;
+        })}</div>
         <button className="secondary-button text-xs" disabled={tabs.pages.length >= 32} onClick={() => newTab()}><Plus className="h-3.5 w-3.5" />New tab</button>
       </aside>}
       <section ref={content} className="relative min-h-0 min-w-0 flex-1" aria-label="Website workspace">
         {!owner && ready && <div className="grid h-full place-items-center"><button className="primary-button" onClick={() => setDialog(true)}>Add connection</button></div>}
         {catalogError && !owner && <button className="secondary-button" onClick={() => void onRefresh().catch(report)}>Retry</button>}
-        {active && patch && !route && <Suspense fallback={<Loader2 className="animate-spin"/>}><WebsitePatch key={patch.review.diff.selection.versionId} review={patch.review} pageId={page} onExit={exit} onWebsite={target => navigate(target, true)} /></Suspense>}
-        {route && routeSite && <Suspense fallback={<Loader2 className="animate-spin" />}>{route.commit ? <CommitPanel key={route.requestId} request={route} onExit={exit} onRouteHandled={result} /> :
-          <ReviewPanel key={route.requestId} preferredConnection={connections.find(item => item.id === route.connectionId) ?? routeSite} routeRequest={route} webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0 }} onOpenWebUrl={openLink} onRouteHandled={result} onExitLocalDiff={exit} />}</Suspense>}
+        {tabs.pages.map(item => {
+          const itemRoute = routes[item.id];
+          const itemSite = routeSites[item.id];
+          const itemPatch = patchViews[item.id];
+          const itemActive = active && page === item.id && !dialog;
+          if (!itemRoute && (!itemPatch || itemPatch.url !== item.initialUrl)) return null;
+          return <div key={item.id} hidden={!itemActive} className="relative h-full min-h-0">
+            <Suspense fallback={<Loader2 className="animate-spin" />}>
+              {itemRoute && itemSite ? itemRoute.commit
+                ? <CommitPanel key={itemRoute.requestId} active={itemActive} request={itemRoute} onExit={() => exit(item.id)} onRouteHandled={result} />
+                : <ReviewPanel key={itemRoute.requestId} preferredConnection={connections.find(connection => connection.id === itemRoute.connectionId) ?? itemSite} routeRequest={itemRoute}
+                    webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0, active: itemActive }} onOpenWebUrl={openLink} onRouteHandled={result} onExitLocalDiff={() => exit(item.id)} />
+                : itemPatch && <WebsitePatch key={itemPatch.review.diff.selection.versionId} active={itemActive} review={itemPatch.review} pageId={item.id} onExit={() => exit(item.id)} onWebsite={target => navigate(target, true, false, item.id)} />}
+            </Suspense>
+          </div>;
+        })}
       </section>
     </div>
     {dialog && <ConnectionDialog onClose={() => setDialog(false)} onSaved={saved} />}

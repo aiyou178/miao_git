@@ -19,10 +19,12 @@ struct Captured {
     commits: Vec<String>,
     files: Vec<File>,
     blobs: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    commentable: bool,
+    comments: tokio::sync::Mutex<HashMap<String, (String, Result<Value, String>)>>,
 }
 impl Captured {
     fn review(&self) -> Review {
-        let history = SNAPSHOTS
+        let history: Vec<String> = SNAPSHOTS
             .lock()
             .iter()
             .filter(|v| v.label == self.label && v.url == self.url)
@@ -42,7 +44,7 @@ impl Captured {
                 ..Default::default()
             },
             files: self.files.iter().map(|v| v.diff.clone()).collect(),
-            commentable: false,
+            commentable: self.commentable && history.first() == Some(&self.version),
         };
         Review {
             detail: self.detail.clone(),
@@ -165,16 +167,10 @@ async fn read_snapshot(
     let url = expected.to_owned();
     let connection_id = id.to_owned();
     tokio::task::spawn_blocking(move || {
-        let version = format!(
-            "web:{:x}",
-            Sha256::new()
-                .chain_update(url.as_bytes())
-                .chain_update([0])
-                .chain_update(source.patch.as_bytes())
-                .finalize()
-        );
+        let version = crate::review::web_patch::snapshot_id(&url, &source)?;
         let trees = std::mem::take(&mut source.trees);
         let commits = std::mem::take(&mut source.commits);
+        let commentable = source.commentable;
         let files = crate::review::web_patch::parse(source)?;
         let branch = |n: usize| {
             trees
@@ -223,6 +219,8 @@ async fn read_snapshot(
             commits,
             files,
             blobs: Default::default(),
+            commentable,
+            comments: Default::default(),
         });
         let mut cache = SNAPSHOTS.lock();
         cache.retain(|v| v.label != label || v.url != entry.url || v.version != entry.version);
@@ -235,6 +233,9 @@ async fn read_snapshot(
     .ok()?
 }
 
+#[cfg(target_os = "macos")]
+#[path = "web_comment.rs"]
+mod comment;
 #[cfg(target_os = "macos")]
 #[path = "web_patch_download.rs"]
 mod download;
@@ -290,6 +291,9 @@ async fn stats(panel: &tauri::Webview, expected: &str) -> Option<String> {
 pub enum Resource {
     Refresh,
     Version,
+    Comment {
+        input: crate::forge::github_website::WebsiteComment,
+    },
     Location {
         path: String,
         side: String,
@@ -351,6 +355,9 @@ pub async fn resource(
         return Err("Website tab navigated away".into());
     }
     match request {
+        Resource::Comment { input } => {
+            return comment::publish(service, id, page, &entry, &panel, input).await
+        }
         Resource::Refresh => {
             return read_snapshot(service, id, page, &entry.url, Some(&entry))
                 .await
@@ -404,7 +411,15 @@ pub async fn resource(
             {
                 return Err("Image revision unavailable".into());
             }
-            let bytes = raw_file(&entry, &panel, path, index).await?;
+            let mut bytes = raw_file(&entry, &panel, path, index).await?;
+            if let Some(pointer) =
+                crate::review::image::LfsPointer::parse(&bytes).map_err(|e| e.to_string())?
+            {
+                bytes = download::media(&panel, raw_route(&entry, path, index)?, entry.url.clone())
+                    .await
+                    .ok_or("GitHub could not supply the Git LFS image")?;
+                pointer.verify(&bytes).map_err(|e| e.to_string())?;
+            }
             return image_response(&bytes, path, side);
         }
     }
@@ -454,7 +469,9 @@ pub async fn resource(
         if let Some(hit) = entry.blobs.lock().get(&key).cloned() {
             return Ok(hit);
         }
-        let bytes = if !f.diff.binary && !old && f.diff.change_kind == "added" {
+        let bytes = if let Some(bytes) = web_sources::complete_blob(patch, oid, old) {
+            bytes
+        } else if !f.diff.binary && !old && f.diff.change_kind == "added" {
             web_sources::created_text(patch).into_bytes()
         } else if !f.diff.binary && old && f.diff.change_kind == "deleted" {
             web_sources::reverse("", patch)
@@ -479,6 +496,38 @@ pub async fn resource(
             return Err("Invalid image side".into());
         }
         let bytes = fetch(side == "old").await?;
+        if let Some(pointer) =
+            crate::review::image::LfsPointer::parse(&bytes).map_err(|e| e.to_string())?
+        {
+            let index = usize::from(side == "new");
+            let file_path = if index == 0 {
+                &f.diff.old_path
+            } else {
+                &f.diff.new_path
+            };
+            let key = format!("lfs:{}", pointer.oid);
+            if let Some(hit) = entry.blobs.lock().get(&key).cloned() {
+                pointer.verify(&hit).map_err(|e| e.to_string())?;
+                return image_response(&hit, path, side);
+            }
+            let route = raw_route(&entry, file_path, index)?;
+            let body = download::bytes(&panel, route.clone(), entry.url.clone()).await;
+            let body = if body.as_ref().is_some_and(|b| pointer.verify(b).is_ok()) {
+                body.unwrap()
+            } else {
+                download::media(&panel, route, entry.url.clone())
+                    .await
+                    .ok_or("GitHub could not supply the Git LFS image")?
+            };
+            pointer.verify(&body).map_err(|e| e.to_string())?;
+            let result = image_response(&body, path, side)?;
+            let mut cache = entry.blobs.lock();
+            if cache.values().map(|v| v.len()).sum::<usize>() + body.len() > 16 * 1024 * 1024 {
+                cache.clear();
+            }
+            cache.insert(key, Arc::new(body));
+            return Ok(result);
+        }
         return image_response(&bytes, path, side);
     }
     let new = fetch(false).await?;
@@ -515,10 +564,9 @@ pub async fn resource(
 
 #[cfg(target_os = "macos")]
 fn image_response(bytes: &[u8], path: &str, side: &str) -> Result<Value, String> {
-    let mime = supported_image_media_type(bytes).ok_or("Unsupported image format")?;
-    Ok(
-        json!({"side":side,"path":path,"mediaType":mime,"size":bytes.len(),"dataUrl":format!("data:{mime};base64,{}",STANDARD.encode(bytes))}),
-    )
+    crate::review::image::preview(bytes, path, side)
+        .map(|v| json!(v))
+        .map_err(|e| e.to_string())
 }
 #[cfg(target_os = "macos")]
 async fn raw_file(
@@ -527,6 +575,13 @@ async fn raw_file(
     path: &str,
     side: usize,
 ) -> Result<Vec<u8>, String> {
+    let route = raw_route(entry, path, side)?;
+    download::bytes(panel, route, entry.url.clone())
+        .await
+        .ok_or_else(|| "GitHub could not supply the exact file".into())
+}
+#[cfg(target_os = "macos")]
+fn raw_route(entry: &Captured, path: &str, side: usize) -> Result<String, String> {
     let tree = entry.trees.get(side).and_then(|v| v.split_once("/tree/"));
     let (repo, branch) = tree.ok_or("Website does not expose this revision")?;
     let reference = entry
@@ -548,7 +603,5 @@ async fn raw_file(
     u.path_segments_mut()
         .map_err(|_| "Invalid path")?
         .extend(path.split('/'));
-    download::bytes(panel, u.path().into(), entry.url.clone())
-        .await
-        .ok_or_else(|| "GitHub could not supply the exact file".into())
+    Ok(u.path().into())
 }

@@ -1,9 +1,95 @@
 use super::*;
+#[test]
+fn snapshot_identity_changes_when_a_force_push_preserves_the_patch() {
+    let mut source = source(PATCH);
+    source.commits = vec!["a".repeat(40), "b".repeat(40)];
+    let before = snapshot_id("https://github.com/a/b/pull/1/changes", &source).unwrap();
+    assert_eq!(
+        snapshot_id("https://github.com/a/b/pull/1/changes", &source).unwrap(),
+        before
+    );
+    source.commits[1] = "c".repeat(40);
+    assert_ne!(
+        snapshot_id("https://github.com/a/b/pull/1/changes", &source).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn complete_lfs_pointer_sides_are_reconstructed_and_git_verified() {
+    use crate::review::web_sources::*;
+    use sha1::{Digest, Sha1};
+    let old = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 20\n",
+        "a".repeat(64)
+    );
+    let new = old
+        .replace(&"a".repeat(64), &"b".repeat(64))
+        .replace("20", "25");
+    let oid = |s: &str| {
+        let mut h = Sha1::new();
+        h.update(format!("blob {}\0", s.len()));
+        h.update(s);
+        format!("{:x}", h.finalize())
+    };
+    let patch = format!("diff --git a/a.png b/a.png\n@@ -1,3 +1,3 @@\n version https://git-lfs.github.com/spec/v1\n-oid sha256:{}\n-size 20\n+oid sha256:{}\n+size 25\n", "a".repeat(64), "b".repeat(64));
+    assert_eq!(
+        complete_blob(&patch, &oid(&old), true).unwrap(),
+        old.as_bytes()
+    );
+    assert_eq!(
+        complete_blob(&patch, &oid(&new), false).unwrap(),
+        new.as_bytes()
+    );
+    assert!(complete_blob(&patch, &oid(&old), false).is_none());
+    assert!(complete_blob(
+        &patch.replace(" version https://git-lfs.github.com/spec/v1\n", ""),
+        &oid(&new),
+        false
+    )
+    .is_none());
+    let added = "@@ -0,0 +1,1 @@\n+hello\n\\ No newline at end of file\n";
+    assert_eq!(
+        complete_blob(added, &oid("hello"), false).unwrap(),
+        b"hello"
+    );
+}
+#[test]
+fn website_downloads_allow_only_exact_files_on_github_storage() {
+    use crate::review::web_sources::allows_download;
+    let route = "/owner/repo/raw/abc/images/a.png";
+    for url in [
+        "https://github.com/owner/repo/raw/abc/images/a.png",
+        "https://raw.githubusercontent.com/owner/repo/abc/images/a.png",
+        "https://media.githubusercontent.com/media/owner/repo/abc/images/a.png?token=fixture",
+        "https://media.githubusercontent.com/media/owner/repo/refs/heads/abc/images/a.png",
+    ] {
+        assert!(
+            allows_download(route, &url::Url::parse(url).unwrap()),
+            "{url}"
+        );
+    }
+    for url in [
+        "https://evil.test/media/owner/repo/abc/images/a.png",
+        "http://media.githubusercontent.com/media/owner/repo/abc/images/a.png",
+        "https://media.githubusercontent.com/media/other/repo/abc/images/a.png",
+        "https://media.githubusercontent.com/media/owner/repo/def/images/a.png",
+        "https://media.githubusercontent.com/media/owner/repo/abc/images/secret.png",
+        "https://user@media.githubusercontent.com/media/owner/repo/abc/images/a.png",
+        "https://media.githubusercontent.com:444/media/owner/repo/abc/images/a.png",
+    ] {
+        assert!(
+            !allows_download(route, &url::Url::parse(url).unwrap()),
+            "{url}"
+        );
+    }
+}
 const PATCH:&str="diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/b b/b\nnew file mode 100644\nindex 0000000..e69de29\n";
 fn source(patch: &str) -> Source {
     Source {
         trees: vec![],
         commits: vec![],
+        commentable: false,
         count: 2,
         added: 1,
         removed: 1,

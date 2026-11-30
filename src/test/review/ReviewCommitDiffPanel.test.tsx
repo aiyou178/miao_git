@@ -83,6 +83,17 @@ describe("repository commit diffs", () => {
     expect(screen.queryByRole("button", { name: /Comment on/ })).not.toBeInTheDocument();
   });
 
+  it("previews textual SVG changes and can switch back to source", async () => {
+    const client=new FakeReviewClient();const data=await client.getReviewCommitDiff("site",request.url);
+    data.diff.files=[{...data.diff.files[0],oldPath:"logo.svg",newPath:"logo.svg",patch:"@@ -1 +1 @@\n-old\n+new"}];
+    vi.spyOn(client,"getReviewCommitDiff").mockResolvedValue(data);const read=vi.spyOn(client,"getReviewCommitFileBlob");
+    render(<ReviewCommitDiffPanel request={request} onRouteHandled={vi.fn()} onExit={vi.fn()}/>);
+    expect(await screen.findByRole("img",{name:"new version of logo.svg"})).toBeVisible();expect(read).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole("button",{name:"Rendered image"}));
+    expect(await screen.findByText("@@ -1 +1 @@")).toBeVisible();
+    expect(screen.queryByRole("img")).not.toBeInTheDocument();
+  });
+
   it("reports initial loading failures so the shell can fall back to Review", async () => {
     const client = new FakeReviewClient();
     vi.spyOn(client, "getReviewCommitDiff").mockRejectedValue(

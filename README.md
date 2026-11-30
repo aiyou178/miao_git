@@ -11,6 +11,7 @@ MiaoGit (喵叽) is a desktop app for reviewing GitLab and GitHub code locally.
 - Connect to GitHub.com, GitLab.com and self-hosted GitLab instances.
 - Review pull requests, merge requests and commits with split or unified diffs, syntax highlighting, a file tree, search and expandable context.
 - Review rendered Markdown changes, comment on changed blocks and zoom or pan Mermaid diagrams.
+- Preview image changes, including Git LFS images, side by side with fit, actual size, zoom and pan. Switch SVG files between image and source views.
 - Refresh a review to check the remote revision. If it is unchanged, reuse the cached diff and keep your place.
 - Comment on code, reply to discussions, mention users and add GitLab attachments.
 - Submit reviews and manage requests, pipelines and GitHub Actions.
@@ -19,7 +20,7 @@ MiaoGit (喵叽) is a desktop app for reviewing GitLab and GitHub code locally.
 
 MiaoGit keeps two workspaces: Web tabs for the real GitLab/GitHub websites and Aggregated reviews for cross-site native review data, actions and notifications. Supported Changes/Files changed routes can open the shared local diff and return to the originating tab.
 
-On macOS, signing in to the GitHub tab is enough to use the same local diff workspace as GitLab: browse the file tree, search, expand context, compare rendered Markdown and mark files viewed. Select a line range to comment on GitHub. If GitHub cannot provide the full comparison, the tab stays on Files changed. Native review actions still use OAuth.
+On macOS, signing in to the GitHub tab is enough to use the same local diff workspace as GitLab: browse the file tree, search, expand context, compare rendered Markdown and mark files viewed. Select lines to write inline comments or add them to a review using the website login. If GitHub cannot provide the full comparison, the tab stays on Files changed. Full native review management still uses OAuth.
 
 ## Contributing
 

@@ -39,7 +39,6 @@ import {
   GitBranch,
   GitMerge,
   Italic,
-  ImageOff,
   Link2,
   List,
   ListFilter,
@@ -70,6 +69,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import { reviewClient } from "./client";
+import { ImageDiffPreview as BinaryDiffPreview, ImagePreviewToggle, imageDiffSides, isImageDiffFile, type ImageErrors } from "./ImageDiffPreview";
 import type {
   ReviewApprovalState,
   ReviewApprovalRuleInput,
@@ -261,6 +261,7 @@ export function ReviewPanel({
   webLayout?: {
     listVisible: boolean;
     localDiffVisible: boolean;
+    active?: boolean;
     listWidth: number;
   };
   onOverlayChange?: (open: boolean) => void;
@@ -2769,6 +2770,8 @@ export function ReviewPanel({
                   />
                 ) : tab === "changes" ? (
                   <Changes
+                    embedded={Boolean(webLayout)}
+                    active={webLayout?.active !== false}
                     onExit={webLayout ? onExitLocalDiff : undefined}
                     continuous={Boolean(webLayout)}
                     refreshEnabled={!webLayout || webLayout.localDiffVisible}
@@ -6170,9 +6173,11 @@ function Commits({
   );
 }
 
-export interface WebsiteDiffSession { historical:boolean; links: {old:string;new:string}|null; snapshot: import("./types").WebsiteSnapshot; open: (url: string) => void }
+export interface WebsiteDiffSession { historical:boolean; links: {old:string;new:string}|null; snapshot: import("./types").WebsiteSnapshot; open: (url: string) => void; drafts: Map<string, string>; requests: Map<string,{key:string;id:string}> }
 export function Changes({
   website,
+  embedded = false,
+  active = true,
   onExit,
   continuous = false,
   refreshEnabled,
@@ -6197,6 +6202,8 @@ export function Changes({
 }: {
   onExit?: () => void;
   website?: WebsiteDiffSession;
+  embedded?: boolean;
+  active?: boolean;
   continuous?: boolean;
   refreshEnabled: boolean;
   refreshing: boolean;
@@ -6242,10 +6249,10 @@ export function Changes({
   } | null>(null);
   const [findRequest, setFindRequest] = useState(0);
   useEffect(() => {
-    if (!findOpen) return;
+    if (!active || !findOpen) return;
     findInput.current?.focus();
     findInput.current?.select();
-  }, [findOpen, findRequest]);
+  }, [active, findOpen, findRequest]);
   const selectChangedFile = useCallback(
     (file: DiffFile) => {
       if (continuous) {
@@ -6308,6 +6315,9 @@ export function Changes({
     | "unviewed"
   >("all");
   const [fileContentCollapsed, setFileContentCollapsed] = useState(false);
+  const [renderedImage, setRenderedImage] = useState(true);
+  const [binaryErrors, setBinaryErrors] = useState<ImageErrors>({});
+  const [binaryRevision, setBinaryRevision] = useState(0);
   const [renderedMarkdown, setRenderedMarkdown] = useState(false);
   const [commentPosition, setCommentPosition] =
     useState<SplitDiffLineSelection | null>(null);
@@ -6360,7 +6370,8 @@ export function Changes({
     let active = true;
     setBinaryBlobs({});
     setBinaryError(null);
-    if (continuous || !selectedFile?.binary)
+    setBinaryErrors({});
+    if (continuous || !selectedFile || !(selectedFile.binary || (renderedImage && isImageDiffFile(selectedFile))))
       return () => {
         active = false;
       };
@@ -6393,12 +6404,15 @@ export function Changes({
       if (!active) return;
       const next: { old?: ReviewDiffBlob; new?: ReviewDiffBlob } = {};
       const errors: string[] = [];
-      for (const result of results) {
+      const perSide: ImageErrors = {};
+      const sides = imageDiffSides(selectedFile);
+      for (const [index,result] of results.entries()) {
         if (result.status === "fulfilled")
           next[result.value.side] = result.value;
-        else errors.push(formatError(result.reason));
+        else { const message=formatError(result.reason); errors.push(message); perSide[sides[index]]=message; }
       }
       setBinaryBlobs(next);
+      setBinaryErrors(perSide);
       if (!next.old && !next.new)
         setBinaryError(
           errors[0] ?? "This binary format has no safe local preview.",
@@ -6412,6 +6426,7 @@ export function Changes({
     detail.iid,
     detail.projectId,
     selectedFile,
+    continuous, renderedImage, binaryRevision,
     selection,
     diff?.refs,
   ]);
@@ -6512,6 +6527,7 @@ export function Changes({
     };
   }, [resizingFileBrowser]);
   useEffect(() => {
+    if (!active) return;
     const keyboard = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
       if (
@@ -6546,6 +6562,7 @@ export function Changes({
     window.addEventListener("keydown", keyboard, true);
     return () => window.removeEventListener("keydown", keyboard, true);
   }, [
+    active,
     expanded,
     findOpen,
     onExit,
@@ -6787,7 +6804,7 @@ export function Changes({
     ],
   );
   useEffect(() => {
-    if (!expanded) return;
+    if (!active || !expanded) return;
     const navigate = (event: KeyboardEvent) => {
       if (
         event.target instanceof Element &&
@@ -6806,20 +6823,20 @@ export function Changes({
     };
     window.addEventListener("keydown", navigate);
     return () => window.removeEventListener("keydown", navigate);
-  }, [expanded, navigateFile]);
+  }, [active, expanded, navigateFile]);
   if (!diff) return <Loading label="Computing the exact local diff…" />;
   return (
     <>
-      {expanded && !website && (
+      {expanded && !website && !embedded && (
         <div
           className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm"
           aria-hidden="true"
         />
       )}
       <div
-        className={`gitlab-local-workspace flex min-h-0 flex-col bg-card shadow-2xl ${website ? "absolute inset-0 overflow-hidden" : expanded ? "fixed inset-3 z-[60] overflow-hidden rounded-xl border" : "relative flex-1"}`}
-        role={website ? "region" : expanded ? "dialog" : undefined}
-        aria-modal={expanded && !website ? true : undefined}
+        className={`gitlab-local-workspace flex min-h-0 flex-col bg-card shadow-2xl ${website || embedded ? "absolute inset-0 overflow-hidden" : expanded ? "fixed inset-3 z-[60] overflow-hidden rounded-xl border" : "relative flex-1"}`}
+        role={website || embedded ? "region" : expanded ? "dialog" : undefined}
+        aria-modal={expanded && !website && !embedded ? true : undefined}
         aria-label={website ? "Local GitHub diff" : expanded ? "Expanded side-by-side diff" : undefined}
       >
         <div className="flex flex-wrap items-center gap-2 border-b bg-card px-3 py-2">
@@ -6905,7 +6922,7 @@ export function Changes({
             </select>
           )}
           <span className="ml-auto text-[10px] text-muted-foreground">
-            {website ? "Read-only" : diff.commentable
+            {website ? (website.historical ? "Historical comparison · comments disabled" : diff.commentable ? "Website session · comments enabled" : "Read-only") : diff.commentable
               ? diff.selection.mode === "commit"
                 ? "Selected commit · comments enabled"
                 : "Current MR version · comments enabled"
@@ -7294,7 +7311,7 @@ export function Changes({
               <div className="flex h-11 flex-shrink-0 items-center gap-3 border-b border-[color:var(--diff-border)] bg-[color:var(--diff-surface)] px-3">
                 <FileCode2 className="h-4 w-4 text-[color:var(--diff-muted)]" />
                 <span
-                  className="min-w-0 flex-1 truncate font-mono text-xs"
+                  className="min-w-0 flex-1 cursor-text select-text truncate font-mono text-xs"
                   title={selectedFile ? diffFileLabel(selectedFile) : undefined}
                 >
                   {selectedFile
@@ -7391,6 +7408,7 @@ export function Changes({
                       : "Mark viewed"}
                   </button>
                 )}
+                {selectedFile && isImageDiffFile(selectedFile) && !selectedFile.binary && <ImagePreviewToggle active={renderedImage} onToggle={() => setRenderedImage(v=>!v)} />}
                 {selectedFile &&
                   isMarkdownDiffFile(selectedFile) &&
                   !isUnchangedRename(selectedFile) && (
@@ -7411,13 +7429,13 @@ export function Changes({
                 ) && (
                   <div className="grid h-8 flex-shrink-0 grid-cols-2 border-b border-[color:var(--diff-border)] bg-[color:var(--diff-background)] font-mono text-[11px] text-[color:var(--diff-muted)]">
                     <div
-                      className="truncate border-r border-[color:var(--diff-border)] px-3 py-2"
+                      className="cursor-text select-text truncate border-r border-[color:var(--diff-border)] px-3 py-2"
                       title={selectedFile?.oldPath}
                     >
                       − {selectedFile?.oldPath ?? "Old file"}
                     </div>
                     <div
-                      className="truncate px-3 py-2"
+                      className="cursor-text select-text truncate px-3 py-2"
                       title={selectedFile?.newPath}
                     >
                       + {selectedFile?.newPath ?? "New file"}
@@ -7435,10 +7453,10 @@ export function Changes({
                   <div className="grid h-full place-items-center text-sm text-[color:var(--diff-muted)]">
                     No changed files.
                   </div>
-                ) : isUnchangedRename(selectedFile) ? (
+                ) : isUnchangedRename(selectedFile) && !(renderedImage && isImageDiffFile(selectedFile)) ? (
                   <RenameNotice file={selectedFile} />
-                ) : selectedFile.binary ? (
-                  <BinaryDiffPreview blobs={binaryBlobs} error={binaryError} />
+                ) : selectedFile.binary || (renderedImage && isImageDiffFile(selectedFile)) ? (
+                  <BinaryDiffPreview key={diffSnapshotKey(diff)+selectedFile.newPath+binaryRevision} blobs={binaryBlobs} error={binaryError} errors={binaryErrors} sides={imageDiffSides(selectedFile)} onRetry={()=>setBinaryRevision(v=>v+1)} />
                 ) : selectedFile.tooLarge ? (
                   <div className="p-6 text-sm">
                     This file exceeds the display limit and the exact local
@@ -7598,6 +7616,8 @@ function ContinuousDiffFile({
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
   const [viewedBusy, setViewedBusy] = useState(false);
+  const [renderedImage, setRenderedImage] = useState(true);
+  const [imageErrors, setImageErrors] = useState<ImageErrors>({});
   const [renderedMarkdown, setRenderedMarkdown] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [blobs, setBlobs] = useState<{
@@ -7640,7 +7660,7 @@ function ContinuousDiffFile({
   useEffect(() => {
     if (!visible || collapsed || file.tooLarge) return;
     if (
-      !file.binary &&
+      !file.binary && !(renderedImage && isImageDiffFile(file)) &&
       (file.patch != null || indexedPatch != null) &&
       context === DEFAULT_DIFF_CONTEXT_LINES &&
       revision === 0
@@ -7650,13 +7670,14 @@ function ContinuousDiffFile({
     setBusy(true);
     setError(null);
     const load = async () => {
-      if (file.binary) {
+      if (file.binary || (renderedImage && isImageDiffFile(file))) {
+        setBlobs({}); setImageErrors({});
         const sides = (["old", "new"] as const).filter((side) =>
           side === "old"
             ? file.changeKind !== "added"
             : file.changeKind !== "deleted",
         );
-        const values = await Promise.all(
+        const values = await Promise.allSettled(
           sides.map((side) => website ? reviewClient.websiteResource(website.snapshot, "image", {path: file.newPath, side}) :
             reviewClient.getReviewDiffFileBlob(
               detail.connectionId,
@@ -7669,8 +7690,12 @@ function ContinuousDiffFile({
             ),
           ),
         );
-        if (!stopped)
-          setBlobs(Object.fromEntries(values.map((blob) => [blob.side, blob])));
+        if (!stopped) {
+          const next: {old?:ReviewDiffBlob;new?:ReviewDiffBlob} = {};
+          const errors:ImageErrors = {};
+          values.forEach((result,index)=>{if(result.status==="fulfilled")next[result.value.side]=result.value;else errors[sides[index]]=formatError(result.reason);});
+          setBlobs(next);setImageErrors(errors);
+        }
       } else {
         const next = website ? await reviewClient.websiteResource(website.snapshot, "context", {path:file.newPath, lines:context, ignore:!!diff.selection.ignoreWhitespace}) : await reviewClient.getReviewDiffFilePatch(
           detail.connectionId,
@@ -7697,6 +7722,7 @@ function ContinuousDiffFile({
     };
   }, [
     visible,
+    renderedImage,
     collapsed,
     context,
     revision,
@@ -7729,11 +7755,11 @@ function ContinuousDiffFile({
   );
   const selectWebLine = (point: SplitDiffLinePoint, extend: boolean) => setPosition(current =>
     extend && current?.start.side === point.side ? {start: current.start, end: point} : {start:point,end:point});
-  const webEditor = website && position && <button className="secondary-button m-2 text-xs" onClick={async () => {
+  const webEditor = website && position && !website.historical && (diff.commentable ? <InlineCommentComposer website={website} detail={detail} diff={diff} file={file} selection={position} onPublished={onPublished} onCancel={() => setPosition(null)} /> : <button className="secondary-button m-2 text-xs" onClick={async () => {
     const [start,end] = orderedDiffSelection(position);
     try { website.open(await reviewClient.websiteResource(website.snapshot, "location", {path:file.newPath, side:start.side, start:diffPointCoordinate(start), end:diffPointCoordinate(end)})); }
     catch (reason) { setError(formatError(reason)); }
-  }}>Comment on GitHub</button>;
+  }}>Comment on GitHub</button>);
   return (
     <section
       ref={(element) => {
@@ -7748,13 +7774,20 @@ function ContinuousDiffFile({
     >
       <header className="sticky top-0 z-20 flex min-h-11 items-center gap-2 border-b border-[color:var(--diff-border)] bg-[color:var(--diff-surface)] px-3 py-2">
         <button
-          className="min-w-0 flex-1 truncate text-left font-mono text-xs"
-          title={diffFileLabel(file)}
+          className="flex h-6 w-5 shrink-0 select-none items-center justify-center rounded text-xs hover:bg-[color:var(--diff-hover)]"
+          aria-label={`${collapsed ? "Expand" : "Collapse"} diff for ${file.newPath}`}
+          title={`${collapsed ? "Expand" : "Collapse"} diff for ${file.newPath}`}
           aria-expanded={!collapsed}
           onClick={() => setCollapsed((value) => !value)}
         >
-          {collapsed ? "▸" : "▾"} {diffFileLabel(file)}
+          <span aria-hidden="true">{collapsed ? "▸" : "▾"}</span>
         </button>
+        <span
+          className="min-w-0 flex-1 cursor-text select-text truncate font-mono text-xs"
+          title={diffFileLabel(file)}
+        >
+          {diffFileLabel(file)}
+        </span>
         <FileChangeBadge file={file} />
         {!isUnchangedRename(file) && (
           <>
@@ -7790,6 +7823,7 @@ function ContinuousDiffFile({
         >
           {viewed ? "Viewed locally" : "Mark viewed"}
         </button>
+        {isImageDiffFile(file) && !file.binary && <ImagePreviewToggle active={renderedImage} onToggle={()=>{setRenderedImage(v=>!v);setVisible(true);setCollapsed(false);}} />}
         {isMarkdownDiffFile(file) && !isUnchangedRename(file) && (
           <RenderedMarkdownToggle
             active={renderedMarkdown}
@@ -7817,7 +7851,7 @@ function ContinuousDiffFile({
               </button>
             </div>
           )}
-          {isUnchangedRename(file) ? (
+          {isUnchangedRename(file) && !(renderedImage && isImageDiffFile(file)) ? (
             <RenameNotice file={file} />
           ) : !visible ? (
             <div className="h-48 p-4 text-xs text-[color:var(--diff-muted)]">
@@ -7825,15 +7859,15 @@ function ContinuousDiffFile({
             </div>
           ) : file.tooLarge ? (
             <p className="p-6 text-sm">This file exceeds the display limit.</p>
-          ) : file.binary ? (
+          ) : file.binary || (renderedImage && isImageDiffFile(file)) ? (
             <div className="h-80">
-              <BinaryDiffPreview blobs={blobs} error={error} />
+              <BinaryDiffPreview key={revision} blobs={blobs} error={error} errors={imageErrors} sides={imageDiffSides(file)} onRetry={()=>setRevision(v=>v+1)} />
             </div>
           ) : website && renderedMarkdown && isMarkdownDiffFile(file) ? (
             <MarkdownRenderedDiff cacheKey={JSON.stringify([website.snapshot,file.newPath])} oldPath={file.oldPath} newPath={file.newPath}
               loadDiff={() => reviewClient.websiteResource(website.snapshot, "markdown", {path:file.newPath})}
               loadImage={async (path,side) => (await reviewClient.websiteResource(website.snapshot, "image", {path,side})).dataUrl}
-              repoLinkBase={website.links} onOpenLink={website.open} commentable={!website.historical} selection={position} onSelectLine={website.historical ? undefined : selectWebLine} inlineEditor={webEditor} />
+              repoLinkBase={website.links} onOpenLink={website.open} commentable={!website.historical} selection={position} onSelectLine={website.historical ? undefined : selectWebLine} inlineThreads={diff.commentable ? threads : []} inlineEditor={webEditor} />
           ) : renderedMarkdown && isMarkdownDiffFile(file) ? (
             <MergeRequestMarkdownDiff
               detail={detail}
@@ -7874,6 +7908,10 @@ function ContinuousDiffFile({
               patch={patch}
               findQuery={findQuery}
               findMatch={findMatch}
+              onSelectLine={website && !website.historical ? selectWebLine : undefined}
+              inlineEditor={webEditor}
+              inlineThreads={website && diff.commentable ? threads : []}
+              selection={position}
             />
           ) : (
             <ReviewSplitDiff
@@ -7902,7 +7940,7 @@ function ContinuousDiffFile({
                 )
               }
               inlineEditor={
-                diff.commentable && position ? (
+                website ? webEditor : diff.commentable && position ? (
                   <InlineCommentComposer
                     detail={detail}
                     diff={diff}
@@ -8014,75 +8052,6 @@ function MergeRequestMarkdownDiff({
       inlineThreads={inlineThreads}
     />
   );
-}
-
-export function BinaryDiffPreview({
-  blobs,
-  error,
-}: {
-  blobs: { old?: ReviewDiffBlob; new?: ReviewDiffBlob };
-  error: string | null;
-}) {
-  const visible = [blobs.old, blobs.new].filter(
-    (blob): blob is ReviewDiffBlob => blob != null,
-  );
-  if (visible.length === 0 && !error) {
-    return <Loading label="Loading exact local image…" />;
-  }
-  if (visible.length === 0) {
-    return (
-      <div className="grid h-full place-items-center p-6 text-center text-sm text-[color:var(--diff-muted)]">
-        <div>
-          <ImageOff className="mx-auto mb-3 h-8 w-8" />
-          {error ?? "This binary format has no safe local preview."}
-        </div>
-      </div>
-    );
-  }
-  return (
-    <div
-      className={`grid h-full min-h-0 ${visible.length === 2 ? "grid-cols-2" : "grid-cols-1"}`}
-    >
-      {visible.map((blob, index) => (
-        <figure
-          key={`${blob.side}:${blob.path}`}
-          className={`flex min-h-0 min-w-0 flex-col ${index > 0 ? "border-l border-[color:var(--diff-border)]" : ""}`}
-        >
-          <figcaption className="flex h-9 flex-shrink-0 items-center gap-2 border-b border-[color:var(--diff-border)] px-3 text-[11px] text-[color:var(--diff-muted)]">
-            <span className="font-medium capitalize text-[color:var(--diff-code)]">
-              {blob.side}
-            </span>
-            <span className="min-w-0 flex-1 truncate" title={blob.path}>
-              {blob.path}
-            </span>
-            <span>{formatBinaryBytes(blob.size)}</span>
-          </figcaption>
-          <div
-            className="grid min-h-0 flex-1 place-items-center overflow-auto p-4"
-            style={{
-              backgroundColor: "var(--diff-background)",
-              backgroundImage:
-                "linear-gradient(45deg,var(--diff-surface) 25%,transparent 25%),linear-gradient(-45deg,var(--diff-surface) 25%,transparent 25%),linear-gradient(45deg,transparent 75%,var(--diff-surface) 75%),linear-gradient(-45deg,transparent 75%,var(--diff-surface) 75%)",
-              backgroundPosition: "0 0,0 8px,8px -8px,-8px 0",
-              backgroundSize: "16px 16px",
-            }}
-          >
-            <img
-              src={blob.dataUrl}
-              alt={`${blob.side} version of ${blob.path}`}
-              className="max-h-full max-w-full object-contain shadow-2xl"
-            />
-          </div>
-        </figure>
-      ))}
-    </div>
-  );
-}
-
-function formatBinaryBytes(size: number) {
-  if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KiB`;
-  return `${(size / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
 function Discussions({
@@ -8601,10 +8570,18 @@ export function UnifiedDiff({
   patch,
   findQuery = "",
   findMatch,
+  onSelectLine,
+  selection,
+  inlineEditor,
+  inlineThreads,
 }: {
   patch: string;
   findQuery?: string;
   findMatch?: ReviewDiffFindMatch | null;
+  onSelectLine?: (point: SplitDiffLinePoint, extend: boolean) => void;
+  selection?: SplitDiffLineSelection | null;
+  inlineEditor?: ReactNode;
+  inlineThreads?: SplitDiffInlineThread[];
 }) {
   const rows = useMemo(() => parseUnifiedDiff(patch), [patch]);
   const root = useRef<HTMLDivElement>(null);
@@ -8638,6 +8615,7 @@ export function UnifiedDiff({
           return [
             <UnifiedLine
               key={`${row.key}:old`}
+              onSelectLine={onSelectLine} selection={selection} inlineEditor={inlineEditor} inlineThreads={inlineThreads}
               prefix="−"
               line={row.oldLine}
               text={row.oldText}
@@ -8647,6 +8625,7 @@ export function UnifiedDiff({
             />,
             <UnifiedLine
               key={`${row.key}:new`}
+              onSelectLine={onSelectLine} selection={selection} inlineEditor={inlineEditor} inlineThreads={inlineThreads}
               prefix="+"
               line={row.newLine}
               text={row.newText}
@@ -8659,6 +8638,7 @@ export function UnifiedDiff({
           return [
             <UnifiedLine
               key={row.key}
+              onSelectLine={onSelectLine} selection={selection} inlineEditor={inlineEditor} inlineThreads={inlineThreads}
               prefix="−"
               line={row.oldLine}
               text={row.oldText}
@@ -8671,6 +8651,7 @@ export function UnifiedDiff({
           return [
             <UnifiedLine
               key={row.key}
+              onSelectLine={onSelectLine} selection={selection} inlineEditor={inlineEditor} inlineThreads={inlineThreads}
               prefix="+"
               line={row.newLine}
               text={row.newText}
@@ -8682,6 +8663,7 @@ export function UnifiedDiff({
         return [
           <UnifiedLine
             key={row.key}
+            onSelectLine={onSelectLine} selection={selection} inlineEditor={inlineEditor} inlineThreads={inlineThreads}
             prefix=" "
             line={row.newLine ?? row.oldLine}
             text={row.newText || row.oldText}
@@ -8702,6 +8684,10 @@ function UnifiedLine({
   kind,
   findQuery,
   activeFindStart,
+  onSelectLine,
+  selection,
+  inlineEditor,
+  inlineThreads = [],
 }: {
   prefix: string;
   line: number | null;
@@ -8709,7 +8695,14 @@ function UnifiedLine({
   kind: "added" | "removed" | "context";
   findQuery: string;
   activeFindStart: number | null;
+  onSelectLine?: (point: SplitDiffLinePoint, extend: boolean) => void;
+  selection?: SplitDiffLineSelection | null;
+  inlineEditor?: ReactNode;
+  inlineThreads?: SplitDiffInlineThread[];
 }) {
+  const side = kind === "removed" ? "old" : "new";
+  const point: SplitDiffLinePoint = side === "old" ? {side,oldLine:line ?? undefined} : {side,newLine:line ?? undefined};
+  const selected = selection?.end.side === side && diffPointCoordinate(selection.end) === line;
   const colors =
     kind === "added"
       ? "bg-[color:var(--diff-added-line)] text-[color:var(--diff-added-code)]"
@@ -8717,12 +8710,13 @@ function UnifiedLine({
         ? "bg-[color:var(--diff-removed-bg)] text-[color:var(--diff-removed-code)]"
         : "text-[color:var(--diff-code)]";
   return (
+    <>
     <div
       className={`grid min-w-max grid-cols-[3rem_1.25rem_minmax(40rem,1fr)] leading-6 ${colors}`}
     >
-      <span className="select-none border-r border-[color:var(--diff-border)] px-2 text-right text-[color:var(--diff-gutter)]">
+      {onSelectLine && line ? <button className={`select-none border-r border-[color:var(--diff-border)] px-2 text-right ${selected ? "bg-[color:var(--diff-selected-background)]" : "text-[color:var(--diff-gutter)]"}`} aria-label={`Comment on ${side} line ${line}`} onClick={event => onSelectLine(point,event.shiftKey)}>{line}</button> : <span className="select-none border-r border-[color:var(--diff-border)] px-2 text-right text-[color:var(--diff-gutter)]">
         {line ?? ""}
-      </span>
+      </span>}
       <span className="select-none text-center">{prefix}</span>
       <code
         className="whitespace-pre pr-4"
@@ -8736,6 +8730,9 @@ function UnifiedLine({
         />
       </code>
     </div>
+    {inlineThreads.filter(thread=>thread.side===side&&thread.line===line).map(thread=><div key={thread.key} className="max-h-96 overflow-auto font-sans">{thread.content}</div>)}
+    {selected && inlineEditor && <div className="h-80 font-sans">{inlineEditor}</div>}
+    </>
   );
 }
 
@@ -8856,6 +8853,7 @@ function InlineCommentComposer({
   selection,
   onPublished,
   onCancel,
+  website,
 }: {
   detail: ReviewRequest;
   diff: DiffSnapshot;
@@ -8863,8 +8861,17 @@ function InlineCommentComposer({
   selection: SplitDiffLineSelection;
   onPublished: (discussion: ReviewThread) => void;
   onCancel?: () => void;
+  website?: WebsiteDiffSession;
 }) {
-  const [body, setBody] = useState("");
+  const draftKey = JSON.stringify([detail.connectionId, detail.projectId, detail.iid, file.newPath]);
+  const [body, setBody] = useState(() => website?.drafts.get(draftKey) ?? "");
+  const request = useRef({ key:"", id:"" });
+  useEffect(() => {
+    if (website) {
+      if (body) website.drafts.set(draftKey, body);
+      else website.drafts.delete(draftKey);
+    }
+  }, [body, draftKey, website?.drafts]);
   const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -8909,7 +8916,10 @@ function InlineCommentComposer({
     try {
       setBusy(true);
       setError(null);
-      const discussion = await reviewClient.createReviewComment({
+      const key = JSON.stringify([body,draft,rangeStart,rangeEnd,website?.snapshot.version]);
+      if (request.current.key !== key) request.current = website?.requests.get(draftKey)?.key === key ? website.requests.get(draftKey)! : {key,id:crypto.randomUUID()};
+      website?.requests.set(draftKey,request.current);
+      const discussion = website ? await reviewClient.websiteResource(website.snapshot, "comment", {input:{path:file.newPath,side:rangeStart.side,start:diffPointCoordinate(rangeStart),end:diffPointCoordinate(rangeEnd),body,draft,requestId:request.current.id}}) : await reviewClient.createReviewComment({
         connectionId: detail.connectionId,
         projectId: detail.projectId,
         mergeRequestIid: detail.iid,
@@ -8927,6 +8937,7 @@ function InlineCommentComposer({
         },
       });
       onPublished(discussion);
+      website?.requests.delete(draftKey);
       setBody("");
       onCancel?.();
     } catch (reason) {
@@ -8996,7 +9007,7 @@ function InlineCommentComposer({
         >
           <Link2 className="h-3.5 w-3.5" />
         </MarkdownButton>
-        {detail.capabilities?.attachments !== false && (
+        {!website && detail.capabilities?.attachments !== false && (
           <MarkdownButton
             label="Attach a file"
             disabled={preview || busy}
@@ -9052,6 +9063,7 @@ function InlineCommentComposer({
             <ReviewCommentTextarea
               connectionId={detail.connectionId}
               projectId={detail.projectId}
+              suggestionsEnabled={!website}
               ref={textarea}
               autoFocus
               className="scrollbar-thin min-h-0 w-full flex-1 resize-none rounded-md border border-[color:var(--diff-border)] bg-[color:var(--diff-background)] px-3 py-2 text-xs leading-5 text-[color:var(--diff-code)] outline-none placeholder:text-[color:var(--diff-gutter)] focus:border-[color:var(--diff-focus)] focus:ring-1 focus:ring-[color:var(--diff-focus)]"
@@ -9124,6 +9136,11 @@ function InlineCommentComposer({
           )}
           Add comment now
         </button>
+        {website && <button className="secondary-button h-8 text-xs" disabled={busy} onClick={async () => {
+          try {
+            website.open(await reviewClient.websiteResource(website.snapshot,"location",{path:file.newPath,side:rangeStart.side,start:diffPointCoordinate(rangeStart),end:diffPointCoordinate(rangeEnd)}));
+          } catch (reason) { setError(formatError(reason)); }
+        }}>View on GitHub</button>}
       </div>
     </div>
   );

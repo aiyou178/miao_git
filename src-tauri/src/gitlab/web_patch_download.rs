@@ -31,23 +31,7 @@ impl State {
         else {
             return false;
         };
-        url.scheme() == "https"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.port().is_none()
-            && match url.host_str() {
-                Some("github.com") => url.path() == self.route,
-                Some("patch-diff.githubusercontent.com") => {
-                    url.path().strip_prefix("/raw") == Some(&self.route)
-                }
-                Some("raw.githubusercontent.com") => {
-                    self.route.split_once("/raw/").is_some_and(|(repo, tail)| {
-                        url.path() == format!("{repo}/{tail}")
-                            || url.path() == format!("{repo}/refs/heads/{tail}")
-                    })
-                }
-                _ => false,
-            }
+        crate::review::web_sources::allows_download(&self.route, &url)
     }
     fn finish(&self, ok: bool) {
         if let Some(done) = self.done.borrow_mut().take() {
@@ -120,6 +104,24 @@ pub(super) async fn bytes(
     route: String,
     expected: String,
 ) -> Option<Vec<u8>> {
+    let url = format!("https://github.com{route}");
+    download(panel, route, expected, url).await
+}
+pub(super) async fn media(
+    panel: &tauri::Webview,
+    route: String,
+    expected: String,
+) -> Option<Vec<u8>> {
+    let (repo, tail) = route.split_once("/raw/")?;
+    let url = format!("https://media.githubusercontent.com/media{repo}/{tail}");
+    download(panel, route, expected, url).await
+}
+async fn download(
+    panel: &tauri::Webview,
+    route: String,
+    expected: String,
+    initial_url: String,
+) -> Option<Vec<u8>> {
     let dir = tempfile::Builder::new()
         .prefix("miaogit-diff-")
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
@@ -140,9 +142,7 @@ pub(super) async fn bytes(
             if current.absoluteString().map(|s| s.to_string()).as_deref() != Some(&expected) {
                 return;
             }
-            let Some(url) =
-                NSURL::URLWithString(&NSString::from_str(&format!("https://github.com{route}")))
-            else {
+            let Some(url) = NSURL::URLWithString(&NSString::from_str(&initial_url)) else {
                 return;
             };
             let request = NSMutableURLRequest::requestWithURL(&url);

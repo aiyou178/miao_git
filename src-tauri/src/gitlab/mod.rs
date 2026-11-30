@@ -1101,10 +1101,30 @@ impl GitLabService {
                     }
                 }
             }
-            self.web_panel_active_pages.lock().remove(id);
+            // A hidden child must not remain the native keyboard target.
+            // Stale cleanup for an inactive tab must not disturb a newer one.
+            let return_to_native = {
+                let mut active = self.web_panel_active_pages.lock();
+                if page_id.is_none()
+                    || active
+                        .get(id)
+                        .is_some_and(|page| Some(page.as_str()) == page_id)
+                {
+                    active.remove(id).is_some() && active.is_empty()
+                } else {
+                    false
+                }
+            };
+            if return_to_native {
+                if let Some(main) = app.get_webview("main") {
+                    main.set_focus()
+                        .map_err(|error| AppError::Runtime(error.to_string()))?;
+                }
+            }
             return Ok(());
         }
         let active_pages = self.web_panel_active_pages.lock().clone();
+        let return_to_native = !active_pages.is_empty();
         for (connection_id, page_id) in active_pages {
             if let Some(webview) = app.get_webview(&web_panel_label(&connection_id, &page_id)) {
                 self.persist_web_panel_url(&connection_id, &page_id, &webview);
@@ -1121,6 +1141,12 @@ impl GitLabService {
             }
         }
         self.web_panel_active_pages.lock().clear();
+        if return_to_native {
+            if let Some(main) = app.get_webview("main") {
+                main.set_focus()
+                    .map_err(|error| AppError::Runtime(error.to_string()))?;
+            }
+        }
         Ok(())
     }
 
@@ -2779,19 +2805,41 @@ impl GitLabService {
             &refs.head_sha
         };
         let object = format!("{sha}:{path}");
-        let output = self
+        let mut output = self
             .git_output(&cache, &connection, ["show", object.as_str()])
             .await?;
-        let media_type = supported_image_media_type(&output).ok_or_else(|| {
-            AppError::InvalidInput("Binary diff preview supports PNG, JPEG, GIF, and WebP".into())
-        })?;
-        Ok(ReviewDiffBlob {
-            side: side.into(),
-            path: path.into(),
-            media_type: media_type.into(),
-            size: output.len() as u64,
-            data_url: format!("data:{media_type};base64,{}", STANDARD.encode(output)),
-        })
+        if let Some(pointer) = crate::review::image::LfsPointer::parse(&output)? {
+            output = self
+                .lfs_image(&connection.id, &project_id.to_string(), sha, path, &pointer)
+                .await?;
+        }
+        crate::review::image::preview(&output, path, side)
+    }
+
+    pub(crate) async fn lfs_image(
+        &self,
+        id: &str,
+        project: &str,
+        sha: &str,
+        path: &str,
+        pointer: &crate::review::image::LfsPointer,
+    ) -> AppResult<Vec<u8>> {
+        let project = project
+            .parse::<i64>()
+            .map_err(|_| AppError::InvalidInput("Invalid GitLab project".into()))?;
+        validate_sha(sha)?;
+        validate_diff_path(path)?;
+        let connection = self.db.gitlab_connection_get(id)?;
+        let encoded: String = url::form_urlencoded::byte_serialize(path.as_bytes()).collect();
+        let response = self
+            .artifact_response(
+                &connection,
+                &format!("projects/{project}/repository/files/{encoded}/raw?ref={sha}&lfs=true"),
+            )
+            .await?;
+        let bytes = crate::review::image::read_body(response, pointer.size as usize).await?;
+        pointer.verify(&bytes)?;
+        Ok(bytes)
     }
 
     async fn diff_merge_request(
@@ -7563,20 +7611,6 @@ fn validate_diff_context_lines(value: Option<u32>) -> AppResult<u32> {
     }
 }
 
-fn supported_image_media_type(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
-}
-
 fn validate_remote_id(value: &str) -> AppResult<()> {
     if value.is_empty()
         || value.len() > 256
@@ -7662,6 +7696,9 @@ fn prepare_comment_position(position: &mut Value, current: Option<&DiffRefs>) ->
     for path in [string("old_path")?, string("new_path")?] {
         validate_diff_path(path)?;
     }
+    // Older anchor payloads encoded the absent side as null. GitLab expects
+    // that coordinate to be omitted for additions/deletions, including ranges.
+    omit_null_position_lines(position.as_object_mut().expect("validated text position"));
     let old_line = positive_position_line(position, "old_line")?;
     let new_line = positive_position_line(position, "new_line")?;
     if old_line.is_none() && new_line.is_none() {
@@ -7693,6 +7730,7 @@ fn prepare_comment_position(position: &mut Value, current: Option<&DiffRefs>) ->
                         "GitLab comment line_range is missing {boundary}"
                     ))
                 })?;
+            omit_null_position_lines(value);
             let side = value.get("type").and_then(Value::as_str).ok_or_else(|| {
                 AppError::InvalidInput(format!(
                     "GitLab comment line_range {boundary} is missing type"
@@ -7720,6 +7758,14 @@ fn prepare_comment_position(position: &mut Value, current: Option<&DiffRefs>) ->
         }
     }
     Ok(())
+}
+
+fn omit_null_position_lines(position: &mut serde_json::Map<String, Value>) {
+    for name in ["old_line", "new_line"] {
+        if position.get(name).is_some_and(Value::is_null) {
+            position.remove(name);
+        }
+    }
 }
 
 fn positive_position_line(position: &Value, name: &str) -> AppResult<Option<i64>> {

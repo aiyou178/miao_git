@@ -1,6 +1,7 @@
-import { forwardRef, useEffect, useLayoutEffect, useId, useRef, useState, type TextareaHTMLAttributes } from "react";
+import { forwardRef, useCallback, useEffect, useLayoutEffect, useId, useRef, useState, type TextareaHTMLAttributes } from "react";
 import { createPortal } from "react-dom";
 import { reviewClient } from "./client";
+import { useCommentInputFocus } from "./useCommentInputFocus";
 
 type Suggestion = { iid: string; title: string; reference: string };
 type Props = Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "onChange"> & {
@@ -8,12 +9,19 @@ type Props = Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "onChan
   projectId: string;
   value: string;
   onValueChange: (value: string) => void;
+  suggestionsEnabled?: boolean;
 };
 
 export const ReviewCommentTextarea = forwardRef<HTMLTextAreaElement, Props>(function ReviewCommentTextarea(
-  { connectionId, projectId, value, onValueChange, onKeyDown, onSelect, onBlur, onFocus, onCompositionStart, onCompositionEnd, ...props }, forwardedRef,
+  { connectionId, projectId, value, onValueChange, suggestionsEnabled = true, onKeyDown, onSelect, onBlur, onFocus, onCompositionStart, onCompositionEnd, ...props }, forwardedRef,
 ) {
   const input = useRef<HTMLTextAreaElement | null>(null);
+  useCommentInputFocus(input);
+  const setInput = useCallback((element: HTMLTextAreaElement | null) => {
+    input.current = element;
+    if (typeof forwardedRef === "function") forwardedRef(element);
+    else if (forwardedRef) forwardedRef.current = element;
+  }, [forwardedRef]);
   const pendingCaret = useRef<number | null>(null);
   const composing = useRef(false);
   const [isComposing, setIsComposing] = useState(false);
@@ -27,7 +35,7 @@ export const ReviewCommentTextarea = forwardRef<HTMLTextAreaElement, Props>(func
   const [selected, setSelected] = useState(0);
   const [position, setPosition] = useState({ left: 0, top: 0, width: 300 });
   const prefix = value.slice(0, caret);
-  const match = focused && !isComposing ? prefix.match(/(?:^|[\s(\[])([@~#!])([^\s@~#!]{0,80})$/) : null;
+  const match = suggestionsEnabled && focused && !isComposing ? prefix.match(/(?:^|[\s(\[])([@~#!])([^\s@~#!]{0,80})$/) : null;
   const marker = match?.[1];
   const query = match?.[2] ?? "";
   const key = marker ? `${connectionId}:${projectId}:${caret}:${prefix}` : "";
@@ -98,7 +106,7 @@ export const ReviewCommentTextarea = forwardRef<HTMLTextAreaElement, Props>(func
 
   };
   return <>
-    <textarea {...props} value={value} ref={element => { input.current = element; if (typeof forwardedRef === "function") forwardedRef(element); else if (forwardedRef) forwardedRef.current = element; }}
+    <textarea {...props} value={value} ref={setInput}
       aria-autocomplete="list" aria-controls={open ? id : undefined} aria-expanded={open}
       aria-activedescendant={open && items[selected] ? `${id}-${selected}` : undefined}
       onFocus={event => { setFocused(true); setCaret(event.currentTarget.selectionStart); onFocus?.(event); }}

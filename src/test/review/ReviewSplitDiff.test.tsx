@@ -1,9 +1,15 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
 
 import { ReviewSplitDiff, parseUnifiedDiff } from "../../features/review/ReviewSplitDiff";
+import { ReviewCommentTextarea } from "../../features/review/ReviewCommentTextarea";
+
+function DraftEditor() {
+  const [body, setBody] = useState("");
+  return <ReviewCommentTextarea connectionId="site" projectId="42" value={body} onValueChange={setBody} aria-label="Inline comment" />;
+}
 
 describe("ReviewSplitDiff", () => {
   it("highlights every visible match and distinguishes the active occurrence", () => {
@@ -255,6 +261,96 @@ describe("ReviewSplitDiff", () => {
 
     const editor = screen.getByText("Inline editor").parentElement;
     expect(editor).toHaveStyle({ top: "48px", height: "252px" });
+  });
+
+  it("keeps the draft, caret and focus when scrolling past the comment anchor", async () => {
+    const patch = "@@ -1,2000 +1,2000 @@\n" + Array.from({ length: 2000 }, (_, index) => ` line ${index + 1}`).join("\n");
+    render(<ReviewSplitDiff path="large.txt" patch={patch}
+      selection={{ start: { side: "new", newLine: 1 }, end: { side: "new", newLine: 1 } }}
+      inlineEditor={<DraftEditor />} onSelectLine={() => undefined} />);
+    const input = screen.getByRole("textbox", { name: "Inline comment" }) as HTMLTextAreaElement;
+    await userEvent.type(input, "Keep this draft");
+    input.setSelectionRange(5, 9);
+    const viewport = screen.getByTestId("gitlab-split-diff-viewport");
+    fireEvent.scroll(viewport, { target: { scrollTop: 24000 } });
+    expect(screen.getByRole("textbox", { name: "Inline comment" })).toBe(input);
+    expect(input).toHaveFocus();
+    expect(input).toHaveValue("Keep this draft");
+    expect([input.selectionStart, input.selectionEnd]).toEqual([5, 9]);
+    expect(screen.queryByRole("button", { name: "Comment on new line 1" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Comment on new line 1000" })).toBeInTheDocument();
+    fireEvent.scroll(viewport, { target: { scrollTop: 0 } });
+    await userEvent.keyboard("the");
+    expect(input).toHaveValue("Keep the draft");
+  });
+
+  it("keeps a composing editor mounted when the shared diff leaves the viewport", async () => {
+    let notify: IntersectionObserverCallback | undefined;
+    const OriginalObserver = globalThis.IntersectionObserver;
+    globalThis.IntersectionObserver = class {
+      readonly root = null;
+      readonly rootMargin = "";
+      readonly thresholds = [];
+      constructor(callback: IntersectionObserverCallback) { notify = callback; }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      takeRecords() { return []; }
+    } as unknown as typeof IntersectionObserver;
+    try {
+      const patch = "@@ -1,2000 +1,2000 @@\n" + Array.from({ length: 2000 }, (_, index) => ` line ${index + 1}`).join("\n");
+      function SharedScroll() {
+        const root = useRef<HTMLDivElement>(null);
+        return <div ref={root}><ReviewSplitDiff path="large.txt" patch={patch} scrollRoot={root}
+          selection={{ start: { side: "new", newLine: 1 }, end: { side: "new", newLine: 1 } }}
+          inlineEditor={<DraftEditor />} onSelectLine={() => undefined} /></div>;
+      }
+      const view = render(<SharedScroll />);
+      act(() => notify?.([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver));
+      const input = screen.getByRole("textbox", { name: "Inline comment" }) as HTMLTextAreaElement;
+      await userEvent.click(input);
+      fireEvent.compositionStart(input);
+      fireEvent.change(input, { target: { value: "正在输入", selectionStart: 4, selectionEnd: 4 } });
+      act(() => notify?.([{ isIntersecting: false } as IntersectionObserverEntry], {} as IntersectionObserver));
+      view.rerender(<SharedScroll />);
+      expect(screen.getByRole("textbox", { name: "Inline comment" })).toBe(input);
+      expect(input).toHaveFocus();
+      expect(input).toHaveValue("正在输入");
+      expect([input.selectionStart, input.selectionEnd]).toEqual([4, 4]);
+      expect(screen.queryByRole("button", { name: "Comment on new line 1" })).not.toBeInTheDocument();
+      fireEvent.compositionEnd(input);
+      act(() => notify?.([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver));
+      expect(screen.getByRole("textbox", { name: "Inline comment" })).toBe(input);
+      expect(input).toHaveFocus();
+      expect(screen.getByRole("button", { name: "Comment on new line 1" })).toBeInTheDocument();
+    } finally { globalThis.IntersectionObserver = OriginalObserver; }
+  });
+
+  it("keeps the editor in place when a background discussion moves across its anchor", async () => {
+    const props = {
+      path: "example.txt",
+      patch: "@@ -1,5 +1,5 @@\n one\n two\n three\n four\n five",
+      selection: { start: { side: "new" as const, newLine: 3 }, end: { side: "new" as const, newLine: 3 } },
+      inlineEditor: <DraftEditor />,
+    };
+    const threads = (line: number) => [{ key: "discussion", side: "new" as const, line, content: <div>Loaded discussion</div> }];
+    const view = render(<ReviewSplitDiff {...props} inlineThreads={threads(5)} />);
+    const input = screen.getByRole("textbox", { name: "Inline comment" }) as HTMLTextAreaElement;
+    await userEvent.type(input, "Keep this draft");
+    input.setSelectionRange(5, 9, "backward");
+    const editorHost = input.closest(".absolute")!;
+    const moved = vi.spyOn(editorHost.parentNode!, "appendChild");
+    const inserted = vi.spyOn(editorHost.parentNode!, "insertBefore");
+    try {
+      view.rerender(<ReviewSplitDiff {...props} inlineThreads={threads(1)} />);
+      expect(screen.getByRole("textbox", { name: "Inline comment" })).toBe(input);
+      expect(input).toHaveFocus();
+      expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([5, 9, "backward"]);
+      expect(moved.mock.calls.every(([node]) => node !== editorHost)).toBe(true);
+      expect(inserted.mock.calls.every(([node]) => node !== editorHost)).toBe(true);
+      await userEvent.keyboard("the");
+      expect(input).toHaveValue("Keep the draft");
+    } finally { moved.mockRestore(); inserted.mockRestore(); }
   });
 
   it("keeps existing discussion threads anchored below their diff row", () => {

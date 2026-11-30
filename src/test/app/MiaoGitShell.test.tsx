@@ -1,11 +1,13 @@
 import { githubRequest } from "../fixtures/github";
 import type { WebsiteReview } from "../../features/review/types";
-import { useEffect } from "react";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useEffect, useState } from "react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { FakeReviewClient } from "../support/fakeReviewClient";
 import type { Connection } from "../../features/review/types";
 import { MiaoGitShell } from "../../app/MiaoGitShell";
+import { restoreTabs } from "../../app/browserTabs";
 
 const connection: Connection = {
   id: "site",
@@ -23,22 +25,173 @@ const connection: Connection = {
 vi.mock("../../features/review/ReviewPanel", async importOriginal => ({
   ...await importOriginal<typeof import("../../features/review/ReviewPanel")>(),
   ReviewPanel: ({
-    onConnectionChange,
+    onConnectionChange, routeRequest,
   }: {
-    onConnectionChange: (
+    onConnectionChange?: (
       connection: Connection,
       all: Connection[],
     ) => void;
+    routeRequest?: { pageId: string };
   }) => {
+    const [draft, setDraft] = useState("");
     useEffect(
-      () => onConnectionChange(connection, [connection]),
+      () => onConnectionChange?.(connection, [connection]),
       [onConnectionChange],
     );
+    if (routeRequest) return <section aria-label={`Native diff for ${routeRequest.pageId}`}><input aria-label="Native draft" value={draft} onChange={event => setDraft(event.target.value)} /></section>;
     return <div>Native reviews</div>;
   },
 }));
 
+function storedPages() {
+  localStorage.setItem("miaogit.web-pages", JSON.stringify({ site: {
+    pages: [{ id: "main", title: "GitLab" }, { id: "github", title: "GitHub", initialUrl: "https://github.com/" }, { id: "work", title: "Work" }],
+    activePageId: "main",
+  } }));
+}
+
 describe("MiaoGit shell", () => {
+  it("keeps compact tabs clickable and handles numbered shortcuts from native UI and websites", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const show = vi.spyOn(client, "showReviewWebPanel");
+    const navigate = vi.spyOn(client, "navigateReviewWebPanel");
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    storedPages();
+    try {
+      render(<MiaoGitShell />);
+      await waitFor(() => expect(show).toHaveBeenCalled());
+      const rail = screen.getByRole("navigation", { name: "Workspaces" });
+      expect(within(rail).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.queryByRole("complementary", { name: "Website tabs" })).not.toBeInTheDocument();
+      await userEvent.click(within(rail).getByRole("tab", { name: "Work" }));
+      expect(within(rail).getByRole("tab", { name: "Work" })).toHaveAttribute("aria-selected", "true");
+      fireEvent.keyDown(screen.getByLabelText("Website address"), { key: "2", metaKey: true });
+      expect(within(rail).getByRole("tab", { name: "GitHub" })).toHaveAttribute("aria-selected", "true");
+      act(() => client.webTabShortcutListeners.forEach(report => report(1)));
+      expect(within(rail).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
+      act(() => client.gitlabWebPageShortcutListeners.forEach(report => report({ connectionId: "site", sourcePageId: "main", shortcutNumber: 3 })));
+      expect(within(rail).getByRole("tab", { name: "Work" })).toHaveAttribute("aria-selected", "true");
+      fireEvent.keyDown(window, { key: "1", metaKey: true, altKey: true });
+      fireEvent.keyDown(window, { key: "1", metaKey: true, shiftKey: true });
+      fireEvent.keyDown(window, { key: "1", metaKey: true, repeat: true });
+      act(() => client.webTabShortcutListeners.forEach(report => report(9)));
+      expect(within(rail).getByRole("tab", { name: "Work" })).toHaveAttribute("aria-selected", "true");
+      fireEvent.keyDown(window, { key: "1", ctrlKey: true });
+      expect(within(rail).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
+      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
+      expect(within(rail).queryByRole("tab")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Rename GitHub" })).toBeVisible();
+      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
+      expect(within(rail).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
+      expect(navigate).not.toHaveBeenCalled();
+    } finally {
+      rect.mockRestore();
+      localStorage.removeItem("miaogit.web-pages");
+    }
+  });
+
+  it("retains the native diff and its draft while switching website tabs with the panel open or collapsed", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const show = vi.spyOn(client, "showReviewWebPanel");
+    const hide = vi.spyOn(client, "hideReviewWebPanel");
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    storedPages();
+    try {
+      render(<MiaoGitShell />);
+      await waitFor(() => expect(show).toHaveBeenCalled());
+      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
+      act(() => client.gitlabLocalDiffListeners.forEach(report => report({ requestId: "native-main", connectionId: "site", pageId: "main", url: connection.baseUrl + "/team/repo/-/merge_requests/4/diffs" })));
+      const editor = await screen.findByRole("textbox", { name: "Native draft" });
+      await userEvent.type(editor, "Preserve my review");
+      await waitFor(() => expect(hide).toHaveBeenCalledWith("site", "main"));
+      expect(screen.getByRole("complementary", { name: "Website tabs" })).toBeVisible();
+      fireEvent.keyDown(editor, { key: "2", metaKey: true });
+      expect(screen.queryByRole("textbox", { name: "Native draft" })).not.toBeInTheDocument();
+      act(() => client.webTabShortcutListeners.forEach(report => report(1)));
+      expect(screen.getByRole("textbox", { name: "Native draft" })).toBe(editor);
+      expect(editor).toHaveValue("Preserve my review");
+      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
+      const rail = screen.getByRole("navigation", { name: "Workspaces" });
+      expect(within(rail).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
+      await userEvent.click(within(rail).getByRole("tab", { name: "Work" }));
+      await userEvent.click(within(rail).getByRole("tab", { name: "GitLab" }));
+      expect(screen.getByRole("textbox", { name: "Native draft" })).toBe(editor);
+      expect(editor).toHaveValue("Preserve my review");
+      expect(restoreTabs("site").activePageId).toBe("main");
+    } finally {
+      rect.mockRestore();
+      localStorage.removeItem("miaogit.web-pages");
+    }
+  });
+
+  it("shows website tabs without an account filter and persists a new tab's renamed label", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const show = vi.spyOn(client, "showReviewWebPanel");
+    const navigate = vi.spyOn(client, "navigateReviewWebPanel");
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 56, 1024, 740));
+    localStorage.removeItem("miaogit.web-pages");
+    try {
+      const view = render(<MiaoGitShell />);
+      await waitFor(() => expect(show).toHaveBeenCalled());
+      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
+      expect(screen.queryByRole("combobox", { name: "Website account" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Add connection" })).toBeVisible();
+      await userEvent.click(screen.getByRole("button", { name: "New tab" }));
+      const original = restoreTabs(connection.id);
+      const pageId = original.activePageId;
+      await userEvent.click(screen.getByRole("button", { name: "Rename Page 2" }));
+      const name = screen.getByRole("textbox", { name: "Tab name" });
+      expect(name).toHaveFocus();
+      expect(name).toHaveValue("Page 2");
+      await userEvent.clear(name);
+      await userEvent.type(name, "  GitHub work  {Enter}");
+      expect(screen.getByRole("tab", { name: "GitHub work" })).toHaveAttribute("aria-selected", "true");
+      const renamed = restoreTabs(connection.id);
+      expect(renamed.activePageId).toBe(pageId);
+      expect(renamed.pages).toEqual(original.pages.map(page => page.id === pageId ? { ...page, title: "GitHub work" } : page));
+      expect(navigate).not.toHaveBeenCalled();
+      view.unmount();
+      render(<MiaoGitShell />);
+      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
+      expect(await screen.findByRole("tab", { name: "GitHub work" })).toHaveAttribute("aria-selected", "true");
+    } finally {
+      rect.mockRestore();
+      localStorage.removeItem("miaogit.web-pages");
+    }
+  });
+
+  it("keeps double-click renaming, cancels with Escape and saves on blur without changing tabs", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 56, 1024, 740));
+    localStorage.removeItem("miaogit.web-pages");
+    try {
+      render(<MiaoGitShell />);
+      await screen.findByRole("button", { name: "Copy URL" });
+      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
+      await userEvent.dblClick(screen.getByRole("tab", { name: "Code" }));
+      await userEvent.clear(screen.getByRole("textbox", { name: "Tab name" }));
+      await userEvent.type(screen.getByRole("textbox", { name: "Tab name" }), "Cancelled{Escape}");
+      expect(screen.getByRole("tab", { name: "Code" })).toBeVisible();
+      expect(restoreTabs(connection.id).pages[0].title).toBeUndefined();
+      await userEvent.click(screen.getByRole("button", { name: "New tab" }));
+      const active = restoreTabs(connection.id).activePageId;
+      await userEvent.click(screen.getByRole("button", { name: "Rename Code" }));
+      await userEvent.clear(screen.getByRole("textbox", { name: "Tab name" }));
+      await userEvent.type(screen.getByRole("textbox", { name: "Tab name" }), "GitLab work");
+      await userEvent.tab();
+      expect(screen.getByRole("tab", { name: "GitLab work" })).toHaveAttribute("aria-selected", "false");
+      expect(restoreTabs(connection.id).activePageId).toBe(active);
+      expect(restoreTabs(connection.id).pages[0].title).toBe("GitLab work");
+    } finally {
+      rect.mockRestore();
+      localStorage.removeItem("miaogit.web-pages");
+    }
+  });
+
   it("keeps the website and aggregate review workspaces side by side", async () => {
     const client = new FakeReviewClient();
     client.gitlabConnections = [connection];
@@ -111,6 +264,24 @@ describe("MiaoGit shell", () => {
         expect(screen.queryByLabelText("Local GitHub diff")).not.toBeInTheDocument();
       }
     } finally { rect.mockRestore(); localStorage.removeItem("miaogit.web-pages"); }
+  });
+
+  it("renders website image diffs even when one side fails", async () => {
+    const client=new FakeReviewClient();client.gitlabConnections=[connection];
+    const review:WebsiteReview={history:["web:image"],links:null,detail:{...githubRequest,connectionId:"site"},diff:{source:"github_website",completeness:"complete",commentable:false,refs:{baseSha:"",startSha:"",headSha:""},selection:{mode:"target",versionId:"web:image"},files:[{oldPath:"old.png",newPath:"new.png",binary:true,tooLarge:false,changeKind:"renamed"}]}};
+    vi.spyOn(client,"websitePatch").mockResolvedValue(review);
+    const load=vi.spyOn(client,"websiteResource").mockImplementation(async (_snapshot,kind,args)=>{
+      if(kind!=="image")throw Error("unexpected resource");
+      if((args as {side:string}).side==="old")throw Error("Previous image is unavailable");
+      return {side:"new",path:"new.png",mediaType:"image/png",size:4,dataUrl:"data:image/png;base64,AA=="} as never;
+    });
+    const rect=vi.spyOn(HTMLElement.prototype,"getBoundingClientRect").mockReturnValue(new DOMRect(0,56,1024,740));
+    const show=vi.spyOn(client,"showReviewWebPanel");
+    try{render(<MiaoGitShell/>);await waitFor(()=>expect(show).toHaveBeenCalled());
+      act(()=>client.gitlabWebPanelListeners.forEach(report=>report({kind:"location",connectionId:"site",pageId:"main",url:"https://github.com/owner/repo/pull/7/changes"})));
+      expect(await screen.findByRole("img",{name:"new version of new.png"},{timeout:3000})).toBeVisible();
+      expect(screen.getByText("Previous image is unavailable")).toBeVisible();expect(load).toHaveBeenCalledTimes(2);
+    }finally{rect.mockRestore();localStorage.removeItem("miaogit.web-pages");}
   });
 
   it("opens the current website explicitly in the system browser", async () => {

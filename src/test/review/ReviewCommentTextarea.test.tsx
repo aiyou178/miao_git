@@ -7,7 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { FakeReviewClient } from "../support/fakeReviewClient";
 import { ReviewCommentTextarea } from "../../features/review/ReviewCommentTextarea";
 
@@ -28,9 +28,10 @@ function setup(initial = "", client = new FakeReviewClient()) {
       />
     );
   }
-  render(<Editor />);
+  const view = render(<Editor />);
   return {
     client,
+    unmount: view.unmount,
     input: screen.getByRole("textbox", {
       name: "Comment",
     }) as HTMLTextAreaElement,
@@ -117,5 +118,127 @@ describe("Review comment completion", () => {
     );
     expect(screen.queryByRole("option")).not.toBeInTheDocument();
     expect(input).toHaveValue("@ab");
+  });
+});
+
+describe("Review comment focus", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  function recovery() {
+    let next = 0;
+    const frames = new Map<number, FrameRequestCallback>();
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation(callback => {
+      frames.set(++next, callback);
+      return next;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(id => { frames.delete(id); });
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const { input, unmount } = setup("Keep this draft");
+    vi.spyOn(input, "getClientRects").mockReturnValue([{}] as unknown as DOMRectList);
+    const flush = () => act(() => {
+      const callbacks = [...frames.values()];
+      frames.clear();
+      callbacks.forEach(callback => callback(0));
+    });
+    return { input, hasFocus, flush, unmount };
+  }
+
+  it("recovers an unexpected document blur with the caret, selection and scroll intact", async () => {
+    const { input, flush } = recovery();
+    await userEvent.click(input);
+    input.setSelectionRange(5, 9, "backward");
+    input.scrollTop = 37;
+    input.scrollLeft = 14;
+    act(() => input.blur());
+    expect(document.activeElement).toBe(document.body);
+    flush();
+    expect(input).toHaveFocus();
+    expect(input).toHaveValue("Keep this draft");
+    expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([5, 9, "backward"]);
+    expect([input.scrollTop, input.scrollLeft]).toEqual([37, 14]);
+    await userEvent.keyboard("the");
+    expect(input).toHaveValue("Keep the draft");
+  });
+
+  it("does not reclaim focus after a deliberate click outside the editor", async () => {
+    const { input, flush } = recovery();
+    await userEvent.click(input);
+    await userEvent.click(document.body);
+    flush();
+    expect(input).not.toHaveFocus();
+    fireEvent(window, new FocusEvent("focus"));
+    flush();
+    expect(input).not.toHaveFocus();
+  });
+
+  it.each(["Tab", "Escape", "shortcut"])("respects a %s handoff before a null-target blur", async key => {
+    const { input, flush } = recovery();
+    await userEvent.click(input);
+    fireEvent.keyDown(input, key === "shortcut" ? { key: "2", metaKey: true } : { key });
+    act(() => input.blur());
+    flush();
+    expect(input).not.toHaveFocus();
+    expect(input).toHaveValue("Keep this draft");
+  });
+
+  it("leaves another control focused when it wins a pending recovery", async () => {
+    const { input, flush } = recovery();
+    const other = document.createElement("input");
+    document.body.append(other);
+    try {
+      await userEvent.click(input);
+      act(() => { input.blur(); other.focus(); });
+      flush();
+      expect(other).toHaveFocus();
+    } finally { other.remove(); }
+  });
+
+  it("waits for native window focus before restoring the original caret", async () => {
+    const { input, hasFocus, flush } = recovery();
+    await userEvent.click(input);
+    input.setSelectionRange(5, 9);
+    fireEvent.select(input);
+    hasFocus.mockReturnValue(false);
+    fireEvent(window, new FocusEvent("blur"));
+    act(() => input.blur());
+    flush();
+    expect(input).not.toHaveFocus();
+    hasFocus.mockReturnValue(true);
+    fireEvent(window, new FocusEvent("focus"));
+    flush();
+    expect(input).toHaveFocus();
+    expect([input.selectionStart, input.selectionEnd]).toEqual([5, 9]);
+  });
+
+  it("does not recover a cached editor while its tab is hidden", async () => {
+    const { input, flush } = recovery();
+    await userEvent.click(input);
+    act(() => input.blur());
+    input.parentElement!.hidden = true;
+    flush();
+    expect(input).not.toHaveFocus();
+  });
+
+  it("cancels recovery when the composer is removed", async () => {
+    const { input, flush, unmount } = recovery();
+    await userEvent.click(input);
+    act(() => input.blur());
+    unmount();
+    flush();
+    expect(input).not.toHaveFocus();
+  });
+
+  it("keeps the textarea ref attached throughout ordinary typing", async () => {
+    const ref = vi.fn();
+    function Editor() {
+      const [body, setBody] = useState("");
+      return <ReviewCommentTextarea ref={ref} connectionId="site" projectId="42"
+        value={body} onValueChange={setBody} aria-label="Comment" />;
+    }
+    render(<Editor />);
+    const input = screen.getByRole("textbox", { name: "Comment" });
+    await userEvent.type(input, "Continuous typing");
+    expect(ref.mock.calls).toEqual([[input]]);
+    expect(input).toHaveFocus();
   });
 });

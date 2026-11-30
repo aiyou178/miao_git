@@ -1,6 +1,7 @@
 pub mod commands;
 mod contracts;
 pub mod github;
+pub(crate) mod github_website;
 pub mod oauth;
 pub mod types;
 pub(crate) mod website;
@@ -396,6 +397,31 @@ impl ForgeService {
             diff.selection.ignore_whitespace,
         ))
     }
+    pub async fn image(
+        &self,
+        id: &str,
+        repo: &str,
+        refs: &DiffRefs,
+        file: &str,
+        side: &str,
+    ) -> AppResult<ReviewDiffBlob> {
+        let connection = self.db.forge_connection(id)?;
+        let path = self.git.path(&connection, repo);
+        let sha = if side == "old" {
+            &refs.base_sha
+        } else {
+            &refs.head_sha
+        };
+        self.git
+            .image(&path, refs, file, side, |pointer| async move {
+                if connection.forge == ForgeKind::Github {
+                    self.github.lfs_image(id, repo, &pointer).await
+                } else {
+                    self.gitlab.lfs_image(id, repo, sha, file, &pointer).await
+                }
+            })
+            .await
+    }
     pub async fn commit_diff(
         &self,
         id: &str,
@@ -643,17 +669,28 @@ fn anchor_position(anchor: &DiffAnchor) -> AppResult<Value> {
         if !matches!(p.side.as_str(), "old" | "new")
             || p.old_line == Some(0)
             || p.new_line == Some(0)
-            || p.old_line.is_none() && p.new_line.is_none()
+            || (p.side == "old" && p.old_line.is_none())
+            || (p.side == "new" && p.new_line.is_none())
         {
             return Err(AppError::InvalidInput("Invalid comment line".into()));
         }
-        Ok(
-            json!({"type":if p.side=="old"{"old"}else{"new"},"old_line":p.old_line,"new_line":p.new_line}),
-        )
+        let mut value = json!({"type":p.side});
+        if let Some(line) = p.old_line {
+            value["old_line"] = json!(line);
+        }
+        if let Some(line) = p.new_line {
+            value["new_line"] = json!(line);
+        }
+        Ok(value)
     };
     let start = point(&anchor.start)?;
     let end = point(&anchor.end)?;
-    let mut position = json!({"position_type":"text","base_sha":anchor.refs.base_sha,"start_sha":anchor.refs.start_sha,"head_sha":anchor.refs.head_sha,"old_path":anchor.old_path,"new_path":anchor.new_path,"old_line":anchor.end.old_line,"new_line":anchor.end.new_line});
+    let mut position = json!({"position_type":"text","base_sha":anchor.refs.base_sha,"start_sha":anchor.refs.start_sha,"head_sha":anchor.refs.head_sha,"old_path":anchor.old_path,"new_path":anchor.new_path});
+    for coordinate in ["old_line", "new_line"] {
+        if let Some(line) = end.get(coordinate) {
+            position[coordinate] = line.clone();
+        }
+    }
     if start != end {
         if anchor.start.side != anchor.end.side {
             return Err(AppError::InvalidInput(

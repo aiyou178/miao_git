@@ -1684,9 +1684,11 @@ async fn shared_diff(
                 )
                 .await
             {
-                Ok((repository, refs, _)) => {
-                    encode(forge.git.image(&repository, &refs, path, side).await)
-                }
+                Ok((_, refs, _)) => encode(
+                    forge
+                        .image(connection_id, project_id, &refs, path, side)
+                        .await,
+                ),
                 Err(e) => Err(command_error(e)),
             }
         }
@@ -1773,7 +1775,7 @@ async fn github_dispatch(
                 .commit_refs(&repository, commit_sha)
                 .await
                 .map_err(command_error)?;
-            encode(forge.git.image(&repository, &refs, path, side).await)
+            encode(forge.image(id, project_id, &refs, path, side).await)
         }
         CommitList {
             project_id,

@@ -894,6 +894,12 @@ export const reviewClient = {
       "gitlab://web-page-shortcut-requested",
       (event) => listener(event.payload),
     ),
+  onWebTabShortcut: async (
+    listener: (number: number) => void,
+  ): Promise<Unlisten> =>
+    listen<number>("miaogit://web-tab-shortcut", (event) =>
+      listener(event.payload),
+    ),
   onReviewWebPanelEvent: async (
     listener: (event: ReviewWebPanelEvent) => void,
   ): Promise<Unlisten> =>
