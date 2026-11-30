@@ -859,6 +859,19 @@ mod macos {
         });
     }
 
+    pub(super) async fn release_all_data_stores(app: &AppHandle) {
+        let (sender, receiver) = oneshot::channel();
+        if app
+            .run_on_main_thread(move || {
+                RETAINED_DATA_STORES.with(|stores| stores.borrow_mut().clear());
+                let _ = sender.send(());
+            })
+            .is_ok()
+        {
+            let _ = timeout(Duration::from_secs(1), receiver).await;
+        }
+    }
+
     pub(super) fn persisted_cookie_to_ns_http_cookie(
         cookie: &PersistedSessionCookie,
     ) -> Option<Retained<NSHTTPCookie>> {
@@ -1088,6 +1101,14 @@ pub(super) async fn restore_platform_web_session_cookies(
 pub(super) fn release_retained_data_store(app: &AppHandle, store_id: &str) {
     macos::release_retained_data_store(app, store_id);
 }
+
+#[cfg(target_os = "macos")]
+pub(super) async fn release_all_data_stores(app: &AppHandle) {
+    macos::release_all_data_stores(app).await;
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) async fn release_all_data_stores(_app: &AppHandle) {}
 
 #[cfg(not(target_os = "macos"))]
 pub(super) async fn read_platform_web_session_cookies(

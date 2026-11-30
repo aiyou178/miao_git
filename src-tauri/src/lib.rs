@@ -11,6 +11,7 @@ mod macos_shortcuts;
 mod macos_titlebar;
 mod models;
 mod review;
+mod storage;
 use commands::AppState;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
@@ -33,6 +34,7 @@ pub fn run() {
             let data = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data)?;
             let db = db::Database::open(&data.join("miaogit.sqlite"))?;
+            storage::start(app.handle(), &data, db.clone());
             let secrets: Arc<dyn crypto::SecretStore> = Arc::new(crypto::KeyringSecretStore);
             let oauth = Arc::new(forge::oauth::OAuthManager::new(
                 db.clone(),
@@ -162,8 +164,21 @@ pub fn run() {
             commands::gitlab_notifications_mark_read,
             commands::gitlab_open_external
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run MiaoGit");
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    window.app_handle().exit(0);
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("failed to build MiaoGit")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                storage::exit_requested(app, api, code);
+            }
+        });
 }
 
 async fn run_gitlab_poll(state: Arc<AppState>, app: tauri::AppHandle) {

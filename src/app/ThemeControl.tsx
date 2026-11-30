@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Monitor, Moon, Sun } from 'lucide-react';
+import { writePreference } from './persistence';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 
@@ -57,7 +58,7 @@ export function useTheme() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(THEME_KEY, preference);
+      writePreference(THEME_KEY, preference);
     } catch {
       // The current theme still works when persistent storage is unavailable.
     }

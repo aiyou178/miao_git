@@ -4,6 +4,7 @@ import { reviewClient } from "../features/review/client";
 import type { Connection } from "../features/review/types";
 import { WebsiteWorkspace, type WebsiteTarget } from "./WebsiteWorkspace";
 import { ownerKey } from "./browserTabs";
+import { writePreference } from "./persistence";
 
 const AggregateWorkspace = lazy(() => import("./AggregateWorkspace").then(m => ({ default: m.AggregateWorkspace })));
 
@@ -24,7 +25,7 @@ export function MiaoGitShell() {
   }, []);
   useEffect(() => { void refresh().catch(reason => setError(String(reason))); }, [refresh]);
   const owner = connections.find(c => c.id === ownerId) ?? connections[0];
-  useEffect(() => { if (owner) localStorage.setItem(ownerKey, owner.id); }, [owner?.id]);
+  useEffect(() => { if (owner) writePreference(ownerKey, owner.id); }, [owner?.id]);
   const openWebsite = useCallback((id: string, url: string) => {
     setOwnerId(id);
     setMode("website");

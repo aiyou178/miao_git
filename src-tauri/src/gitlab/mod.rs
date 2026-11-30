@@ -640,6 +640,8 @@ impl GitLabService {
         let app = self.app.as_ref().ok_or_else(|| {
             AppError::Runtime("GitLab web login is unavailable in this runtime".into())
         })?;
+        crate::storage::wait_ready(app).await;
+        require_web_storage(app, &store_id)?;
         let label = web_login_window_label(&store_id);
         if let Some(window) = app.get_webview_window(&label) {
             window
@@ -655,19 +657,29 @@ impl GitLabService {
         }
         let page_load_service = self.clone();
         let page_load_store_id = store_id.clone();
-        WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
+        let navigation_app = app.clone();
+        let navigation_store = store_id.clone();
+        let document_app = app.clone();
+        let document_label = label.clone();
+        WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::External(url))
             .data_store_identifier(web_data_store_identifier(&store_id))
+            .initialization_script(crate::storage::guard_script(app, &store_id))
             .general_autofill_enabled(true)
             .title(format!("Sign in to {}", connection.display_name))
             .inner_size(980.0, 760.0)
+            .on_navigation(move |_| {
+                crate::storage::navigation_allowed(&navigation_app, &navigation_store)
+            })
             .on_page_load(move |_window, payload| {
                 if payload.event() == PageLoadEvent::Finished {
+                    crate::storage::document_loaded(&document_app, &document_label);
                     page_load_service
                         .record_web_session_page_load(&page_load_store_id, payload.url());
                 }
             })
             .build()
             .map_err(|error| AppError::Runtime(error.to_string()))?;
+        crate::storage::register_webview(app, &label, &store_id);
         Ok(())
     }
 
@@ -696,6 +708,8 @@ impl GitLabService {
         let app = self.app.as_ref().ok_or_else(|| {
             AppError::Runtime("GitLab web panel is unavailable in this runtime".into())
         })?;
+        crate::storage::wait_ready(app).await;
+        require_web_storage(app, &store_id)?;
         let (panel_position, panel_size) = web_panel_layout(app, &bounds)?;
         let label = web_panel_label(id, page_id);
         let sibling_prefix = web_panel_connection_prefix(id);
@@ -771,6 +785,7 @@ impl GitLabService {
             let page_load_store_id = store_id.clone();
             let builder = WebviewBuilder::new(&label, WebviewUrl::External(initial_url))
                 .data_store_identifier(web_data_store_identifier(&store_id))
+                .initialization_script(crate::storage::guard_script(app, &store_id))
                 .general_autofill_enabled(true)
                 .initialization_script(gitlab_diff_navigation_script(&connection, &panel_key))
                 .initialization_script(include_str!("webview/find.js"))
@@ -866,7 +881,9 @@ impl GitLabService {
                         }
                         return false;
                     }
-                    if !valid_web_panel_url_for_app(&navigation_app, target) {
+                    if !crate::storage::navigation_allowed(&navigation_app, &navigation_store_id)
+                        || !valid_web_panel_url_for_app(&navigation_app, target)
+                    {
                         return false;
                     }
                     !take_web_panel_diff_navigation_request(
@@ -992,6 +1009,7 @@ impl GitLabService {
                         }),
                     );
                     if payload.event() == PageLoadEvent::Finished {
+                        crate::storage::document_loaded(&page_load_app, &page_load_label);
                         page_load_service.observe_panel_location(
                             &page_load_app,
                             &page_load_connection,
@@ -1045,6 +1063,7 @@ impl GitLabService {
             let webview = window
                 .add_child(builder, panel_position, panel_size)
                 .map_err(|error| AppError::Runtime(error.to_string()))?;
+            crate::storage::register_webview(app, &label, &store_id);
             if !github {
                 self.web_panel_store_owners
                     .lock()
@@ -4831,6 +4850,9 @@ impl GitLabService {
     }
 
     async fn restore_web_session_cookies_if_needed(&self, store_id: &str) {
+        if let Some(app) = self.app.as_ref() {
+            crate::storage::wait_ready(app).await;
+        }
         if self
             .restored_web_session_stores
             .lock()
@@ -4889,26 +4911,59 @@ impl GitLabService {
         let Some(app) = self.app.clone() else {
             return;
         };
+        if crate::storage::is_stopping(&app) {
+            return;
+        }
         let store_id = store_id.to_owned();
         let service = self.clone();
         tauri::async_runtime::spawn(async move {
-            let store_lock = service.web_session_restore_lock(&store_id);
-            let _store_guard = store_lock.lock().await;
-            let Ok(cookies) = read_platform_web_session_cookies(&app, &store_id).await else {
-                return;
-            };
-            let _file_guard = service.web_session_file_lock.lock();
-            let signed_out_hosts: HashSet<String> = service
-                .web_session_signed_out_hosts
-                .lock()
-                .iter()
-                .filter(|(owner, _)| owner == &store_id)
-                .map(|(_, host)| host.clone())
-                .collect();
-            let filtered = filter_signed_out_session_cookies(cookies, &signed_out_hosts);
-            let _ =
-                save_persisted_session_cookies(&service.web_sessions_root, &store_id, &filtered);
+            service.persist_web_session_cookies(&app, &store_id).await;
         });
+    }
+
+    async fn persist_web_session_cookies(&self, app: &AppHandle, store_id: &str) {
+        let store_lock = self.web_session_restore_lock(store_id);
+        let _store_guard = store_lock.lock().await;
+        let Ok(cookies) = read_platform_web_session_cookies(app, store_id).await else {
+            return;
+        };
+        let _file_guard = self.web_session_file_lock.lock();
+        let signed_out_hosts: HashSet<String> = self
+            .web_session_signed_out_hosts
+            .lock()
+            .iter()
+            .filter(|(owner, _)| owner == store_id)
+            .map(|(_, host)| host.clone())
+            .collect();
+        let filtered = filter_signed_out_session_cookies(cookies, &signed_out_hosts);
+        let _ = save_persisted_session_cookies(&self.web_sessions_root, store_id, &filtered);
+    }
+
+    pub(crate) async fn prepare_storage_shutdown(&self) {
+        let Some(app) = self.app.as_ref() else {
+            return;
+        };
+        let mut stores: HashSet<_> = self
+            .web_panel_store_owners
+            .lock()
+            .values()
+            .cloned()
+            .collect();
+        stores.extend(self.restored_web_session_stores.lock().keys().cloned());
+        let persist = async {
+            for store in stores {
+                self.persist_web_session_cookies(app, &store).await;
+            }
+        };
+        let _ = timeout(Duration::from_secs(6), persist).await;
+        for (label, view) in app.webviews() {
+            if label.starts_with(GITLAB_WEB_PANEL_LABEL_PREFIX)
+                || label.starts_with("gitlab-login-")
+            {
+                let _ = view.close();
+            }
+        }
+        web_session_store::release_all_data_stores(app).await;
     }
 
     fn cleanup_persisted_web_session_for_removed_site(
@@ -5048,6 +5103,7 @@ impl GitLabService {
             )
         })?;
         let store_id = self.db.gitlab_web_session_store_id(&connection.id)?;
+        require_web_storage(app, &store_id)?;
         let login_label = web_login_window_label(&store_id);
         if app.get_webview(&login_label).is_some()
             || self
@@ -5060,24 +5116,34 @@ impl GitLabService {
         }
         let page_load_service = self.clone();
         let page_load_store_id = store_id.clone();
+        let navigation_app = app.clone();
+        let navigation_store = store_id.clone();
+        let document_app = app.clone();
+        let document_label = login_label.clone();
         WebviewWindowBuilder::new(
             app,
-            login_label,
+            login_label.clone(),
             WebviewUrl::External(Url::parse(&connection.base_url)?),
         )
         .data_store_identifier(web_data_store_identifier(&store_id))
+        .initialization_script(crate::storage::guard_script(app, &store_id))
         .general_autofill_enabled(true)
         .title(format!("Sign in to {}", connection.display_name))
         .inner_size(980.0, 760.0)
         .skip_taskbar(true)
         .visible(false)
+        .on_navigation(move |_| {
+            crate::storage::navigation_allowed(&navigation_app, &navigation_store)
+        })
         .on_page_load(move |_window, payload| {
             if payload.event() == PageLoadEvent::Finished {
+                crate::storage::document_loaded(&document_app, &document_label);
                 page_load_service.record_web_session_page_load(&page_load_store_id, payload.url());
             }
         })
         .build()
         .map_err(|error| AppError::Runtime(error.to_string()))?;
+        crate::storage::register_webview(app, &login_label, &store_id);
         Ok(true)
     }
 
@@ -6809,12 +6875,22 @@ fn validate_web_page_id(page_id: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn web_data_store_identifier(id: &str) -> [u8; 16] {
+pub(crate) fn web_data_store_identifier(id: &str) -> [u8; 16] {
     Uuid::new_v5(
         &Uuid::NAMESPACE_URL,
         format!("app.aiyou178.miaogit:gitlab-web:{id}").as_bytes(),
     )
     .into_bytes()
+}
+
+fn require_web_storage(app: &AppHandle, store: &str) -> AppResult<()> {
+    if crate::storage::navigation_allowed(app, store) {
+        Ok(())
+    } else {
+        Err(AppError::Runtime(
+            "Website storage is at its write limit; quit and reopen MiaoGit to finish storage maintenance".into(),
+        ))
+    }
 }
 
 fn is_gitlab_sign_in_url(url: &Url) -> bool {
