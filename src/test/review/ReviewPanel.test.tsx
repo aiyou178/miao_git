@@ -1028,8 +1028,13 @@ describe("ReviewPanel", () => {
       within(screen.getByRole("main")).getByText(target.title),
     ).toBeVisible();
     expect(
-      screen.getByRole("dialog", { name: "Expanded side-by-side diff" }),
+      screen.getByRole("region", { name: "Expanded side-by-side diff" }),
     ).toBeVisible();
+    const embedded = screen.getByRole("region", { name: "Expanded side-by-side diff" });
+    expect(embedded).toHaveClass("absolute", "inset-0");
+    expect(embedded).not.toHaveClass("fixed");
+    expect(embedded).not.toHaveAttribute("aria-modal");
+    expect(screen.queryByRole("dialog", { name: "Expanded side-by-side diff" })).not.toBeInTheDocument();
   });
 
   it("re-expands a collapsed diff when a new Review route is intercepted", async () => {
@@ -1228,7 +1233,7 @@ describe("ReviewPanel", () => {
           await screen.findByRole("heading", { name: mergeRequest.title });
           await userEvent.click(screen.getByRole("tab", { name: "Changes" }));
         }
-        const dialog = await screen.findByRole("dialog", {
+        const dialog = await screen.findByRole(continuous ? "region" : "dialog", {
           name: "Expanded side-by-side diff",
         });
         if (!continuous) {

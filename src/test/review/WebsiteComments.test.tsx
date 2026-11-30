@@ -22,6 +22,23 @@ function setup(source = structuredClone(review)) {
   return {client,resource,nativeComment,website};
 }
 describe("GitHub website comments",()=>{
+  it("keeps inactive tab diffs from consuming the active tab's keyboard shortcuts", async () => {
+    const client = new FakeReviewClient();
+    const resource = vi.spyOn(client, "websiteResource");
+    const exit = vi.fn();
+    const source = structuredClone(review);
+    const view = render(<WebsitePatch active={false} review={source} pageId="main" onExit={exit} onWebsite={()=>{}} />);
+    await screen.findByRole("button", { name: "Find in diff" });
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    fireEvent.keyDown(window, { key: "r", metaKey: true });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("search", { name: "Find in diff" })).not.toBeInTheDocument();
+    expect(exit).not.toHaveBeenCalled();
+    expect(resource).not.toHaveBeenCalled();
+    view.rerender(<WebsitePatch active review={source} pageId="main" onExit={exit} onWebsite={()=>{}} />);
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    expect(screen.getByRole("search", { name: "Find in diff" })).toBeVisible();
+  });
   it("writes a multiline comment using the website snapshot and displays the saved thread",async()=>{
     const {resource,nativeComment}=setup();
     resource.mockResolvedValue({id:"website:thread",individualNote:false,notes:[{id:"website:note",body:"Needs an example",author:{username:"reviewer"},position:{old_path:"guide.md",new_path:"guide.md",new_line:2}}]} as never);

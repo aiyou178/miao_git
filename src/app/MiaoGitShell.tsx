@@ -11,6 +11,7 @@ export function MiaoGitShell() {
   const [mode, setMode] = useState<"website" | "reviews">("website");
   const [visitedReviews, setVisitedReviews] = useState(false);
   const [tabsOpen, setTabsOpen] = useState(false);
+  const [tabRail, setTabRail] = useState<HTMLDivElement | null>(null);
   const [connections, setConnections] = useState<Connection[]>([]);
   const [ownerId, setOwnerId] = useState(() => localStorage.getItem(ownerKey));
   const [target, setTarget] = useState<WebsiteTarget | null>(null);
@@ -35,11 +36,12 @@ export function MiaoGitShell() {
     <nav className="absolute bottom-0 left-0 top-14 z-40 flex w-12 flex-col items-center gap-2 border-r bg-card py-2" aria-label="Workspaces">
       <button className={`icon-button ${mode === "website" ? "bg-accent" : ""}`} aria-label="Web tabs" title="Web tabs" aria-pressed={mode === "website"} aria-expanded={mode === "website" && tabsOpen}
         onClick={() => { if (mode === "website") setTabsOpen(open => !open); else void refresh().catch(reason => setError(String(reason))); setMode("website"); }}><PanelsTopLeft className="h-4 w-4" /></button>
-      <button className={`icon-button ${mode === "reviews" ? "bg-accent" : ""}`} aria-label="Aggregated reviews" title="Aggregated reviews" aria-pressed={mode === "reviews"}
+      <div ref={setTabRail} className="flex min-h-0 w-full flex-1 flex-col" />
+      <button className={`icon-button shrink-0 ${mode === "reviews" ? "bg-accent" : ""}`} aria-label="Aggregated reviews" title="Aggregated reviews" aria-pressed={mode === "reviews"}
         onClick={() => { setVisitedReviews(true); setMode("reviews"); }}><GitPullRequest className="h-4 w-4" /></button>
     </nav>
     <div hidden={mode !== "website"} className="h-full">
-      <WebsiteWorkspace key={owner?.id ?? "empty"} active={mode === "website"} owner={owner} connections={connections} ready={ready} catalogError={error} onRefresh={refresh} tabsOpen={tabsOpen} onOwner={setOwnerId} target={target} onTargetHandled={consumeTarget} />
+      <WebsiteWorkspace key={owner?.id ?? "empty"} active={mode === "website"} owner={owner} connections={connections} ready={ready} catalogError={error} onRefresh={refresh} tabsOpen={tabsOpen} tabRail={tabRail} onActivate={() => setMode("website")} onOwner={setOwnerId} target={target} onTargetHandled={consumeTarget} />
     </div>
     {visitedReviews && <div hidden={mode !== "reviews"} className="h-full"><Suspense><AggregateWorkspace active={mode === "reviews"} onOpenWebsite={openWebsite} onCatalogChange={updateCatalog} /></Suspense></div>}
   </div>;

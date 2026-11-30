@@ -466,6 +466,7 @@ async fn selected_commit_comments_and_drafts_keep_parent_refs() {
                     assert_eq!(payload["position"]["start_sha"], "a".repeat(40));
                     assert_eq!(payload["position"]["head_sha"], "b".repeat(40));
                     assert_eq!(payload["position"]["new_line"], 2);
+                    assert!(payload["position"].get("old_line").is_none());
                     json!({"id":"discussion-1","notes":[{"id":1,"body":"commit feedback","position":payload["position"]}]})
                 } else if request.contains("/versions?") {
                     json!([{"id":1,"base_commit_sha":"c".repeat(40),"start_commit_sha":"c".repeat(40),"head_commit_sha":"d".repeat(40)}])
@@ -511,7 +512,7 @@ async fn selected_commit_comments_and_drafts_keep_parent_refs() {
         service.create_comment(ReviewCommentInput { anchor: None,
             connection_id: "commit-test".into(), project_id: "52".into(), merge_request_iid: "1".into(), body: "commit feedback".into(),
             parent_discussion_id: None, commit_sha: Some("b".repeat(40)), draft: Some(draft),
-            position: Some(json!({"position_type":"text","base_sha":"a".repeat(40),"start_sha":"a".repeat(40),"head_sha":"b".repeat(40),"old_path":"file.rs","new_path":"file.rs","new_line":2})),
+            position: Some(json!({"position_type":"text","base_sha":"a".repeat(40),"start_sha":"a".repeat(40),"head_sha":"b".repeat(40),"old_path":"file.rs","new_path":"file.rs","old_line":null,"new_line":2})),
         }).await.unwrap();
         server.await.unwrap();
     }
@@ -1049,6 +1050,84 @@ fn prepares_old_side_and_multiline_comment_positions() {
         range["line_range"]["end"]["line_code"],
         Value::String(diff_line_code("src/main.rs", None, Some(12)))
     );
+}
+
+#[test]
+fn normalizes_legacy_null_comment_coordinates_for_both_sides_and_ranges() {
+    let refs = DiffRefs {
+        base_sha: "a".repeat(40),
+        start_sha: "a".repeat(40),
+        head_sha: "b".repeat(40),
+    };
+    for side in ["old", "new"] {
+        for multiline in [false, true] {
+            let coordinate = format!("{side}_line");
+            let absent = if side == "old" {
+                "new_line"
+            } else {
+                "old_line"
+            };
+            let point = |line| {
+                let mut value = json!({"type":side, "old_line":null, "new_line":null});
+                value[&coordinate] = json!(line);
+                value
+            };
+            let mut position = json!({
+                "position_type":"text", "base_sha":refs.base_sha, "start_sha":refs.start_sha,
+                "head_sha":refs.head_sha, "old_path":"docker/pg-redis-async.yml",
+                "new_path":"docker/pg-redis-async.yml", "old_line":null, "new_line":null,
+            });
+            position[&coordinate] = json!(3);
+            if multiline {
+                position["line_range"] = json!({"start":point(2), "end":point(3)});
+            }
+            prepare_comment_position(&mut position, Some(&refs)).unwrap();
+            assert_eq!(position[&coordinate], 3);
+            assert!(position.get(absent).is_none());
+            if multiline {
+                for (boundary, line) in [("start", 2), ("end", 3)] {
+                    let point = &position["line_range"][boundary];
+                    assert!(point.get(absent).is_none());
+                    assert_eq!(point[&coordinate], line);
+                    assert_eq!(
+                        point["line_code"],
+                        diff_line_code(
+                            "docker/pg-redis-async.yml",
+                            (side == "old").then_some(line),
+                            (side == "new").then_some(line),
+                        )
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn null_normalization_does_not_accept_missing_or_invalid_comment_lines() {
+    let refs = DiffRefs {
+        base_sha: "a".repeat(40),
+        start_sha: "a".repeat(40),
+        head_sha: "b".repeat(40),
+    };
+    let template = json!({
+        "position_type":"text", "base_sha":refs.base_sha, "start_sha":refs.start_sha,
+        "head_sha":refs.head_sha, "old_path":"file.rs", "new_path":"file.rs",
+        "old_line":null, "new_line":null,
+    });
+    assert!(prepare_comment_position(&mut template.clone(), Some(&refs)).is_err());
+    for invalid in [json!(0), json!(-1), json!(1.5), json!("3"), json!(true)] {
+        let mut position = template.clone();
+        position["new_line"] = invalid.clone();
+        assert!(prepare_comment_position(&mut position, Some(&refs)).is_err());
+        let mut range = template.clone();
+        range["new_line"] = json!(3);
+        range["line_range"] = json!({
+            "start":{"type":"new","old_line":null,"new_line":invalid},
+            "end":{"type":"new","old_line":null,"new_line":3},
+        });
+        assert!(prepare_comment_position(&mut range, Some(&refs)).is_err());
+    }
 }
 
 #[test]

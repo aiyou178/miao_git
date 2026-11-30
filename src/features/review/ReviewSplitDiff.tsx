@@ -570,6 +570,7 @@ export function ReviewSplitDiff({
           {layout.attachments
             .filter(
               (attachment) =>
+                !attachment.editor &&
                 attachment.rowIndex >= start && attachment.rowIndex < end,
             )
             .map((attachment) => (
@@ -585,6 +586,16 @@ export function ReviewSplitDiff({
                 {attachment.content}
               </div>
             ))}
+          {/* Keep the editor outside the changing discussion/row lists so late
+              loads cannot move its DOM node, including during composition. */}
+          {editorAttachment && (
+            <div
+              className="absolute left-0 z-10 border-y border-[color:var(--diff-border)] bg-[color:var(--diff-surface)]"
+              style={{ top: editorTop, width, height: INLINE_EDITOR_HEIGHT }}
+            >
+              {editorAttachment.content}
+            </div>
+          )}
         </div>
       </div>
       {hasHorizontalOverflow && (

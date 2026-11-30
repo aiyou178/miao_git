@@ -3,8 +3,8 @@ import { reviewClient } from "./client";
 import { Changes } from "./ReviewPanel";
 import type { ReviewDiffSelection, ReviewThread, WebsiteReview } from "./types";
 
-export function WebsitePatch({ review: initial, pageId, onExit, onWebsite }: {
-  review: WebsiteReview; pageId: string; onExit: () => void; onWebsite: (url: string) => void;
+export function WebsitePatch({ review: initial, pageId, onExit, onWebsite, active = true }: {
+  review: WebsiteReview; pageId: string; onExit: () => void; onWebsite: (url: string) => void; active?: boolean;
 }) {
   const [review, setReview] = useState(initial);
   const [diff, setDiff] = useState(initial.diff);
@@ -39,7 +39,7 @@ export function WebsitePatch({ review: initial, pageId, onExit, onWebsite }: {
     } catch (reason) { if (generation.current === id) setError(String(reason)); }
     finally { if (generation.current === id) setBusy(null); }
   };
-  return <Changes website={{snapshot, historical, links:review.links, open:onWebsite, drafts:drafts.current,requests:requests.current}} continuous detail={review.detail} diff={diff}
+  return <Changes active={active} website={{snapshot, historical, links:review.links, open:onWebsite, drafts:drafts.current,requests:requests.current}} continuous detail={review.detail} diff={diff}
     selection={diff.selection} selectedFile={diff.files[0] ?? null} patch={diff.files[0]?.patch ?? ""}
     discussions={threads} commits={[]} versions={review.history.slice(1).map(id => ({id, headCommitSha:id.replace(/^web:/,""), baseCommitSha:"", startCommitSha:"", current:false}))}
     expandRequestId={null} canExpandContext={false} busy={busy ? "diff" : null} refreshing={busy === "refresh"} refreshEnabled refreshError={error}

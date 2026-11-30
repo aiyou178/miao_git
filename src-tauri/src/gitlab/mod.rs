@@ -1101,10 +1101,30 @@ impl GitLabService {
                     }
                 }
             }
-            self.web_panel_active_pages.lock().remove(id);
+            // A hidden child must not remain the native keyboard target.
+            // Stale cleanup for an inactive tab must not disturb a newer one.
+            let return_to_native = {
+                let mut active = self.web_panel_active_pages.lock();
+                if page_id.is_none()
+                    || active
+                        .get(id)
+                        .is_some_and(|page| Some(page.as_str()) == page_id)
+                {
+                    active.remove(id).is_some() && active.is_empty()
+                } else {
+                    false
+                }
+            };
+            if return_to_native {
+                if let Some(main) = app.get_webview("main") {
+                    main.set_focus()
+                        .map_err(|error| AppError::Runtime(error.to_string()))?;
+                }
+            }
             return Ok(());
         }
         let active_pages = self.web_panel_active_pages.lock().clone();
+        let return_to_native = !active_pages.is_empty();
         for (connection_id, page_id) in active_pages {
             if let Some(webview) = app.get_webview(&web_panel_label(&connection_id, &page_id)) {
                 self.persist_web_panel_url(&connection_id, &page_id, &webview);
@@ -1121,6 +1141,12 @@ impl GitLabService {
             }
         }
         self.web_panel_active_pages.lock().clear();
+        if return_to_native {
+            if let Some(main) = app.get_webview("main") {
+                main.set_focus()
+                    .map_err(|error| AppError::Runtime(error.to_string()))?;
+            }
+        }
         Ok(())
     }
 
@@ -7670,6 +7696,9 @@ fn prepare_comment_position(position: &mut Value, current: Option<&DiffRefs>) ->
     for path in [string("old_path")?, string("new_path")?] {
         validate_diff_path(path)?;
     }
+    // Older anchor payloads encoded the absent side as null. GitLab expects
+    // that coordinate to be omitted for additions/deletions, including ranges.
+    omit_null_position_lines(position.as_object_mut().expect("validated text position"));
     let old_line = positive_position_line(position, "old_line")?;
     let new_line = positive_position_line(position, "new_line")?;
     if old_line.is_none() && new_line.is_none() {
@@ -7701,6 +7730,7 @@ fn prepare_comment_position(position: &mut Value, current: Option<&DiffRefs>) ->
                         "GitLab comment line_range is missing {boundary}"
                     ))
                 })?;
+            omit_null_position_lines(value);
             let side = value.get("type").and_then(Value::as_str).ok_or_else(|| {
                 AppError::InvalidInput(format!(
                     "GitLab comment line_range {boundary} is missing type"
@@ -7728,6 +7758,14 @@ fn prepare_comment_position(position: &mut Value, current: Option<&DiffRefs>) ->
         }
     }
     Ok(())
+}
+
+fn omit_null_position_lines(position: &mut serde_json::Map<String, Value>) {
+    for name in ["old_line", "new_line"] {
+        if position.get(name).is_some_and(Value::is_null) {
+            position.remove(name);
+        }
+    }
 }
 
 fn positive_position_line(position: &Value, name: &str) -> AppResult<Option<i64>> {

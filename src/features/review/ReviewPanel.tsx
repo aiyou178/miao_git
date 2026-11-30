@@ -261,6 +261,7 @@ export function ReviewPanel({
   webLayout?: {
     listVisible: boolean;
     localDiffVisible: boolean;
+    active?: boolean;
     listWidth: number;
   };
   onOverlayChange?: (open: boolean) => void;
@@ -2769,6 +2770,8 @@ export function ReviewPanel({
                   />
                 ) : tab === "changes" ? (
                   <Changes
+                    embedded={Boolean(webLayout)}
+                    active={webLayout?.active !== false}
                     onExit={webLayout ? onExitLocalDiff : undefined}
                     continuous={Boolean(webLayout)}
                     refreshEnabled={!webLayout || webLayout.localDiffVisible}
@@ -6173,6 +6176,8 @@ function Commits({
 export interface WebsiteDiffSession { historical:boolean; links: {old:string;new:string}|null; snapshot: import("./types").WebsiteSnapshot; open: (url: string) => void; drafts: Map<string, string>; requests: Map<string,{key:string;id:string}> }
 export function Changes({
   website,
+  embedded = false,
+  active = true,
   onExit,
   continuous = false,
   refreshEnabled,
@@ -6197,6 +6202,8 @@ export function Changes({
 }: {
   onExit?: () => void;
   website?: WebsiteDiffSession;
+  embedded?: boolean;
+  active?: boolean;
   continuous?: boolean;
   refreshEnabled: boolean;
   refreshing: boolean;
@@ -6242,10 +6249,10 @@ export function Changes({
   } | null>(null);
   const [findRequest, setFindRequest] = useState(0);
   useEffect(() => {
-    if (!findOpen) return;
+    if (!active || !findOpen) return;
     findInput.current?.focus();
     findInput.current?.select();
-  }, [findOpen, findRequest]);
+  }, [active, findOpen, findRequest]);
   const selectChangedFile = useCallback(
     (file: DiffFile) => {
       if (continuous) {
@@ -6520,6 +6527,7 @@ export function Changes({
     };
   }, [resizingFileBrowser]);
   useEffect(() => {
+    if (!active) return;
     const keyboard = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
       if (
@@ -6554,6 +6562,7 @@ export function Changes({
     window.addEventListener("keydown", keyboard, true);
     return () => window.removeEventListener("keydown", keyboard, true);
   }, [
+    active,
     expanded,
     findOpen,
     onExit,
@@ -6795,7 +6804,7 @@ export function Changes({
     ],
   );
   useEffect(() => {
-    if (!expanded) return;
+    if (!active || !expanded) return;
     const navigate = (event: KeyboardEvent) => {
       if (
         event.target instanceof Element &&
@@ -6814,20 +6823,20 @@ export function Changes({
     };
     window.addEventListener("keydown", navigate);
     return () => window.removeEventListener("keydown", navigate);
-  }, [expanded, navigateFile]);
+  }, [active, expanded, navigateFile]);
   if (!diff) return <Loading label="Computing the exact local diff…" />;
   return (
     <>
-      {expanded && !website && (
+      {expanded && !website && !embedded && (
         <div
           className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm"
           aria-hidden="true"
         />
       )}
       <div
-        className={`gitlab-local-workspace flex min-h-0 flex-col bg-card shadow-2xl ${website ? "absolute inset-0 overflow-hidden" : expanded ? "fixed inset-3 z-[60] overflow-hidden rounded-xl border" : "relative flex-1"}`}
-        role={website ? "region" : expanded ? "dialog" : undefined}
-        aria-modal={expanded && !website ? true : undefined}
+        className={`gitlab-local-workspace flex min-h-0 flex-col bg-card shadow-2xl ${website || embedded ? "absolute inset-0 overflow-hidden" : expanded ? "fixed inset-3 z-[60] overflow-hidden rounded-xl border" : "relative flex-1"}`}
+        role={website || embedded ? "region" : expanded ? "dialog" : undefined}
+        aria-modal={expanded && !website && !embedded ? true : undefined}
         aria-label={website ? "Local GitHub diff" : expanded ? "Expanded side-by-side diff" : undefined}
       >
         <div className="flex flex-wrap items-center gap-2 border-b bg-card px-3 py-2">

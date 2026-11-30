@@ -6,6 +6,8 @@ mod forge;
 mod git;
 mod gitlab;
 #[cfg(target_os = "macos")]
+mod macos_shortcuts;
+#[cfg(target_os = "macos")]
 mod macos_titlebar;
 mod models;
 mod review;
@@ -69,6 +71,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             if let Some(window) = app.get_webview_window("main") {
                 macos_titlebar::install(&window)?;
+                macos_shortcuts::install(&window)?;
             }
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(run_gitlab_poll(state, handle));

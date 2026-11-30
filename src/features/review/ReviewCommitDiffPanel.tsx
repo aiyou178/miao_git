@@ -13,10 +13,11 @@ import {
   type RenderedMarkdownSide,
 } from './MarkdownDiff';
 
-export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit }: {
+export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit, active = true }: {
   request: ReviewLocalDiffRequest;
   onRouteHandled: (result: ReviewPanelRouteResult) => void;
   onExit: () => void;
+  active?: boolean;
 }) {
   const handled = useRef(onRouteHandled);
   handled.current = onRouteHandled;
@@ -108,12 +109,13 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit }: {
   }, [request.connectionId, data, selected, context, ignoreWhitespace, revision, renderedImage]);
 
   useEffect(() => {
+    if (!active) return;
     const keydown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') { event.preventDefault(); onExit(); }
     };
     window.addEventListener('keydown', keydown);
     return () => window.removeEventListener('keydown', keydown);
-  }, [onExit]);
+  }, [active, onExit]);
 
   const loadMarkdown = useCallback(() => {
     if (!data || !selected) return Promise.reject(new Error('No file selected'));

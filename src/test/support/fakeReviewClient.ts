@@ -247,6 +247,7 @@ export class FakeReviewClient implements ReviewClient {
     (event: ReviewWebPageShortcutRequest) => void
   > = [];
   gitlabWebPanelListeners: Array<(event: ReviewWebPanelEvent) => void> = [];
+  webTabShortcutListeners: Array<(number: number) => void> = [];
   gitlabWebPanelCalls: Array<
     | {
         operation: "show";
@@ -1220,6 +1221,12 @@ export class FakeReviewClient implements ReviewClient {
     return () => {
       this.gitlabWebPageShortcutListeners =
         this.gitlabWebPageShortcutListeners.filter((item) => item !== listener);
+    };
+  }
+  async onWebTabShortcut(listener: (number: number) => void) {
+    this.webTabShortcutListeners.push(listener);
+    return () => {
+      this.webTabShortcutListeners = this.webTabShortcutListeners.filter(item => item !== listener);
     };
   }
 }
