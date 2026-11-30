@@ -104,3 +104,29 @@ it("limits high-frequency writes without turning synchronous calls into deferred
   test.storage.setItem("draft", "after refill");
   expect(test.storage.getItem("draft")).toBe("after refill");
 });
+
+it("preserves Storage method receivers, extracted methods and prototype getters", () => {
+  const test = page();
+  test.storage.setItem("draft", "local");
+  test.window.sessionStorage.setItem("draft", "session");
+  expect(test.storage.getItem.call(test.window.sessionStorage, "draft")).toBe("session");
+  expect(test.window.Storage.prototype.getItem.call(test.storage, "draft")).toBe("local");
+  expect(test.window.Storage.prototype.key.call(test.storage, 0)).toBe("draft");
+  const length = Object.getOwnPropertyDescriptor(test.window.Storage.prototype, "length")!.get!;
+  expect(length.call(test.storage)).toBe(1);
+  const detached = test.storage.getItem;
+  expect(() => detached("draft")).toThrow(test.window.TypeError);
+});
+
+it("preserves storage-event identity and construction for local and session storage", () => {
+  const test = page();
+  const local = new test.window.StorageEvent("storage", { key: "draft", storageArea: test.storage });
+  const session = new test.window.StorageEvent("storage", { storageArea: test.window.sessionStorage });
+  expect(local.storageArea).toBe(test.storage);
+  expect(local).toBeInstanceOf(test.window.StorageEvent);
+  expect(local.constructor).toBe(test.window.StorageEvent);
+  expect(session.storageArea).toBe(test.window.sessionStorage);
+  const legacy = new test.window.StorageEvent("unused");
+  legacy.initStorageEvent("storage", false, false, "draft", "", "value", test.window.location.href, test.storage);
+  expect(legacy.storageArea).toBe(test.storage);
+});

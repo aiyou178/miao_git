@@ -18,6 +18,7 @@
   const remove = prototype.removeItem;
   const clear = prototype.clear;
   const keyAt = prototype.key;
+  const lengthDescriptor = Object.getOwnPropertyDescriptor(prototype, 'length');
   const unwrap = receiver => receiver === proxy ? storage : receiver;
   const quota = () => { throw new DOMException('LocalStorage write budget exceeded', 'QuotaExceededError'); };
   const charge = bytes => {
@@ -96,8 +97,7 @@
       if (key === 'setItem') return setItem;
       if (key === 'removeItem') return removeItem;
       if (key === 'clear') return clearItems;
-      const value = Reflect.get(target, key, target);
-      return typeof value === 'function' ? value.bind(target) : value;
+      return Reflect.get(target, key, target);
     },
     set(_target, key, value) { setItem.call(storage, key, value); return true; },
     deleteProperty(_target, key) { removeItem.call(storage, key); return true; },
@@ -108,11 +108,47 @@
     },
   });
   Object.defineProperties(prototype, {
+    getItem: { configurable: true, writable: true, value: function (key) { return Reflect.apply(get, unwrap(this), arguments); } },
+    key: { configurable: true, writable: true, value: function (index) { return Reflect.apply(keyAt, unwrap(this), arguments); } },
     setItem: { configurable: true, writable: true, value: setItem },
     removeItem: { configurable: true, writable: true, value: removeItem },
     clear: { configurable: true, writable: true, value: clearItems },
   });
+  if (lengthDescriptor?.get) Object.defineProperty(prototype, 'length', {
+    ...lengthDescriptor, get() { return Reflect.apply(lengthDescriptor.get, unwrap(this), []); },
+  });
   Object.defineProperty(window, 'localStorage', { configurable: true, get: () => proxy });
+  // Storage events use native Storage receivers too. Preserve cross-tab
+  // identity checks and synthetic/legacy event construction with the proxy.
+  if (typeof window.StorageEvent === 'function') {
+    const NativeEvent = window.StorageEvent;
+    const eventPrototype = NativeEvent.prototype;
+    const areaDescriptor = Object.getOwnPropertyDescriptor(eventPrototype, 'storageArea');
+    if (areaDescriptor?.get) Object.defineProperty(eventPrototype, 'storageArea', {
+      ...areaDescriptor, get() {
+        const area = Reflect.apply(areaDescriptor.get, this, []);
+        return area === storage ? proxy : area;
+      },
+    });
+    const init = eventPrototype.initStorageEvent;
+    if (init) eventPrototype.initStorageEvent = function (...args) {
+      if (args.length > 7) args[7] = unwrap(args[7]);
+      return Reflect.apply(init, this, args);
+    };
+    window.StorageEvent = new Proxy(NativeEvent, {
+      construct(target, args, newTarget) {
+        if (args[1]?.storageArea === proxy) {
+          const options = Object.create(args[1]);
+          Object.defineProperty(options, 'storageArea', { value: storage });
+          args[1] = options;
+        }
+        return Reflect.construct(target, args, newTarget);
+      },
+    });
+    Object.defineProperty(eventPrototype, 'constructor', {
+      configurable: true, writable: true, value: window.StorageEvent,
+    });
+  }
   const pause = value => {
     paused = Boolean(value);
     for (let i = 0; i < window.frames.length; i++) {
