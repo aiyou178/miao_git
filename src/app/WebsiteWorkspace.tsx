@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom";
 import { ArrowLeft, ArrowRight, Copy, ExternalLink, Globe, Loader2, Pencil, Plus, RotateCw, X } from "lucide-react";
 import { ConnectionDialog } from "../features/review/ConnectionDialog";
+import { ChromeSessionImportDialog, useChromeSessionImportSupported } from "../features/review/ChromeSessionImportDialog";
 import { reviewClient } from "../features/review/client";
 import type { Connection, ReviewLocalDiffRequest, ReviewWebPanelBounds, ReviewWebPanelEvent, WebsiteReview } from "../features/review/types";
 import { emptyTabs, persistTabs, restoreTabs, webAddress } from "./browserTabs";
@@ -33,6 +34,8 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [dialog, setDialog] = useState(false);
+  const [chromeImport, setChromeImport] = useState<{ connection: Connection; ownerId: string; pageId: string } | null>(null);
+  const modalOpen = dialog || Boolean(chromeImport);
   const [routes, setRoutes] = useState<Record<string, ReviewLocalDiffRequest | undefined>>({});
   const [patchViews, setPatchViews] = useState<Record<string, { url: string; review: WebsiteReview } | undefined>>({});
   const observed = useRef({ page: "", url: "" });
@@ -47,10 +50,19 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   const pending = useRef(new Map<string, { url: string; bypass: boolean; back?: boolean }>());
   const content = useRef<HTMLElement>(null);
   const alive = useRef(true);
-  const current = useRef({ active, dialog, route, patch, routes, page, tabs, connections, onActivate });
-  current.current = { active, dialog, route, patch, routes, page, tabs, connections, onActivate };
-  const url = route?.url || patch?.url || tab.initialUrl || owner?.baseUrl || "";
-  const visible = Boolean(active && subscribed && owner && !route && !patch && !dialog);
+  const current = useRef({ active, dialog: modalOpen, route, patch, routes, page, tabs, connections, onActivate });
+  current.current = { active, dialog: modalOpen, route, patch, routes, page, tabs, connections, onActivate };
+  const pageUrl = route?.url || patch?.url || tab.initialUrl;
+  const url = pageUrl || owner?.baseUrl || "";
+  const matchingSites = connections.filter(connection => {
+    if ((connection.forge ?? "gitlab") !== "gitlab") return false;
+    try { return new URL(connection.baseUrl).origin === new URL(url).origin; }
+    catch { return false; }
+  });
+  const currentSite = pageUrl ? matchingSites.find(connection => connection.id === ownerId) ?? matchingSites[0]
+    : owner && (owner.forge ?? "gitlab") === "gitlab" ? owner : undefined;
+  const chromeImportSupported = useChromeSessionImportSupported(Boolean(currentSite));
+  const visible = Boolean(active && subscribed && owner && !route && !patch && !modalOpen);
   const report = (reason: unknown) => { if (alive.current) setError(String(reason)); };
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useEffect(() => { if (ownerId) persistTabs(ownerId, tabs); }, [ownerId, tabs]);
@@ -80,10 +92,10 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     setError(""); setDraft(null); setNavigation(versions => ({ ...versions, [selected]: (versions[selected] ?? 0) + 1 }));
   }, []);
   useEffect(() => {
-    if (!active || !target || target.owner !== ownerId) return;
+    if (!active || modalOpen || !target || target.owner !== ownerId) return;
     navigate(target.url);
     onTargetHandled(target.id);
-  }, [active, navigate, onTargetHandled, ownerId, target]);
+  }, [active, modalOpen, navigate, onTargetHandled, ownerId, target]);
 
   useEffect(() => {
     if (!ownerId) return;
@@ -211,7 +223,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     navigate(request.url, true, false, request.pageId);
   };
   useEffect(() => {
-    if (!active || dialog || !ownerId) return;
+    if (!active || modalOpen || !ownerId) return;
     const keydown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || !event.metaKey && !event.ctrlKey || event.altKey || event.shiftKey) return;
       if (/^[1-9]$/.test(event.key)) {
@@ -224,7 +236,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
-  }, [active, dialog, navigate, ownerId]);
+  }, [active, modalOpen, navigate, ownerId]);
   const openLink = (_id: string, destination: string) => navigate(destination);
   const closeTab = (id: string) => {
     if (!ownerId || tabs.pages.length <= 1) return;
@@ -269,6 +281,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
         {route || patch ? <button className="icon-button" aria-label="View diff on website" title="View diff on website" onClick={() => navigate(url, true)}><Globe className="h-4 w-4" /></button>
           : <button className="icon-button" aria-label="Reload website" title="Reload website" onClick={() => void reviewClient.reloadReviewWebPanel(owner.id, page).catch(report)}><RotateCw className="h-4 w-4" /></button>}
         <button className="icon-button" aria-label="Open in system browser" title="Open in system browser" onClick={() => void reviewClient.openReviewExternal(owner.id, url).catch(report)}><ExternalLink className="h-4 w-4" /></button>
+        {chromeImportSupported && currentSite && <button className="secondary-button shrink-0 text-xs" onClick={() => setChromeImport({ connection: currentSite, ownerId: owner.id, pageId: page })}>Import Chrome login</button>}
       </>}
       {!owner && <span className="flex-1" />}
     </ShellHeader>
@@ -322,7 +335,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
           const itemRoute = routes[item.id];
           const itemSite = routeSites[item.id];
           const itemPatch = patchViews[item.id];
-          const itemActive = active && page === item.id && !dialog;
+          const itemActive = active && page === item.id && !modalOpen;
           if (!itemRoute && (!itemPatch || itemPatch.url !== item.initialUrl)) return null;
           return <div key={item.id} hidden={!itemActive} className="relative h-full min-h-0">
             <Suspense fallback={<Loader2 className="animate-spin" />}>
@@ -337,5 +350,12 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
       </section>
     </div>
     {dialog && <ConnectionDialog onClose={() => setDialog(false)} onSaved={saved} />}
+    {chromeImport && <ChromeSessionImportDialog connection={chromeImport.connection} browserContext={{ browserConnectionId: chromeImport.ownerId, pageId: chromeImport.pageId }} onClose={() => setChromeImport(null)} onImported={async () => {
+      const imported = chromeImport;
+      await onRefresh();
+      if (alive.current && current.current.tabs.pages.some(item => item.id === imported.pageId)) {
+        await enqueue(() => reviewClient.reloadReviewWebPanel(imported.ownerId, imported.pageId));
+      }
+    }} />}
   </div>;
 }

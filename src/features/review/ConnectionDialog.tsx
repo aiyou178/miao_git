@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Copy, ExternalLink, Loader2, X } from "lucide-react";
 import { reviewClient } from "./client";
+import { ChromeSessionImportDialog, useChromeSessionImportSupported } from "./ChromeSessionImportDialog";
 import type { Connection, ForgeKind, OAuthStatus } from "./types";
 export function ConnectionDialog({
   existing,
@@ -18,6 +19,9 @@ export function ConnectionDialog({
   const [status, setStatus] = useState<OAuthStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [chromeConnection, setChromeConnection] = useState<Connection | null>(null);
+  const chromeImportSupported = useChromeSessionImportSupported(forge === "gitlab");
+  const persisted = useRef(existing);
   const active = useRef<string | null>(null);
   const saved = useRef(onSaved);
   saved.current = onSaved;
@@ -72,6 +76,19 @@ export function ConnectionDialog({
     active.current = null;
     onClose();
   };
+  const saveConnection = async () => {
+    const connection = await reviewClient.saveReviewConnection({
+      id: persisted.current?.id,
+      displayName: name,
+      baseUrl: base,
+      forge,
+      oauthClientId: clientId || undefined,
+      enabled: existing?.enabled ?? true,
+    });
+    persisted.current = connection;
+    return connection;
+  };
+  if (chromeConnection) return <ChromeSessionImportDialog connection={chromeConnection} onClose={() => setChromeConnection(null)} onImported={value => saved.current(value)} />;
   return (
     <div
       className="modal-backdrop"
@@ -86,14 +103,7 @@ export function ConnectionDialog({
           setBusy(true);
           setError(null);
           try {
-            const connection = await reviewClient.saveReviewConnection({
-              id: existing?.id,
-              displayName: name,
-              baseUrl: base,
-              forge,
-              oauthClientId: clientId || undefined,
-              enabled: existing?.enabled ?? true,
-            });
+            const connection = await saveConnection();
             const next = await reviewClient.startOAuth(connection.id);
             active.current = next.id;
             setStatus(next);
@@ -105,7 +115,7 @@ export function ConnectionDialog({
       >
         <div className="flex items-center gap-3">
           <h2 className="text-lg font-semibold">
-            {existing ? "Edit connection" : "Add connection"}
+            {persisted.current ? "Edit connection" : "Add connection"}
           </h2>
           <button
             type="button"
@@ -122,7 +132,7 @@ export function ConnectionDialog({
             <select
               className="field mt-1"
               value={forge}
-              disabled={busy || Boolean(existing)}
+              disabled={busy || Boolean(persisted.current)}
               onChange={(event) => {
                 const value = event.target.value as ForgeKind;
                 setForge(value);
@@ -154,7 +164,7 @@ export function ConnectionDialog({
               className="field mt-1"
               type="url"
               value={base}
-              disabled={busy || forge === "github" || Boolean(existing)}
+              disabled={busy || forge === "github" || Boolean(persisted.current)}
               onChange={(event) => setBase(event.target.value)}
             />
           </label>
@@ -204,6 +214,12 @@ export function ConnectionDialog({
           <button type="button" className="secondary-button" onClick={close}>
             Cancel
           </button>
+          {chromeImportSupported && <button type="button" className="secondary-button" disabled={busy || !name.trim() || !base.trim()} onClick={async () => {
+            setBusy(true); setError(null);
+            try { setChromeConnection(await saveConnection()); }
+            catch (reason) { setError(String(reason)); }
+            finally { setBusy(false); }
+          }}>Import Chrome login</button>}
           <button
             className="primary-button"
             disabled={busy || !name.trim() || !base.trim()}

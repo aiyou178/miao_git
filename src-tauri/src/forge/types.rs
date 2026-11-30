@@ -99,6 +99,18 @@ pub struct ForgeConnectionInput {
     pub oauth_client_id: Option<String>,
     pub enabled: Option<bool>,
 }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChromeSessionProfiles {
+    pub supported: bool,
+    pub profiles: Vec<super::chrome_session_import::ChromeProfile>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChromeSessionImportResult {
+    pub connection: ForgeConnection,
+    pub imported_cookies: usize,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepositoryRef {
