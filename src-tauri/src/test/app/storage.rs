@@ -1,5 +1,25 @@
 use super::*;
 
+#[tokio::test]
+async fn shutdown_always_finishes_even_when_cleanup_panics_or_stalls() {
+    assert_eq!(
+        bounded_shutdown(async {}, Duration::from_secs(1)).await,
+        ShutdownOutcome::Completed
+    );
+    assert_eq!(
+        bounded_shutdown(
+            async { panic!("synthetic cleanup failure") },
+            Duration::from_secs(1)
+        )
+        .await,
+        ShutdownOutcome::Panicked
+    );
+    assert_eq!(
+        bounded_shutdown(std::future::pending(), Duration::from_millis(5)).await,
+        ShutdownOutcome::TimedOut
+    );
+}
+
 fn database(root: &Path, profile: &str) -> (PathBuf, Connection) {
     let path = root
         .join("WebsiteDataStore")

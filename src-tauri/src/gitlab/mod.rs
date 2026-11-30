@@ -4956,6 +4956,7 @@ impl GitLabService {
             }
         };
         let _ = timeout(Duration::from_secs(6), persist).await;
+        crate::storage::shutdown_phase(app, "sessions_attempted");
         for (label, view) in app.webviews() {
             if label.starts_with(GITLAB_WEB_PANEL_LABEL_PREFIX)
                 || label.starts_with("gitlab-login-")
@@ -4963,7 +4964,9 @@ impl GitLabService {
                 let _ = view.close();
             }
         }
+        crate::storage::shutdown_phase(app, "views_closed");
         web_session_store::release_all_data_stores(app).await;
+        crate::storage::shutdown_phase(app, "stores_released");
     }
 
     fn cleanup_persisted_web_session_for_removed_site(

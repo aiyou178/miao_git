@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::FutureExt;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
@@ -138,6 +139,12 @@ pub(crate) fn is_stopping(app: &AppHandle) -> bool {
         .is_some_and(|budget| budget.stopping.load(Ordering::Acquire))
 }
 
+pub(crate) fn shutdown_phase(app: &AppHandle, phase: &'static str) {
+    if let Some(budget) = app.try_state::<Arc<StorageBudget>>() {
+        budget.shutdown_record(phase, None);
+    }
+}
+
 pub(crate) fn guard_script(app: &AppHandle, store: &str) -> String {
     GUARD.replace(
         "__MIAOGIT_STORAGE_PAUSED__",
@@ -199,6 +206,23 @@ pub(crate) fn install_quit_menu(app: &AppHandle) -> tauri::Result<()> {
 }
 
 impl StorageBudget {
+    fn shutdown_record(&self, phase: &'static str, outcome: Option<ShutdownOutcome>) {
+        #[derive(Serialize)]
+        struct Record {
+            phase: &'static str,
+            outcome: Option<ShutdownOutcome>,
+            at: i64,
+        }
+        let _ = write_report(
+            &self.report.with_file_name("storage-shutdown.json"),
+            &Record {
+                phase,
+                outcome,
+                at: chrono::Utc::now().timestamp(),
+            },
+        );
+    }
+
     fn paused(&self, profile: &str) -> bool {
         let state = self.state.lock();
         state.all_paused || state.paused.contains(profile)
@@ -480,7 +504,7 @@ fn checkpoint(path: &Path) -> Checkpoint {
     safe().unwrap_or(Checkpoint::Failed)
 }
 
-fn write_report(path: &Path, snapshot: &Snapshot) -> std::io::Result<()> {
+fn write_report(path: &Path, snapshot: &impl Serialize) -> std::io::Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
@@ -498,31 +522,63 @@ pub(crate) fn exit_requested(app: &AppHandle, api: tauri::ExitRequestApi, code: 
     if budget.exit_ready.load(Ordering::Acquire) {
         return;
     }
-    api.prevent_exit();
     if budget.stopping.swap(true, Ordering::AcqRel) {
+        // A second explicit quit must remain an escape from a failing cleanup.
+        // SQLite recovery on the next launch handles any unfinished checkpoint.
         return;
     }
+    api.prevent_exit();
+    budget.shutdown_record("started", None);
     let budget = budget.inner().clone();
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        let state = handle.state::<Arc<AppState>>().inner().clone();
-        // Closing WebKit readers is normal application shutdown, after session
-        // cookies have been persisted. Never rotate a live tab to reclaim WAL.
-        state.gitlab.prepare_storage_shutdown().await;
-        for _ in 0..20 {
-            let maintenance = budget.clone();
-            let db = state.db.clone();
-            if tauri::async_runtime::spawn_blocking(move || maintenance.maintain(&db, true))
-                .await
-                .unwrap_or(false)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        let work_app = handle.clone();
+        let work_budget = budget.clone();
+        let outcome = bounded_shutdown(
+            async move {
+                let state = work_app.state::<Arc<AppState>>().inner().clone();
+                // Closing WebKit readers is normal application shutdown, after session
+                // cookies have been persisted. Never rotate a live tab to reclaim WAL.
+                state.gitlab.prepare_storage_shutdown().await;
+                work_budget.shutdown_record("checkpointing", None);
+                for _ in 0..20 {
+                    let maintenance = work_budget.clone();
+                    let db = state.db.clone();
+                    if tauri::async_runtime::spawn_blocking(move || maintenance.maintain(&db, true))
+                        .await
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+        budget.shutdown_record("finished", Some(outcome));
         budget.exit_ready.store(true, Ordering::Release);
         handle.exit(code.unwrap_or(0));
     });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ShutdownOutcome {
+    Completed,
+    TimedOut,
+    Panicked,
+}
+
+async fn bounded_shutdown(
+    work: impl std::future::Future<Output = ()>,
+    limit: Duration,
+) -> ShutdownOutcome {
+    match tokio::time::timeout(limit, std::panic::AssertUnwindSafe(work).catch_unwind()).await {
+        Ok(Ok(())) => ShutdownOutcome::Completed,
+        Ok(Err(_)) => ShutdownOutcome::Panicked,
+        Err(_) => ShutdownOutcome::TimedOut,
+    }
 }
 
 #[cfg(test)]
