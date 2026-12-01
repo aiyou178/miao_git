@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { writePreference } from "../../app/persistence";
 
 const WIDTH_KEY = "miaogit.review-list-width";
 const VISIBILITY_KEY = "miaogit.review-list-visible";
@@ -20,12 +21,7 @@ function readWidth() {
 }
 
 function persistWidth(width: number | null) {
-  try {
-    if (width === null) localStorage.removeItem(WIDTH_KEY);
-    else localStorage.setItem(WIDTH_KEY, String(width));
-  } catch {
-    // Resizing remains available when persistent storage is unavailable.
-  }
+  writePreference(WIDTH_KEY, width === null ? null : String(width));
 }
 
 export function useReviewListVisibility() {
@@ -37,11 +33,7 @@ export function useReviewListVisibility() {
     }
   });
   useEffect(() => {
-    try {
-      localStorage.setItem(VISIBILITY_KEY, String(visible));
-    } catch {
-      // The list can still be toggled without persistent storage.
-    }
+    writePreference(VISIBILITY_KEY, String(visible));
   }, [visible]);
   return [visible, () => setVisible((value) => !value)] as const;
 }

@@ -11,12 +11,16 @@ function owned(key: string) {
   return key.startsWith("miaogit.") || key === "miaogit-theme";
 }
 
-export function writePreference(key: string, value: string): boolean {
-  if (!owned(key) || (key.length + value.length) * 2 > (key === "miaogit.web-pages" ? TAB_STORAGE_BYTES : PREFERENCE_BYTES)) return false;
+export function writePreference(key: string, value: string | null): boolean {
+  if (!owned(key) || (value !== null && (key.length + value.length) * 2 > (key === "miaogit.web-pages" ? TAB_STORAGE_BYTES : PREFERENCE_BYTES))) return false;
   pending.delete(key);
   try {
     if (localStorage.getItem(key) === value) return true;
     if ((globalThis as { __miaogitStorageReadOnly?: boolean }).__miaogitStorageReadOnly) return false;
+    if (value === null) {
+      localStorage.removeItem(key);
+      return true;
+    }
     let bytes = (key.length + value.length) * 2;
     for (let i = 0; i < localStorage.length; i++) {
       const other = localStorage.key(i);
