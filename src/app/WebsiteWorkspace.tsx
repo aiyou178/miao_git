@@ -13,6 +13,11 @@ const ReviewPanel = lazy(() => import("../features/review/ReviewPanel").then(m =
 const CommitPanel = lazy(() => import("../features/review/ReviewCommitDiffPanel").then(m => ({ default: m.ReviewCommitDiffPanel })));
 export interface WebsiteTarget { id: string; owner: string; url: string }
 
+type PatchView = { url: string; review: WebsiteReview };
+function matchingPatch(view: PatchView | undefined, url: string | undefined) {
+  return view && view.url === url ? view : undefined;
+}
+
 let panelOperations = Promise.resolve();
 function enqueue(operation: () => Promise<void>) {
   const pending = panelOperations.then(operation);
@@ -37,11 +42,10 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   const [chromeImport, setChromeImport] = useState<{ connection: Connection; ownerId: string; pageId: string } | null>(null);
   const modalOpen = dialog || Boolean(chromeImport);
   const [routes, setRoutes] = useState<Record<string, ReviewLocalDiffRequest | undefined>>({});
-  const [patchViews, setPatchViews] = useState<Record<string, { url: string; review: WebsiteReview } | undefined>>({});
+  const [patchViews, setPatchViews] = useState<Record<string, PatchView | undefined>>({});
   const observed = useRef({ page: "", url: "" });
   const bypass = useRef(new Map<string, string>());
-  const patchView = patchViews[page];
-  const patch = patchView?.url === tab.initialUrl ? patchView : null;
+  const patch = matchingPatch(patchViews[page], tab.initialUrl);
   const route = routes[page];
   const [routeSites, setRouteSites] = useState<Record<string, Connection | undefined>>({});
   const [subscribed, setSubscribed] = useState(false);
@@ -50,8 +54,11 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   const pending = useRef(new Map<string, { url: string; bypass: boolean; back?: boolean }>());
   const content = useRef<HTMLElement>(null);
   const alive = useRef(true);
-  const current = useRef({ active, dialog: modalOpen, route, patch, routes, page, tabs, connections, onActivate });
-  current.current = { active, dialog: modalOpen, route, patch, routes, page, tabs, connections, onActivate };
+  const [panelHidden, setPanelHidden] = useState(true);
+  const panelGeneration = useRef(0);
+  const [hideFailure, setHideFailure] = useState<{ message: string; retry: () => void } | null>(null);
+  const current = useRef({ active, dialog: modalOpen, route, patch, routes, patchViews, page, tabs, connections, onActivate });
+  current.current = { active, dialog: modalOpen, route, patch, routes, patchViews, page, tabs, connections, onActivate };
   const pageUrl = route?.url || patch?.url || tab.initialUrl;
   const url = pageUrl || owner?.baseUrl || "";
   const matchingSites = connections.filter(connection => {
@@ -105,9 +112,14 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
       const off = await subscription;
       if (stopped) off(); else removers.push(off);
     };
-    const relevant = (id: string, source: string) => !stopped && current.current.active && !current.current.dialog && id === ownerId && current.current.page === source;
+    const ownsWebsite = (source: string) => {
+      const { tabs, routes, patchViews } = current.current;
+      const item = tabs.pages.find(item => item.id === source);
+      return item && !routes[source] && !matchingPatch(patchViews[source], item.initialUrl);
+    };
+    const relevant = (id: string, source: string) => !stopped && current.current.active && !current.current.dialog && id === ownerId && current.current.page === source && ownsWebsite(source);
     const panelEvent = (event: ReviewWebPanelEvent) => {
-      if (stopped || event.connectionId !== ownerId) return;
+      if (stopped || event.connectionId !== ownerId || !ownsWebsite(event.pageId)) return;
       if (event.kind === "location") {
         const next = webAddress(event.url);
         if (!next) return;
@@ -117,7 +129,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
         }
         setTabs(session => session.pages.some(item => item.id === event.pageId && item.initialUrl !== next)
           ? { ...session, pages: session.pages.map(item => item.id === event.pageId ? { ...item, initialUrl: next } : item) } : session);
-      } else if (event.kind === "refresh" && relevant(ownerId, event.pageId) && !current.current.route) {
+      } else if (event.kind === "refresh" && relevant(ownerId, event.pageId)) {
         void reviewClient.reloadReviewWebPanel(ownerId, event.pageId).catch(report);
       }
     };
@@ -130,11 +142,11 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
         if (!site) site = (await reviewClient.listReviewConnections().catch(() => [])).find(c => c.id === request.connectionId);
         if (!applies() || !site) return;
         setDraft(null); setError(""); setRouteSites(values => ({ ...values, [request.pageId]: site }));
-        setRoutes(values => ({ ...values, [request.pageId]: request }));
+        setRoutes(values => values[request.pageId] ? values : { ...values, [request.pageId]: request });
       })),
       listen(reviewClient.onReviewWebPageOpenRequest(request => {
         const next = webAddress(request.url);
-        if (next && relevant(request.connectionId, request.sourcePageId) && !current.current.route) newTab(next);
+        if (next && relevant(request.connectionId, request.sourcePageId)) newTab(next);
       })),
       listen(reviewClient.onReviewWebPageShortcutRequest(request => {
         const next = current.current.tabs.pages[request.shortcutNumber - 1];
@@ -154,6 +166,9 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
 
   useEffect(() => {
     if (!visible || !ownerId || !content.current) return;
+    const generation = ++panelGeneration.current;
+    setPanelHidden(false);
+    setHideFailure(null);
     let stopped = false;
     let shown = false;
     let attempted: typeof observed.current | undefined;
@@ -205,7 +220,19 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     void poll();
     return () => {
       stopped = true; clearTimeout(timer); resize.disconnect(); window.removeEventListener("resize", sync);
-      void enqueue(() => reviewClient.hideReviewWebPanel(ownerId, page)).catch(() => {});
+      // A pending show can still take native keyboard focus. Expose the editor
+      // only after this page's hide has finished behind it in the same queue.
+      const currentHandoff = () => alive.current && generation === panelGeneration.current;
+      const hide = () => enqueue(() => reviewClient.hideReviewWebPanel(ownerId, page)).then(() => {
+        if (currentHandoff()) setPanelHidden(true);
+      }).catch(reason => {
+        if (currentHandoff()) setHideFailure({ message: String(reason), retry: () => {
+          if (!currentHandoff()) return;
+          setHideFailure(null);
+          void hide();
+        } });
+      });
+      void hide();
     };
   }, [ownerId, page, visible, navigation[page]]);
 
@@ -285,7 +312,10 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
       </>}
       {!owner && <span className="flex-1" />}
     </ShellHeader>
-    {(error || catalogError) && <div role="alert" className="ml-12 px-3 py-1 text-sm text-destructive">{error || catalogError}</div>}
+    {(hideFailure || error || catalogError) && <div role="alert" className="ml-12 px-3 py-1 text-sm text-destructive">
+      {hideFailure?.message || error || catalogError}
+      {hideFailure && <button className="ml-2 underline" onClick={hideFailure.retry}>Retry</button>}
+    </div>}
     <div className="ml-12 flex min-h-0 flex-1">
       {tabsOpen && owner && <aside className="flex w-56 flex-none flex-col gap-2 border-r bg-card p-2" aria-label="Website tabs">
         <div className="flex items-center gap-1"><span className="min-w-0 flex-1 px-2 text-xs font-medium">Web tabs</span>
@@ -334,9 +364,9 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
         {tabs.pages.map(item => {
           const itemRoute = routes[item.id];
           const itemSite = routeSites[item.id];
-          const itemPatch = patchViews[item.id];
-          const itemActive = active && page === item.id && !modalOpen;
-          if (!itemRoute && (!itemPatch || itemPatch.url !== item.initialUrl)) return null;
+          const itemPatch = matchingPatch(patchViews[item.id], item.initialUrl);
+          const itemActive = active && page === item.id && !modalOpen && panelHidden;
+          if (!itemRoute && !itemPatch) return null;
           return <div key={item.id} hidden={!itemActive} className="relative h-full min-h-0">
             <Suspense fallback={<Loader2 className="animate-spin" />}>
               {itemRoute && itemSite ? itemRoute.commit

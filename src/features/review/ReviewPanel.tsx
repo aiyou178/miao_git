@@ -6875,11 +6875,11 @@ export function Changes({
   useEffect(() => {
     if (!active || !expanded) return;
     const navigate = (event: KeyboardEvent) => {
+      const editing = "input, textarea, select, [contenteditable='true']";
       if (
-        event.target instanceof Element &&
-        event.target.matches(
-          "input, textarea, select, [contenteditable='true']",
-        )
+        event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey ||
+        (event.target instanceof Element && event.target.closest(editing)) ||
+        document.activeElement?.closest(editing)
       )
         return;
       if (event.key.toLowerCase() === "n") {

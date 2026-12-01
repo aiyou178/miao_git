@@ -1136,10 +1136,7 @@ impl GitLabService {
                 }
             };
             if return_to_native {
-                if let Some(main) = app.get_webview("main") {
-                    main.set_focus()
-                        .map_err(|error| AppError::Runtime(error.to_string()))?;
-                }
+                focus_shell_after_hide(app)?;
             }
             return Ok(());
         }
@@ -1162,10 +1159,7 @@ impl GitLabService {
         }
         self.web_panel_active_pages.lock().clear();
         if return_to_native {
-            if let Some(main) = app.get_webview("main") {
-                main.set_focus()
-                    .map_err(|error| AppError::Runtime(error.to_string()))?;
-            }
+            focus_shell_after_hide(app)?;
         }
         Ok(())
     }
@@ -5135,6 +5129,7 @@ impl GitLabService {
         .inner_size(980.0, 760.0)
         .skip_taskbar(true)
         .visible(false)
+        .focused(false)
         .on_navigation(move |_| {
             crate::storage::navigation_allowed(&navigation_app, &navigation_store)
         })
@@ -5169,12 +5164,17 @@ impl GitLabService {
             }
         }
         self.spawn_persist_web_session_cookies(&store_id);
-        if let Some(window) = app.get_webview_window(&web_login_window_label(&store_id)) {
-            let _ = window.hide();
-        }
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.show();
-            let _ = window.set_focus();
+        if let Some(login) = app.get_webview_window(&web_login_window_label(&store_id)) {
+            if login.is_visible().unwrap_or(false) {
+                let was_focused = login.is_focused().unwrap_or(false);
+                let _ = login.hide();
+                if was_focused {
+                    if let Some(main) = app.get_webview_window("main") {
+                        let _ = main.show();
+                        let _ = main.set_focus();
+                    }
+                }
+            }
         }
     }
 
@@ -6717,6 +6717,44 @@ fn filter_cached_merge_requests(
 
 fn token_account(id: &str) -> String {
     format!("gitlab:{id}:access-token")
+}
+
+fn focus_shell_after_hide(app: &AppHandle) -> AppResult<()> {
+    let Some(main) = app.get_webview("main") else {
+        return Ok(());
+    };
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSView;
+        use objc2_web_kit::WKWebView;
+
+        let (done, completion) = std::sync::mpsc::sync_channel(1);
+        main.with_webview(move |platform| {
+            // SAFETY: Tauri lends its WKWebView on the AppKit thread.
+            let shell = unsafe { &*platform.inner().cast::<WKWebView>() };
+            if let Some(window) = shell.window() {
+                let shell_view: &NSView = shell;
+                let already_editing = window.firstResponder().is_some_and(|responder| {
+                    responder.downcast_ref::<NSView>().is_some_and(|view| {
+                        std::ptr::eq(view, shell_view) || view.isDescendantOf(shell_view)
+                    })
+                });
+                // Resetting the first responder to the outer WKWebView while
+                // its content view is editing can interrupt an active caret.
+                if !already_editing && shell.acceptsFirstResponder() {
+                    window.makeFirstResponder(Some(shell));
+                }
+            }
+            let _ = done.send(());
+        })
+        .map_err(|error| AppError::Runtime(error.to_string()))?;
+        completion
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|error| AppError::Runtime(format!("Webview focus handoff failed: {error}")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    main.set_focus()
+        .map_err(|error| AppError::Runtime(error.to_string()))
 }
 
 #[cfg(target_os = "macos")]

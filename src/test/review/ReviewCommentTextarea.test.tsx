@@ -160,6 +160,43 @@ describe("Review comment focus", () => {
     expect(input).toHaveValue("Keep the draft");
   });
 
+  it.each(["body", "html"])("continues typing at the selection before paint after a blur to %s", async tag => {
+    const { input, flush } = recovery();
+    const target = tag === "html" ? document.documentElement : document.body;
+    const original = target.getAttribute("tabindex");
+    target.tabIndex = -1;
+    try {
+      await userEvent.type(input, " first");
+      input.setSelectionRange(5, 9, "backward");
+      act(() => target.focus());
+      expect(target).toHaveFocus();
+      await act(async () => {});
+      expect(input).toHaveFocus();
+      expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([5, 9, "backward"]);
+      await userEvent.keyboard("new");
+      flush();
+      expect(input).toHaveValue("Keep new draft first");
+      expect(input.selectionStart).toBe(8);
+    } finally {
+      if (original === null) target.removeAttribute("tabindex");
+      else target.setAttribute("tabindex", original);
+    }
+  });
+
+  it("accepts the first editing key when native focus returns without a window focus event", async () => {
+    const { input, hasFocus, flush } = recovery();
+    await userEvent.click(input);
+    input.setSelectionRange(5, 9);
+    hasFocus.mockReturnValue(false);
+    act(() => input.blur());
+    flush();
+    hasFocus.mockReturnValue(true);
+    await userEvent.keyboard("next");
+    expect(input).toHaveFocus();
+    expect(input).toHaveValue("Keep next draft");
+    expect(input.selectionStart).toBe(9);
+  });
+
   it("does not reclaim focus after a deliberate click outside the editor", async () => {
     const { input, flush } = recovery();
     await userEvent.click(input);

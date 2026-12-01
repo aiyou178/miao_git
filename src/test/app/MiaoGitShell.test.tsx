@@ -111,7 +111,7 @@ describe("MiaoGit shell", () => {
       fireEvent.keyDown(editor, { key: "2", metaKey: true });
       expect(screen.queryByRole("textbox", { name: "Native draft" })).not.toBeInTheDocument();
       act(() => client.webTabShortcutListeners.forEach(report => report(1)));
-      expect(screen.getByRole("textbox", { name: "Native draft" })).toBe(editor);
+      expect(await screen.findByRole("textbox", { name: "Native draft" })).toBe(editor);
       expect(editor).toHaveValue("Preserve my review");
       await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
       const rail = screen.getByRole("navigation", { name: "Workspaces" });
@@ -125,6 +125,64 @@ describe("MiaoGit shell", () => {
       rect.mockRestore();
       localStorage.removeItem("miaogit.web-pages");
     }
+  });
+
+  it("waits for the website to release input and ignores its late events while typing in the diff", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const show = vi.spyOn(client, "showReviewWebPanel");
+    let finishHide!: () => void;
+    const hide = vi.spyOn(client, "hideReviewWebPanel").mockImplementationOnce(() => new Promise<void>(resolve => { finishHide = resolve; }));
+    const reload = vi.spyOn(client, "reloadReviewWebPanel");
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    const route = { connectionId: connection.id, pageId: "main", url: `${connection.baseUrl}/team/repo/-/merge_requests/4/diffs` };
+    storedPages();
+    try {
+      render(<MiaoGitShell />);
+      await waitFor(() => expect(show).toHaveBeenCalled());
+      act(() => client.gitlabLocalDiffListeners.forEach(report => report({ ...route, requestId: "click" })));
+      await waitFor(() => expect(hide).toHaveBeenCalledWith(connection.id, "main"));
+      expect(screen.queryByRole("textbox", { name: "Native draft" })).toBeNull();
+      await act(async () => finishHide());
+      const input = await screen.findByRole<HTMLInputElement>("textbox", { name: "Native draft" });
+      await userEvent.type(input, "Review text");
+      input.setSelectionRange(2, 6, "backward");
+      act(() => {
+        client.gitlabWebPanelListeners.forEach(report => report({ ...route, kind: "location", url: connection.baseUrl }));
+        client.gitlabWebPanelListeners.forEach(report => report({ ...route, kind: "refresh" }));
+        client.gitlabLocalDiffListeners.forEach(report => report({ ...route, requestId: "late-navigation" }));
+      });
+      expect(screen.getByRole("textbox", { name: "Native draft" })).toBe(input);
+      expect(input).toHaveFocus();
+      expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([2, 6, "backward"]);
+      await userEvent.keyboard("ad");
+      expect(input).toHaveValue("Read text");
+      expect(input.selectionStart).toBe(4);
+      expect(reload).not.toHaveBeenCalled();
+      expect(restoreTabs(connection.id).pages[0].initialUrl).toBeUndefined();
+    } finally {
+      rect.mockRestore();
+      localStorage.removeItem("miaogit.web-pages");
+    }
+  });
+
+  it("can retry a failed handoff and open the requested diff", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const show = vi.spyOn(client, "showReviewWebPanel");
+    const hide = vi.spyOn(client, "hideReviewWebPanel").mockRejectedValueOnce(new Error("Could not hide website"));
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    try {
+      render(<MiaoGitShell />);
+      await waitFor(() => expect(show).toHaveBeenCalled());
+      act(() => client.gitlabLocalDiffListeners.forEach(report => report({ requestId: "diff", connectionId: connection.id, pageId: "main", url: `${connection.baseUrl}/team/repo/-/merge_requests/4/diffs` })));
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent("Could not hide website");
+      expect(screen.queryByRole("textbox", { name: "Native draft" })).toBeNull();
+      await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+      expect(await screen.findByRole("textbox", { name: "Native draft" })).toBeVisible();
+      expect(hide).toHaveBeenCalledTimes(2);
+    } finally { rect.mockRestore(); }
   });
 
   it("shows website tabs without an account filter and persists a new tab's renamed label", async () => {
