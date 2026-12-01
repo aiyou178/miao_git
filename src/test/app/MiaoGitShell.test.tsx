@@ -64,14 +64,26 @@ describe("MiaoGit shell", () => {
     expect(selection()).toEqual([0, input.value.length]);
     await user.pointer({ target: input, offset: 12, keys: "[MouseLeft]" });
     expect(selection()).toEqual([12, 12]);
+    // The website takes native focus, but the shell still reports this input as active.
+    fireEvent.blur(window);
+    fireEvent.focus(window);
+    expect(input).toHaveFocus();
+    await user.pointer({ target: input, offset: 7, keys: "[MouseLeft>]" });
+    input.select(); // WebKit still reports its old selection during the click.
+    // Simulate the browser collapsing it after the input's click handler, before paint.
+    window.addEventListener("click", () => input.setSelectionRange(7, 7), { once: true });
+    await user.pointer({ keys: "[/MouseLeft]" });
+    await waitFor(() => expect(selection()).toEqual([0, input.value.length]));
+    await user.pointer({ target: input, offset: 12, keys: "[MouseLeft]" });
+    expect(selection()).toEqual([12, 12]);
     const original = input.value;
     await user.keyboard("x");
     expect(input.value).toBe(original.slice(0, 12) + "x" + original.slice(12));
 
     await user.tab();
     await user.pointer([
-      { target: input, offset: 8, keys: "[MouseLeft>]" },
-      { target: input, offset: 14 },
+      { target: input, offset: 8, coords: { clientX: 52, clientY: 20 }, keys: "[MouseLeft>]" },
+      { target: input, offset: 14, coords: { clientX: 94, clientY: 20 } },
       { keys: "[/MouseLeft]" },
     ]);
     expect(selection()).toEqual([8, 14]);
@@ -79,6 +91,23 @@ describe("MiaoGit shell", () => {
     await user.tab({ shift: true });
     expect(input).toHaveFocus();
     expect(selection()).toEqual([0, input.value.length]);
+
+    // Returning from a child WebView, a press inside the old selection would
+    // otherwise start dragging that text instead of selecting a new range.
+    fireEvent.blur(window);
+    fireEvent.focus(window);
+    let oldTextDraggable = false;
+    input.addEventListener("mousedown", () => { oldTextDraggable = input.selectionStart !== input.selectionEnd; }, { once: true });
+    await user.pointer([
+      { target: input, offset: 14, coords: { clientX: 94, clientY: 20 }, keys: "[MouseLeft>]" },
+      { target: input, offset: 8, coords: { clientX: 52, clientY: 20 } },
+      { keys: "[/MouseLeft]" },
+    ]);
+    expect(oldTextDraggable).toBe(false);
+    expect(selection()).toEqual([8, 14]);
+    const beforeDragEdit = input.value;
+    await user.keyboard("z");
+    expect(input.value).toBe(beforeDragEdit.slice(0, 8) + "z" + beforeDragEdit.slice(14));
   });
 
   it("confirms completed URL copies, restarts the feedback on repeat and reports a failed copy", async () => {

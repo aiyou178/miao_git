@@ -25,6 +25,57 @@ function enqueue(operation: () => Promise<void>) {
   return pending;
 }
 
+function WebsiteAddressInput({ value, onDraft }: { value: string; onDraft: (value: string | null) => void }) {
+  const press = useRef<{ x: number; y: number } | null>(null);
+  const leftWindow = useRef(false);
+  const frame = useRef(0);
+  const cancelIfDragged = (x: number, y: number) => {
+    if (press.current && Math.hypot(x - press.current.x, y - press.current.y) > 3) press.current = null;
+  };
+  useEffect(() => {
+    const leave = () => { leftWindow.current = true; window.cancelAnimationFrame(frame.current); };
+    window.addEventListener("blur", leave);
+    return () => { window.removeEventListener("blur", leave); window.cancelAnimationFrame(frame.current); };
+  }, []);
+  return <input className="field h-9 min-w-0 flex-1 text-sm" aria-label="Website address" spellCheck={false} value={value}
+    onPointerDown={event => {
+      window.cancelAnimationFrame(frame.current);
+      const input = event.currentTarget;
+      const entering = leftWindow.current || document.activeElement !== input || !document.hasFocus();
+      press.current = entering && event.button === 0 && !event.shiftKey ? { x: event.clientX, y: event.clientY } : null;
+      leftWindow.current = false;
+      if (press.current) {
+        // A sibling WebView can leave this field's old selection in place.
+        // Let the ensuing mousedown start a fresh selection at the pointer.
+        input.focus({ preventScroll: true });
+        if (input.selectionStart !== input.selectionEnd) input.setSelectionRange(input.selectionStart, input.selectionStart);
+      }
+    }}
+    onPointerMove={event => { if (event.buttons & 1) cancelIfDragged(event.clientX, event.clientY); }}
+    onPointerUp={event => cancelIfDragged(event.clientX, event.clientY)}
+    onPointerCancel={() => { press.current = null; }}
+    onFocus={event => { if (!press.current) event.currentTarget.select(); }}
+    onBlur={() => { press.current = null; window.cancelAnimationFrame(frame.current); }}
+    onClick={event => {
+      if (!press.current) return;
+      press.current = null;
+      const input = event.currentTarget;
+      input.select();
+      // After returning from a sibling WebView, WebKit can still collapse the old
+      // selection *after* click. Finish the gesture before the next paint.
+      frame.current = window.requestAnimationFrame(() => {
+        if (document.activeElement === input && document.hasFocus() && input.value === value &&
+          (input.selectionStart !== 0 || input.selectionEnd !== value.length)) input.select();
+      });
+    }}
+    onKeyDown={event => {
+      window.cancelAnimationFrame(frame.current);
+      leftWindow.current = false;
+      if (event.key === "Escape") onDraft(null);
+    }}
+    onChange={event => onDraft(event.target.value)} />;
+}
+
 function CopyUrlButton({ url, onError }: { url: string; onError: (reason: unknown) => void }) {
   const [copied, setCopied] = useState(false);
   const resetTimer = useRef<number>();
@@ -67,7 +118,6 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   const [editingTab, setEditingTab] = useState("");
   const renameCancelled = useRef(false);
   const [draft, setDraft] = useState<string | null>(null);
-  const selectAddressOnClick = useRef(false);
   const [error, setError] = useState("");
   const [dialog, setDialog] = useState(false);
   const [chromeImport, setChromeImport] = useState<{ connection: Connection; ownerId: string; pageId: string } | null>(null);
@@ -332,21 +382,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
           event.preventDefault(); const address = webAddress(draft ?? url, url || owner.baseUrl);
           if (address) navigate(address); else setError("Invalid website URL");
         }}>
-          <input className="field h-9 min-w-0 flex-1 text-sm" aria-label="Website address" spellCheck={false} value={draft ?? url}
-            onPointerDown={event => {
-              selectAddressOnClick.current = event.button === 0 && !event.shiftKey &&
-                (document.activeElement !== event.currentTarget || !document.hasFocus());
-            }}
-            onFocus={event => { if (!selectAddressOnClick.current) event.currentTarget.select(); }}
-            onClick={event => {
-              const input = event.currentTarget;
-              // Let the first pointer gesture finish so a drag keeps its native selection.
-              if (selectAddressOnClick.current && input.selectionStart === input.selectionEnd) input.select();
-              selectAddressOnClick.current = false;
-            }}
-            onBlur={() => { selectAddressOnClick.current = false; }}
-            onChange={event => setDraft(event.target.value)}
-            onKeyDown={event => { if (event.key === "Escape") setDraft(null); }} />
+          <WebsiteAddressInput value={draft ?? url} onDraft={setDraft} />
           <button className="icon-button" title="Go to URL" aria-label="Go to URL"><ArrowRight className="h-4 w-4" /></button>
         </form>
         <CopyUrlButton key={`${page}:${url}`} url={url} onError={report} />
