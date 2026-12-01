@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Copy, ExternalLink, Loader2, X } from "lucide-react";
+import { Chrome, Copy, ExternalLink, Loader2, X } from "lucide-react";
 import { reviewClient } from "./client";
+import { ChromeSessionImportDialog, useChromeSessionImportSupported } from "./ChromeSessionImportDialog";
 import type { Connection, ForgeKind, OAuthStatus } from "./types";
 export function ConnectionDialog({
   existing,
@@ -15,9 +16,14 @@ export function ConnectionDialog({
   const [name, setName] = useState(existing?.displayName ?? "GitLab");
   const [base, setBase] = useState(existing?.baseUrl ?? "https://gitlab.com");
   const [clientId, setClientId] = useState(existing?.oauthClientId ?? "");
+  const [signInMethod, setSignInMethod] = useState<"oauth" | "chrome">("oauth");
   const [status, setStatus] = useState<OAuthStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [chromeConnection, setChromeConnection] = useState<Connection | null>(null);
+  const chromeImportSupported = useChromeSessionImportSupported(forge === "gitlab");
+  const importingChrome = chromeImportSupported && signInMethod === "chrome";
+  const persisted = useRef(existing);
   const active = useRef<string | null>(null);
   const saved = useRef(onSaved);
   saved.current = onSaved;
@@ -72,6 +78,19 @@ export function ConnectionDialog({
     active.current = null;
     onClose();
   };
+  const saveConnection = async () => {
+    const connection = await reviewClient.saveReviewConnection({
+      id: persisted.current?.id,
+      displayName: name,
+      baseUrl: base,
+      forge,
+      oauthClientId: importingChrome ? undefined : clientId.trim() || undefined,
+      enabled: existing?.enabled ?? true,
+    });
+    persisted.current = connection;
+    return connection;
+  };
+  if (chromeConnection) return <ChromeSessionImportDialog connection={chromeConnection} onClose={() => setChromeConnection(null)} onImported={value => saved.current(value)} />;
   return (
     <div
       className="modal-backdrop"
@@ -83,17 +102,16 @@ export function ConnectionDialog({
         className="modal-card max-w-lg"
         onSubmit={async (event) => {
           event.preventDefault();
+          if (busy) return;
           setBusy(true);
           setError(null);
           try {
-            const connection = await reviewClient.saveReviewConnection({
-              id: existing?.id,
-              displayName: name,
-              baseUrl: base,
-              forge,
-              oauthClientId: clientId || undefined,
-              enabled: existing?.enabled ?? true,
-            });
+            const connection = await saveConnection();
+            if (importingChrome) {
+              setChromeConnection(connection);
+              setBusy(false);
+              return;
+            }
             const next = await reviewClient.startOAuth(connection.id);
             active.current = next.id;
             setStatus(next);
@@ -105,7 +123,7 @@ export function ConnectionDialog({
       >
         <div className="flex items-center gap-3">
           <h2 className="text-lg font-semibold">
-            {existing ? "Edit connection" : "Add connection"}
+            {persisted.current ? "Edit connection" : "Add connection"}
           </h2>
           <button
             type="button"
@@ -122,7 +140,7 @@ export function ConnectionDialog({
             <select
               className="field mt-1"
               value={forge}
-              disabled={busy || Boolean(existing)}
+              disabled={busy || Boolean(persisted.current)}
               onChange={(event) => {
                 const value = event.target.value as ForgeKind;
                 setForge(value);
@@ -133,6 +151,7 @@ export function ConnectionDialog({
                     : "https://gitlab.com",
                 );
                 setClientId("");
+                setSignInMethod("oauth");
               }}
             >
               <option value="gitlab">GitLab</option>
@@ -154,11 +173,26 @@ export function ConnectionDialog({
               className="field mt-1"
               type="url"
               value={base}
-              disabled={busy || forge === "github" || Boolean(existing)}
+              disabled={busy || forge === "github" || Boolean(persisted.current)}
               onChange={(event) => setBase(event.target.value)}
             />
           </label>
-          <label className="block text-sm font-medium">
+          {chromeImportSupported && <fieldset disabled={busy}>
+            <legend className="mb-2 text-sm font-medium">Sign-in method</legend>
+            <div className="grid grid-cols-2 gap-2">
+              {([
+                { value: "oauth", label: "OAuth", Icon: ExternalLink },
+                { value: "chrome", label: "Import from Chrome", Icon: Chrome },
+              ] as const).map(({ value, label, Icon }) => <label key={value}
+                className={`flex min-h-12 cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-sm transition-colors focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 ${signInMethod === value ? "border-primary bg-primary/5 text-foreground" : "border-border text-muted-foreground hover:bg-accent"} ${busy ? "cursor-default opacity-60" : ""}`}>
+                <input type="radio" name="sign-in-method" value={value} checked={signInMethod === value}
+                  className="h-4 w-4 accent-primary" onChange={() => { setSignInMethod(value); setError(null); setStatus(null); }} />
+                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{label}</span>
+              </label>)}
+            </div>
+          </fieldset>}
+          {!importingChrome && <label className="block text-sm font-medium">
             OAuth client ID
             <input
               className="field mt-1"
@@ -167,7 +201,7 @@ export function ConnectionDialog({
               disabled={busy}
               onChange={(event) => setClientId(event.target.value)}
             />
-          </label>
+          </label>}
           {status?.userCode && (
             <div className="flex items-center justify-between rounded-lg border p-3">
               <code
@@ -208,8 +242,8 @@ export function ConnectionDialog({
             className="primary-button"
             disabled={busy || !name.trim() || !base.trim()}
           >
-            <ExternalLink className="h-4 w-4" />
-            Sign in with {forge === "github" ? "GitHub" : "GitLab"}
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : importingChrome ? <Chrome className="h-4 w-4" /> : <ExternalLink className="h-4 w-4" />}
+            {importingChrome ? "Continue with Chrome" : `Sign in with ${forge === "github" ? "GitHub" : "GitLab"}`}
           </button>
         </div>
       </form>

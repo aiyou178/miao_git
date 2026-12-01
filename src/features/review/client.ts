@@ -4,6 +4,10 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   Connection,
   ConnectionInput,
+  ChromeSessionProfiles,
+  ChromeSessionProfile,
+  ChromeSessionImportResult,
+  ChromeSessionBrowserContext,
   ReviewWebPanelBounds,
   ReviewLocalDiffRequest,
   ReviewWebPageOpenRequest,
@@ -196,6 +200,14 @@ export const reviewClient = {
     invoke<Connection[]>("gitlab_connection_list"),
   saveReviewConnection: (input: ConnectionInput): Promise<Connection> =>
     invoke<Connection>("gitlab_connection_save", { input }),
+  chromeSessionSupported: (): Promise<boolean> =>
+    invoke("chrome_session_supported"),
+  chromeSessionProfiles: (): Promise<ChromeSessionProfiles> =>
+    invoke("chrome_session_profiles"),
+  selectChromeSessionProfile: (): Promise<ChromeSessionProfile | null> =>
+    invoke("chrome_session_select_profile"),
+  importChromeSession: (connectionId: string, profileId: string, browserContext?: ChromeSessionBrowserContext): Promise<ChromeSessionImportResult> =>
+    invoke("chrome_session_import", { connectionId, profileId, ...browserContext }),
   websiteResource: <K extends keyof import("./types").WebsiteResources>(snapshot: import("./types").WebsiteSnapshot, kind: K, args: import("./types").WebsiteResources[K][0]) =>
     invoke<import("./types").WebsiteResources[K][1]>("github_website_resource", { ...snapshot, request: { kind, ...args } }),
   websitePatch: (connectionId: string, pageId: string, url: string) =>

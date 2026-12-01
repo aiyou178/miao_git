@@ -3087,18 +3087,22 @@ describe("ReviewPanel", () => {
     expect(client.gitlabConnections[0].authMethod).toBe("oauth");
   });
 
-  it("guides an expired web session to sign-in without showing the raw API error", async () => {
+  it("keeps an expired legacy session in reviews and offers its existing website and retry without opening OAuth", async () => {
     const client = new FakeReviewClient();
     const webConnection = {
       ...structuredClone(connection),
       hasToken: false,
     };
     client.gitlabConnections = [webConnection];
-    vi.spyOn(client, "listReviewMergeRequestPage").mockRejectedValue(
-      new Error("Review web session expired; sign in to continue"),
-    );
+    client.gitlabMergeRequests = [structuredClone(mergeRequest)];
+    const list = client.listReviewMergeRequestPage.bind(client);
+    let signedIn = false;
+    vi.spyOn(client, "listReviewMergeRequestPage").mockImplementation((id, query) => signedIn
+      ? list(id, query)
+      : Promise.reject(new Error("invalid input: GitLab web session expired; sign in to continue")));
     const onWebLoginRequired = vi.fn();
     const onOpenWebUrl = vi.fn();
+    const oauth = vi.spyOn(client, "startOAuth");
     render(
       <ReviewPanel
         onWebLoginRequired={onWebLoginRequired}
@@ -3107,14 +3111,156 @@ describe("ReviewPanel", () => {
     );
 
     expect(
-      await screen.findByRole("heading", { name: "Sign in to Review" }),
+      await screen.findByRole("heading", { name: "GitLab session unavailable" }),
     ).toBeVisible();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Connection" })).not.toBeInTheDocument();
     expect(onWebLoginRequired).toHaveBeenCalledWith(webConnection);
 
-    await userEvent.click(screen.getByRole("button", { name: "Open sign-in" }));
-    expect(screen.getByRole("dialog", { name: "Connection" })).toBeVisible();
-    expect(onOpenWebUrl).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Open GitLab website" }));
+    expect(onOpenWebUrl).toHaveBeenCalledExactlyOnceWith(connection.id, connection.baseUrl);
+    expect(screen.queryByRole("dialog", { name: "Connection" })).not.toBeInTheDocument();
+    signedIn = true;
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("heading", { name: mergeRequest.title })).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "GitLab session unavailable" })).not.toBeInTheDocument();
+    expect(oauth).not.toHaveBeenCalled();
+  });
+
+  it("shows a web-session permission failure as an error without treating the logged-in account as expired", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [{ ...structuredClone(connection), authMethod: "legacy", hasToken: false }];
+    const message = "MiaoGit operation failed: GitLab web session lacks permission for this action (403): insufficient_scope";
+    vi.spyOn(client, "listReviewMergeRequestPage").mockRejectedValue(new Error(message));
+    const required = vi.fn();
+    const oauth = vi.spyOn(client, "startOAuth");
+    render(<ReviewPanel onWebLoginRequired={required} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    expect(screen.queryByRole("heading", { name: "GitLab session unavailable" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Connection" })).not.toBeInTheDocument();
+    expect(required).not.toHaveBeenCalled();
+    expect(oauth).not.toHaveBeenCalled();
+  });
+
+  it("leaves an OAuth authorization failure distinct from the website session", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [{ ...structuredClone(connection), authMethod: "oauth", hasToken: false }];
+    const message = "invalid input: Authorization expired; sign in again";
+    vi.spyOn(client, "listReviewMergeRequestPage").mockRejectedValue(new Error(message));
+    const required = vi.fn();
+    render(<ReviewPanel onWebLoginRequired={required} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    expect(screen.queryByRole("heading", { name: "GitLab session unavailable" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Connection" })).not.toBeInTheDocument();
+    expect(required).not.toHaveBeenCalled();
+  });
+
+  it("refreshes catalog and the current review connection on reactivation without switching to the website's first connection", async () => {
+    const client = configuredClient();
+    const other = { ...structuredClone(connection), id: "other-account", displayName: "Other account" };
+    const otherMr = { ...structuredClone(mergeRequest), connectionId: other.id, iid: "8", title: "Selected account review" };
+    client.gitlabConnections.push(other);
+    client.gitlabMergeRequests.push(otherMr);
+    const catalog = vi.spyOn(client, "listReviewConnections");
+    const list = vi.spyOn(client, "listReviewMergeRequestPage");
+    const view = render(<ReviewPanel active />);
+    await screen.findByRole("heading", { name: mergeRequest.title });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
+    expect(catalog).toHaveBeenCalledOnce();
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Review connection" }), other.id);
+    await screen.findByRole("heading", { name: otherMr.title });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
+    view.rerender(<ReviewPanel active={false} />);
+    catalog.mockClear(); list.mockClear();
+    client.gitlabConnections[1] = { ...other, displayName: "Updated selected account", updatedAt: "2026-11-30T09:00:00Z" };
+    client.gitlabMergeRequests[1] = { ...otherMr, title: "Reloaded after website sign-in" };
+    view.rerender(<ReviewPanel active />);
+    expect(await screen.findByRole("button", { name: /Reloaded after website sign-in/ })).toBeVisible();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
+    expect(catalog).toHaveBeenCalledOnce();
+    expect(screen.getByRole("combobox", { name: "Review connection" })).toHaveValue(other.id);
+    expect(screen.getByRole("option", { name: "Updated selected account" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: otherMr.title })).toBeVisible();
+    expect(list.mock.calls.some(([id, query]) => id === other.id && query.perPage === 50)).toBe(true);
+    expect(list.mock.calls.every(([id]) => id === other.id)).toBe(true);
+    catalog.mockClear(); list.mockClear();
+    view.rerender(<ReviewPanel active />);
+    await act(async () => {});
+    expect(catalog).not.toHaveBeenCalled();
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it.each(["success", "failure"] as const)("discards an older same-connection list %s after reactivation succeeds", async outcome => {
+    const client = configuredClient();
+    client.gitlabConnections[0] = { ...client.gitlabConnections[0], authMethod: "legacy", hasToken: false };
+    const baseline = client.listReviewMergeRequestPage.bind(client);
+    const oldPage = await baseline(connection.id, { perPage: 50 });
+    oldPage.items[0].title = "Stale list before website login";
+    let resolveOld!: (page: typeof oldPage) => void;
+    let rejectOld!: (reason: Error) => void;
+    const pendingOld = new Promise<typeof oldPage>((resolve, reject) => { resolveOld = resolve; rejectOld = reject; });
+    let delayOld = false;
+    let oldRequests = 0;
+    vi.spyOn(client, "listReviewMergeRequestPage").mockImplementation((id, query) => {
+      if (delayOld && query.perPage === 50) { oldRequests += 1; return pendingOld; }
+      return baseline(id, query);
+    });
+    const oauth = vi.spyOn(client, "startOAuth");
+    const view = render(<ReviewPanel active />);
+    await screen.findByRole("heading", { name: mergeRequest.title });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
+    delayOld = true;
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(oldRequests).toBeGreaterThan(0));
+    view.rerender(<ReviewPanel active={false} />);
+    delayOld = false;
+    client.gitlabMergeRequests[0] = { ...client.gitlabMergeRequests[0], title: "Fresh list after website login" };
+    view.rerender(<ReviewPanel active />);
+    await screen.findByRole("button", { name: /Fresh list after website login/ });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
+    await act(async () => {
+      if (outcome === "failure") rejectOld(new Error("invalid input: GitLab web session expired; sign in to continue"));
+      else resolveOld(oldPage);
+    });
+    expect(screen.getByRole("button", { name: /Fresh list after website login/ })).toBeVisible();
+    expect(screen.getByRole("heading", { name: mergeRequest.title })).toBeVisible();
+    expect(screen.queryByText("Stale list before website login")).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "GitLab session unavailable" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Connection" })).not.toBeInTheDocument();
+    expect(oauth).not.toHaveBeenCalled();
+  });
+
+  it("lets the user refresh again when reactivation's catalog lookup fails while an older list was loading", async () => {
+    const client = configuredClient();
+    const baseline = client.listReviewMergeRequestPage.bind(client);
+    let rejectOld!: (reason: Error) => void;
+    const pendingOld = new Promise<Awaited<ReturnType<typeof baseline>>>((_resolve, reject) => { rejectOld = reject; });
+    let delayOld = false;
+    let pendingRequests = 0;
+    vi.spyOn(client, "listReviewMergeRequestPage").mockImplementation((id, query) => {
+      if (delayOld && query.perPage === 50) { pendingRequests += 1; return pendingOld; }
+      return baseline(id, query);
+    });
+    const catalog = vi.spyOn(client, "listReviewConnections");
+    const view = render(<ReviewPanel active />);
+    await screen.findByRole("heading", { name: mergeRequest.title });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
+    delayOld = true;
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(pendingRequests).toBeGreaterThan(0));
+    view.rerender(<ReviewPanel active={false} />);
+    catalog.mockRejectedValueOnce(new Error("Could not refresh the connection catalog"));
+    view.rerender(<ReviewPanel active />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not refresh the connection catalog");
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled();
+    await act(async () => rejectOld(new Error("invalid input: GitLab web session expired; sign in to continue")));
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not refresh the connection catalog");
+    delayOld = false;
+    client.gitlabMergeRequests[0] = { ...client.gitlabMergeRequests[0], title: "Manual retry after catalog failure" };
+    await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByRole("button", { name: /Manual retry after catalog failure/ })).toBeVisible();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled());
+    expect(screen.queryByRole("dialog", { name: "Connection" })).not.toBeInTheDocument();
   });
 
   it("creates a merge request from an existing Review branch", async () => {

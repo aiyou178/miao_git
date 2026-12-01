@@ -18,3 +18,65 @@ fn typed_wire_protocol_matches_client_operation_names_and_preserves_opaque_ids()
         panic!("wrong operation")
     }
 }
+
+#[test]
+fn chrome_import_wire_exposes_static_support_separately_from_profile_discovery() {
+    let picker: ReviewOperation =
+        serde_json::from_value(json!({"operation":"chrome_session_select_profile"})).unwrap();
+    assert!(matches!(
+        picker,
+        ReviewOperation::ChromeSessionSelectProfile
+    ));
+    for (operation, expected) in [
+        ("chrome_session_supported", true),
+        ("chrome_session_profiles", false),
+    ] {
+        let value: ReviewOperation =
+            serde_json::from_value(json!({"operation":operation})).unwrap();
+        assert_eq!(
+            matches!(value, ReviewOperation::ChromeSessionSupported),
+            expected
+        );
+        if !expected {
+            assert!(matches!(value, ReviewOperation::ChromeSessionProfiles));
+        }
+    }
+    let value: ReviewOperation = serde_json::from_value(json!({
+        "operation":"chrome_session_import",
+        "args":{"connectionId":"site", "profileId":"Default", "browserConnectionId":"owner", "pageId":"page-2"}
+    })).unwrap();
+    match value {
+        ReviewOperation::ChromeSessionImport {
+            connection_id,
+            profile_id,
+            browser_connection_id,
+            page_id,
+        } => {
+            assert_eq!(connection_id, "site");
+            assert_eq!(profile_id, "Default");
+            assert_eq!(browser_connection_id.as_deref(), Some("owner"));
+            assert_eq!(page_id.as_deref(), Some("page-2"));
+        }
+        _ => panic!("wrong import operation"),
+    }
+}
+
+#[test]
+fn chrome_profile_catalog_exposes_permission_recovery_as_normal_typed_state() {
+    let catalog = super::super::types::ChromeSessionProfiles {
+        supported: true,
+        profiles: vec![super::super::chrome_session_import::ChromeProfile {
+            id: "Default".into(),
+            name: "Default".into(),
+        }],
+        access_required: true,
+    };
+    assert_eq!(
+        serde_json::to_value(catalog).unwrap(),
+        json!({
+            "supported":true,
+            "profiles":[{"id":"Default","name":"Default"}],
+            "accessRequired":true
+        })
+    );
+}

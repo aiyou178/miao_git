@@ -56,6 +56,17 @@ export class FakeReviewClient implements ReviewClient {
     return { id, connectionId: this.oauthConnectionId, state: this.oauthState };
   }
   async cancelOAuth(_id: string) {}
+  chromeProfiles: import("../../features/review/types").ChromeSessionProfiles = { supported: false, profiles: [] };
+  async chromeSessionSupported() { return this.chromeProfiles.supported; }
+  async chromeSessionProfiles() { return structuredClone(this.chromeProfiles); }
+  async selectChromeSessionProfile(): Promise<import("../../features/review/types").ChromeSessionProfile | null> { return null; }
+  async importChromeSession(connectionId: string, _profileId: string, _browserContext?: import("../../features/review/types").ChromeSessionBrowserContext): Promise<import("../../features/review/types").ChromeSessionImportResult> {
+    const previous = this.gitlabConnections.find(item => item.id === connectionId);
+    if (!previous) throw new Error("Connection not found");
+    const connection = { ...previous, authState: "ready", authMethod: previous.authMethod === "oauth" ? "oauth" : "web_session" };
+    this.gitlabConnections = this.gitlabConnections.map(item => item.id === connectionId ? connection : item);
+    return { connection: structuredClone(connection), importedCookies: 2 };
+  }
   async getCapabilities(_connectionId: string, _projectId?: string) {
     return {
       comments: true,
@@ -321,7 +332,8 @@ export class FakeReviewClient implements ReviewClient {
     const connection: Connection = {
       id: input.id ?? `gitlab-${this.gitlabConnections.length + 1}`,
       forge: input.forge ?? "gitlab",
-      oauthClientId: input.oauthClientId,
+      authMethod: previous?.authMethod,
+      oauthClientId: input.oauthClientId ?? previous?.oauthClientId,
       displayName: input.displayName,
       baseUrl: input.baseUrl,
       apiBaseUrl: `${input.baseUrl.replace(/\/$/, "")}/api/v4/`,

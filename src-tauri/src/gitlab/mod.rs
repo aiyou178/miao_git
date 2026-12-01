@@ -5,6 +5,7 @@ use crate::git::metadata::{apply_numstat, parse_name_status};
 #[path = "../test/git/cache.rs"]
 mod cache_tests;
 use crate::git::diff_cache;
+mod chrome_session;
 mod markdown;
 mod web_session_store;
 
@@ -4891,6 +4892,8 @@ impl GitLabService {
         let store_id = store_id.to_owned();
         let service = self.clone();
         tauri::async_runtime::spawn(async move {
+            let store_lock = service.web_session_restore_lock(&store_id);
+            let _store_guard = store_lock.lock().await;
             let Ok(cookies) = read_platform_web_session_cookies(&app, &store_id).await else {
                 return;
             };

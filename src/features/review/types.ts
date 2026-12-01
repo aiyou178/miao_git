@@ -73,6 +73,27 @@ export interface ConnectionInput {
   enabled?: boolean;
 }
 
+export interface ChromeSessionProfile {
+  id: string;
+  name: string;
+}
+
+export interface ChromeSessionProfiles {
+  supported: boolean;
+  profiles: ChromeSessionProfile[];
+  accessRequired?: boolean;
+}
+
+export interface ChromeSessionImportResult {
+  connection: Connection;
+  importedCookies: number;
+}
+
+export interface ChromeSessionBrowserContext {
+  browserConnectionId: string;
+  pageId: string;
+}
+
 export interface ReviewWebPanelBounds {
   x: number;
   y: number;

@@ -22,6 +22,15 @@ pub enum ReviewOperation {
     ConnectionSave {
         input: ForgeConnectionInput,
     },
+    ChromeSessionSupported,
+    ChromeSessionProfiles,
+    ChromeSessionSelectProfile,
+    ChromeSessionImport {
+        connection_id: String,
+        profile_id: String,
+        browser_connection_id: Option<String>,
+        page_id: Option<String>,
+    },
     WebLoginStart {
         connection_id: String,
     },
@@ -594,6 +603,43 @@ pub async fn review_invoke(
         }
         ConnectionList => return encode(forge.connections()),
         ConnectionSave { input } => return encode(forge.save_connection(input.clone())),
+        ChromeSessionSupported => return encode(Ok(cfg!(target_os = "macos"))),
+        ChromeSessionSelectProfile => {
+            return encode(super::chrome_session_import::select_profile(app.clone()).await);
+        }
+        ChromeSessionProfiles => {
+            let (profiles, access_required) = if cfg!(target_os = "macos") {
+                tokio::task::spawn_blocking(super::chrome_session_import::discover_profiles)
+                    .await
+                    .map_err(|_| "Could not inspect Chrome profiles".to_owned())?
+                    .map_err(command_error)?
+            } else {
+                (Vec::new(), false)
+            };
+            return encode(Ok(super::types::ChromeSessionProfiles {
+                supported: cfg!(target_os = "macos"),
+                profiles,
+                access_required,
+            }));
+        }
+        ChromeSessionImport {
+            connection_id,
+            profile_id,
+            browser_connection_id,
+            page_id,
+        } => {
+            return encode(
+                forge
+                    .gitlab
+                    .import_chrome_session(
+                        connection_id,
+                        profile_id,
+                        browser_connection_id.as_deref(),
+                        page_id.as_deref(),
+                    )
+                    .await,
+            );
+        }
         ConnectionDelete { connection_id } => {
             return encode(forge.delete_connection(connection_id).await)
         }

@@ -20,6 +20,7 @@ which = "8.0.0"
 rusqlite = { version = "0.39.0", features = ["bundled"] }
 base64 = "0.22.1"
 chrono = { version = "0.4.39", features = ["serde"] }
+cookie = "0.18.2"
 futures-util = "0.3.31"
 keyring = { version = "4.1.5", features = ["apple-native-keyring-store", "windows-native-keyring-store", "linux-keyutils-keyring-store"] }
 parking_lot = "0.12.3"
@@ -49,6 +50,7 @@ zeroize = "1.8.1"
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
 objc2 = "0.6.4"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSButton", "NSControl", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
-objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSDictionary", "NSHTTPCookie", "NSString", "NSURL", "NSUUID"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSApplication", "NSButton", "NSControl", "NSEvent", "NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSDictionary", "NSHTTPCookie", "NSPathUtilities", "NSString", "NSURL", "NSUUID"] }
 objc2-web-kit = { version = "0.3.2", features = ["block2", "WKHTTPCookieStore", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore"] }
+security-framework = "3.7.0"

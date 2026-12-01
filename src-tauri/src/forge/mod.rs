@@ -1,3 +1,4 @@
+pub(crate) mod chrome_session_import;
 pub mod commands;
 mod contracts;
 pub mod github;
