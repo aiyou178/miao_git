@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, Copy, ExternalLink, Globe, Loader2, Pencil, Plus, RotateCw, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, Copy, ExternalLink, Globe, Loader2, Pencil, Plus, RotateCw, X } from "lucide-react";
 import { ConnectionDialog } from "../features/review/ConnectionDialog";
 import { ChromeSessionImportDialog, useChromeSessionImportSupported } from "../features/review/ChromeSessionImportDialog";
 import { reviewClient } from "../features/review/client";
@@ -25,6 +25,36 @@ function enqueue(operation: () => Promise<void>) {
   return pending;
 }
 
+function CopyUrlButton({ url, onError }: { url: string; onError: (reason: unknown) => void }) {
+  const [copied, setCopied] = useState(false);
+  const resetTimer = useRef<number>();
+  const attempt = useRef(0);
+  useEffect(() => () => {
+    attempt.current++;
+    window.clearTimeout(resetTimer.current);
+  }, []);
+
+  const copy = async () => {
+    const current = ++attempt.current;
+    try {
+      await navigator.clipboard.writeText(url);
+      if (current !== attempt.current) return;
+      setCopied(true);
+      window.clearTimeout(resetTimer.current);
+      resetTimer.current = window.setTimeout(() => setCopied(false), 2000);
+    } catch (reason) {
+      if (current !== attempt.current) return;
+      setCopied(false);
+      onError(reason);
+    }
+  };
+  return <button type="button" className={`icon-button shrink-0 ${copied ? "w-auto gap-1 px-2" : ""}`}
+    aria-label="Copy URL" title={copied ? "Copied" : "Copy URL"} onClick={copy}>
+    {copied ? <Check aria-hidden="true" className="h-4 w-4 text-primary" /> : <Copy aria-hidden="true" className="h-4 w-4" />}
+    <span role="status" className={copied ? "text-xs" : "sr-only"}>{copied ? "Copied" : ""}</span>
+  </button>;
+}
+
 export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail, onActivate, ready, catalogError, onOwner, onRefresh, target, onTargetHandled }: {
   active: boolean; owner?: Connection; connections: Connection[]; tabsOpen: boolean; ready: boolean; catalogError: string;
   tabRail: HTMLElement | null; onActivate: () => void;
@@ -37,6 +67,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   const [editingTab, setEditingTab] = useState("");
   const renameCancelled = useRef(false);
   const [draft, setDraft] = useState<string | null>(null);
+  const selectAddressOnClick = useRef(false);
   const [error, setError] = useState("");
   const [dialog, setDialog] = useState(false);
   const [chromeImport, setChromeImport] = useState<{ connection: Connection; ownerId: string; pageId: string } | null>(null);
@@ -301,10 +332,24 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
           event.preventDefault(); const address = webAddress(draft ?? url, url || owner.baseUrl);
           if (address) navigate(address); else setError("Invalid website URL");
         }}>
-          <input className="field h-9 min-w-0 flex-1 text-sm" aria-label="Website address" spellCheck={false} value={draft ?? url} onFocus={event => event.target.select()} onChange={event => setDraft(event.target.value)} onKeyDown={event => { if (event.key === "Escape") setDraft(null); }} />
+          <input className="field h-9 min-w-0 flex-1 text-sm" aria-label="Website address" spellCheck={false} value={draft ?? url}
+            onPointerDown={event => {
+              selectAddressOnClick.current = event.button === 0 && !event.shiftKey &&
+                (document.activeElement !== event.currentTarget || !document.hasFocus());
+            }}
+            onFocus={event => { if (!selectAddressOnClick.current) event.currentTarget.select(); }}
+            onClick={event => {
+              const input = event.currentTarget;
+              // Let the first pointer gesture finish so a drag keeps its native selection.
+              if (selectAddressOnClick.current && input.selectionStart === input.selectionEnd) input.select();
+              selectAddressOnClick.current = false;
+            }}
+            onBlur={() => { selectAddressOnClick.current = false; }}
+            onChange={event => setDraft(event.target.value)}
+            onKeyDown={event => { if (event.key === "Escape") setDraft(null); }} />
           <button className="icon-button" title="Go to URL" aria-label="Go to URL"><ArrowRight className="h-4 w-4" /></button>
         </form>
-        <button className="icon-button" aria-label="Copy URL" title="Copy URL" onClick={() => void navigator.clipboard.writeText(url).catch(report)}><Copy className="h-4 w-4" /></button>
+        <CopyUrlButton key={`${page}:${url}`} url={url} onError={report} />
         {route || patch ? <button className="icon-button" aria-label="View diff on website" title="View diff on website" onClick={() => navigate(url, true)}><Globe className="h-4 w-4" /></button>
           : <button className="icon-button" aria-label="Reload website" title="Reload website" onClick={() => void reviewClient.reloadReviewWebPanel(owner.id, page).catch(report)}><RotateCw className="h-4 w-4" /></button>}
         <button className="icon-button" aria-label="Open in system browser" title="Open in system browser" onClick={() => void reviewClient.openReviewExternal(owner.id, url).catch(report)}><ExternalLink className="h-4 w-4" /></button>

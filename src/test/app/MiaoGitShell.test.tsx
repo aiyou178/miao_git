@@ -52,6 +52,72 @@ function storedPages() {
 }
 
 describe("MiaoGit shell", () => {
+  it("selects the website address on entry and leaves caret placement and dragging native", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const user = userEvent.setup();
+    render(<MiaoGitShell />);
+    const input = await screen.findByRole<HTMLInputElement>("textbox", { name: "Website address" });
+    const selection = () => [input.selectionStart, input.selectionEnd];
+
+    await user.pointer({ target: input, offset: 6, keys: "[MouseLeft]" });
+    expect(selection()).toEqual([0, input.value.length]);
+    await user.pointer({ target: input, offset: 12, keys: "[MouseLeft]" });
+    expect(selection()).toEqual([12, 12]);
+    const original = input.value;
+    await user.keyboard("x");
+    expect(input.value).toBe(original.slice(0, 12) + "x" + original.slice(12));
+
+    await user.tab();
+    await user.pointer([
+      { target: input, offset: 8, keys: "[MouseLeft>]" },
+      { target: input, offset: 14 },
+      { keys: "[/MouseLeft]" },
+    ]);
+    expect(selection()).toEqual([8, 14]);
+    await user.tab();
+    await user.tab({ shift: true });
+    expect(input).toHaveFocus();
+    expect(selection()).toEqual([0, input.value.length]);
+  });
+
+  it("confirms completed URL copies, restarts the feedback on repeat and reports a failed copy", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    userEvent.setup();
+    const write = vi.spyOn(navigator.clipboard, "writeText");
+    let finish!: () => void;
+    write.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    render(<MiaoGitShell />);
+    const button = await screen.findByRole("button", { name: "Copy URL" });
+    const address = screen.getByRole<HTMLInputElement>("textbox", { name: "Website address" });
+    const currentUrl = address.value;
+    fireEvent.change(address, { target: { value: "https://unsubmitted.example/" } });
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(button);
+      expect(write).toHaveBeenCalledWith(currentUrl);
+      expect(screen.queryByText("Copied")).toBeNull();
+      await act(async () => finish());
+      expect(screen.getByText("Copied")).toBeVisible();
+      act(() => vi.advanceTimersByTime(1500));
+      write.mockResolvedValueOnce();
+      await act(async () => { fireEvent.click(button); });
+      act(() => vi.advanceTimersByTime(1500));
+      expect(screen.getByText("Copied")).toBeVisible();
+      act(() => vi.advanceTimersByTime(500));
+      expect(screen.queryByText("Copied")).toBeNull();
+
+      write.mockRejectedValueOnce(new Error("Clipboard unavailable"));
+      await act(async () => { fireEvent.click(button); });
+      expect(screen.getByRole("alert")).toHaveTextContent("Clipboard unavailable");
+      expect(screen.queryByText("Copied")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      write.mockRestore();
+    }
+  });
+
   it("keeps compact tabs clickable and handles numbered shortcuts from native UI and websites", async () => {
     const client = new FakeReviewClient();
     client.gitlabConnections = [connection];
