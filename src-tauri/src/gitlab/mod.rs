@@ -6,6 +6,8 @@ use crate::git::metadata::{apply_numstat, parse_name_status};
 mod cache_tests;
 use crate::git::diff_cache;
 mod chrome_session;
+#[cfg(target_os = "macos")]
+mod macos_panel_host;
 mod markdown;
 mod web_session_store;
 
@@ -718,9 +720,7 @@ impl GitLabService {
                 if let Some(sibling_page_id) = sibling_label.strip_prefix(&sibling_prefix) {
                     self.persist_web_panel_url(id, sibling_page_id, &sibling);
                 }
-                sibling
-                    .hide()
-                    .map_err(|error| AppError::Runtime(error.to_string()))?;
+                prepare_panel_host(&sibling, false)?;
             }
         }
         self.web_panel_active_pages
@@ -1071,6 +1071,8 @@ impl GitLabService {
             }
             webview
         };
+        // Wry computes bounds in its current native superview's coordinates.
+        prepare_panel_host(&webview, true)?;
         webview
             .set_bounds(tauri::Rect {
                 position: panel_position.into(),
@@ -1104,9 +1106,7 @@ impl GitLabService {
                 validate_web_page_id(page_id)?;
                 if let Some(webview) = app.get_webview(&web_panel_label(id, page_id)) {
                     self.persist_web_panel_url(id, page_id, &webview);
-                    webview
-                        .hide()
-                        .map_err(|error| AppError::Runtime(error.to_string()))?;
+                    prepare_panel_host(&webview, false)?;
                 }
             } else {
                 let prefix = web_panel_connection_prefix(id);
@@ -1115,9 +1115,7 @@ impl GitLabService {
                         if let Some(sibling_page_id) = label.strip_prefix(&prefix) {
                             self.persist_web_panel_url(id, sibling_page_id, &webview);
                         }
-                        webview
-                            .hide()
-                            .map_err(|error| AppError::Runtime(error.to_string()))?;
+                        prepare_panel_host(&webview, false)?;
                     }
                 }
             }
@@ -1152,9 +1150,7 @@ impl GitLabService {
         }
         for (label, webview) in app.webviews() {
             if label.starts_with(GITLAB_WEB_PANEL_LABEL_PREFIX) {
-                webview
-                    .hide()
-                    .map_err(|error| AppError::Runtime(error.to_string()))?;
+                prepare_panel_host(&webview, false)?;
             }
         }
         self.web_panel_active_pages.lock().clear();
@@ -1175,6 +1171,14 @@ impl GitLabService {
         let Some(app) = self.app.as_ref() else {
             return Ok(());
         };
+        if !self
+            .web_panel_active_pages
+            .lock()
+            .get(id)
+            .is_some_and(|active| active == page_id)
+        {
+            return Ok(());
+        }
         let (panel_position, panel_size) = web_panel_layout(app, &bounds)?;
         let Some(webview) = app.get_webview(&web_panel_label(id, page_id)) else {
             return Ok(());
@@ -6717,6 +6721,50 @@ fn filter_cached_merge_requests(
 
 fn token_account(id: &str) -> String {
     format!("gitlab:{id}:access-token")
+}
+
+fn prepare_panel_host(webview: &tauri::Webview, visible: bool) -> AppResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSView;
+        use objc2_web_kit::WKWebView;
+
+        // Keep Tauri's logical owner for tab navigation, IPC and closing. Only
+        // the native superview changes. A hidden sibling in the main NSWindow
+        // can still become its first responder after a delayed website focus.
+        let owner = webview.window();
+        let (done, completion) = std::sync::mpsc::sync_channel(1);
+        webview
+            .with_webview(move |platform| {
+                // SAFETY: this callback runs on AppKit's thread. Tauri owns both views.
+                let panel = unsafe { &*platform.inner().cast::<WKWebView>() };
+                let result = if visible {
+                    owner
+                        .ns_view()
+                        .map_err(|error| error.to_string())
+                        .map(|host| {
+                            macos_panel_host::attach(panel, unsafe { &*host.cast::<NSView>() });
+                        })
+                } else {
+                    macos_panel_host::park(panel).map_err(str::to_owned)
+                };
+                let _ = done.send(result);
+            })
+            .map_err(|error| AppError::Runtime(error.to_string()))?;
+        completion
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|error| AppError::Runtime(format!("Website window handoff failed: {error}")))?
+            .map_err(AppError::Runtime)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if !visible {
+            webview
+                .hide()
+                .map_err(|error| AppError::Runtime(error.to_string()))?;
+        }
+        Ok(())
+    }
 }
 
 fn focus_shell_after_hide(app: &AppHandle) -> AppResult<()> {

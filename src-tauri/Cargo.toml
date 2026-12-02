@@ -12,6 +12,12 @@ rust-version = "1.95"
 name = "miaogit_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# AppKit and WebKit require the process main thread for this regression.
+[[test]]
+name = "web_panel_focus"
+path = "src/test/app/web_panel_focus.rs"
+harness = false
+
 [build-dependencies]
 tauri-build = { version = "2.5.6", features = [] }
 
