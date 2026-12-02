@@ -1,0 +1,137 @@
+#[cfg(target_os = "macos")]
+#[path = "../../gitlab/macos_panel_host.rs"]
+mod macos_panel_host;
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::{
+        cell::Cell,
+        ptr,
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+
+    use block2::RcBlock;
+    use objc2::{rc::Retained, runtime::AnyObject, MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{NSApplication, NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask};
+    use objc2_foundation::{NSDate, NSError, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
+    use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
+
+    use super::macos_panel_host::{attach, park};
+
+    fn wait_for<T>(mut completed: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(value) = completed() {
+                return value;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "WebKit did not complete the local request"
+            );
+            NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
+        }
+    }
+
+    fn javascript(page: &WKWebView, script: &str) -> String {
+        let reply = Rc::new(Cell::new(None));
+        let result = reply.clone();
+        let callback = RcBlock::new(move |object: *mut AnyObject, error: *mut NSError| {
+            let value = unsafe { object.as_ref() }
+                .and_then(|v| v.downcast_ref::<NSString>())
+                .map(ToString::to_string);
+            result.set(Some((error.is_null(), value)));
+        });
+        unsafe {
+            page.evaluateJavaScript_completionHandler(&NSString::from_str(script), Some(&callback));
+        }
+        let (ok, value) = wait_for(|| reply.take());
+        assert!(ok, "local JavaScript evaluation failed");
+        value.expect("expected a string from the local document")
+    }
+
+    fn is_responder(window: &NSWindow, view: &NSView) -> bool {
+        window.firstResponder().is_some_and(|r| {
+            r.downcast_ref::<NSView>()
+                .is_some_and(|v| ptr::eq(v, view) || v.isDescendantOf(view))
+        })
+    }
+
+    pub fn regression() {
+        let mtm = MainThreadMarker::new().unwrap();
+        let _app = NSApplication::sharedApplication(mtm);
+        let frame = NSRect::new(NSPoint::ZERO, NSSize::new(400., 300.));
+        // Both windows remain offscreen; no user sessions or network are involved.
+        let main = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                frame,
+                NSWindowStyleMask::Titled,
+                NSBackingStoreType::Buffered,
+                true,
+            )
+        };
+        let home = main.contentView().unwrap();
+        let make_page = || -> Retained<WKWebView> {
+            unsafe {
+                let config = WKWebViewConfiguration::new(mtm);
+                config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
+                WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config)
+            }
+        };
+        let shell = make_page();
+        let site = make_page();
+        home.addSubview(&shell);
+        home.addSubview(&site);
+        unsafe {
+            site.loadHTMLString_baseURL(
+                &NSString::from_str("<input id='draft' value='website draft'>"),
+                None,
+            );
+        }
+        wait_for(|| (!unsafe { site.isLoading() }).then_some(()));
+        assert_eq!(
+            javascript(&site, "draft.value += '!'; draft.value"),
+            "website draft!"
+        );
+
+        for _ in 0..2 {
+            park(&site).unwrap();
+            park(&site).unwrap();
+            let hidden = site
+                .window()
+                .expect("Wry requires a window for background requests");
+            assert!(!ptr::eq(&*main, &*hidden));
+            assert!(
+                site.isHidden()
+                    && !hidden.isVisible()
+                    && !hidden.canBecomeKeyWindow()
+                    && !hidden.canBecomeMainWindow()
+            );
+            assert!(main.makeFirstResponder(Some(&shell)));
+            assert!(is_responder(&main, &shell));
+
+            // Emulate a page requesting keyboard focus after the user starts typing.
+            assert_eq!(
+                javascript(&site, "draft.focus(); draft.value"),
+                "website draft!"
+            );
+            hidden.makeFirstResponder(Some(&site));
+            assert!(is_responder(&main, &shell));
+
+            attach(&site, &home);
+            site.setHidden(false);
+            assert!(ptr::eq(&*site.window().unwrap(), &*main));
+            assert!(main.makeFirstResponder(Some(&site)) && is_responder(&main, &site));
+            assert_eq!(
+                javascript(&site, "draft.focus(); draft.value"),
+                "website draft!"
+            );
+        }
+    }
+}
+
+fn main() {
+    #[cfg(target_os = "macos")]
+    objc2::rc::autoreleasepool(|_| macos::regression());
+}

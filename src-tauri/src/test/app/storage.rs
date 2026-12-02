@@ -1,0 +1,232 @@
+use super::*;
+
+#[tokio::test]
+async fn shutdown_always_finishes_even_when_cleanup_panics_or_stalls() {
+    assert_eq!(
+        bounded_shutdown(async {}, Duration::from_secs(1)).await,
+        ShutdownOutcome::Completed
+    );
+    assert_eq!(
+        bounded_shutdown(
+            async { panic!("synthetic cleanup failure") },
+            Duration::from_secs(1)
+        )
+        .await,
+        ShutdownOutcome::Panicked
+    );
+    assert_eq!(
+        bounded_shutdown(std::future::pending(), Duration::from_millis(5)).await,
+        ShutdownOutcome::TimedOut
+    );
+}
+
+fn database(root: &Path, profile: &str) -> (PathBuf, Connection) {
+    let path = root
+        .join("WebsiteDataStore")
+        .join(profile)
+        .join("Origins/a/a/LocalStorage/localstorage.sqlite3");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    connection.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE ItemTable (key TEXT UNIQUE, value BLOB);
+         INSERT INTO ItemTable VALUES ('draft', 'keep my unsent draft'), ('session', 'synthetic-session'), ('cache', zeroblob(65536));",
+    ).unwrap();
+    (path, connection)
+}
+
+#[test]
+fn busy_reader_preserves_data_then_retries_and_reclaims_wal() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = uuid::Uuid::new_v4().to_string();
+    let (path, writer) = database(root.path(), &profile);
+    let reader = Connection::open(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT * FROM ItemTable")
+        .unwrap();
+    for _ in 0..80 {
+        writer
+            .execute(
+                "UPDATE ItemTable SET value=randomblob(65536) WHERE key='cache'",
+                [],
+            )
+            .unwrap();
+    }
+    let before = file_bytes(&sidecar(&path, "-wal"));
+    assert!(before > 4 * 1024 * 1024);
+    let blocked = scan(root.path(), true);
+    assert!(blocked.complete);
+    assert_eq!(blocked.files.len(), 1);
+    assert_eq!(blocked.files[0].checkpoint, Checkpoint::Busy);
+    assert!(file_bytes(&sidecar(&path, "-wal")) >= before);
+    let latest: Vec<u8> = writer
+        .query_row("SELECT value FROM ItemTable WHERE key='cache'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    drop(reader);
+    let retried = scan(root.path(), true);
+    assert_eq!(retried.files[0].checkpoint, Checkpoint::Truncated);
+    assert_eq!(retried.total_wal_bytes, 0);
+    assert!(retried.reclaimed_bytes >= before);
+    assert_eq!(
+        writer
+            .query_row::<String, _, _>("SELECT value FROM ItemTable WHERE key='draft'", [], |row| {
+                row.get(0)
+            })
+            .unwrap(),
+        "keep my unsent draft"
+    );
+    assert_eq!(
+        writer
+            .query_row::<String, _, _>(
+                "SELECT value FROM ItemTable WHERE key='session'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        "synthetic-session"
+    );
+    assert_eq!(
+        writer
+            .query_row::<Vec<u8>, _, _>(
+                "SELECT value FROM ItemTable WHERE key='cache'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        latest
+    );
+    writer
+        .execute(
+            "UPDATE ItemTable SET value='after checkpoint' WHERE key='draft'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(scan(root.path(), true).total_wal_bytes, 0);
+}
+
+#[test]
+fn detects_aggregate_profile_pressure_not_only_one_database() {
+    let make = |profile: &str, bytes| WalFile {
+        profile: profile.into(),
+        database_bytes: 4096,
+        wal_bytes_before: bytes,
+        wal_bytes: bytes,
+        checkpoint: Checkpoint::Busy,
+    };
+    let snapshot = Snapshot {
+        files: vec![
+            make("one", PROFILE_WAL_BYTES - 4096),
+            make("one", 8192),
+            make("two", 8192),
+        ],
+        complete: true,
+        ..Default::default()
+    };
+    assert_eq!(paused_profiles(&snapshot), HashSet::from(["one".into()]));
+}
+
+#[test]
+fn only_accepts_owned_localstorage_layouts() {
+    let root = Path::new("/owned/webkit");
+    let profile = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        local_storage_profile(
+            root,
+            &root.join(format!(
+                "WebsiteDataStore/{profile}/Origins/a/a/LocalStorage/localstorage.sqlite3"
+            ))
+        ),
+        Some(profile)
+    );
+    assert_eq!(
+        local_storage_profile(
+            root,
+            &root.join("WebsiteData/Default/a/a/LocalStorage/localstorage.sqlite3")
+        ),
+        Some("default".into())
+    );
+    for path in [
+        "/other/WebsiteData/Default/a/LocalStorage/localstorage.sqlite3",
+        "/owned/webkit/WebsiteDataStore/not-a-uuid/Origins/a/LocalStorage/localstorage.sqlite3",
+        "/owned/webkit/WebsiteData/Default/a/IndexedDB/localstorage.sqlite3",
+        "/owned/webkit/WebsiteData/../LocalStorage/localstorage.sqlite3",
+        "/owned/webkit/WebsiteData/Default/a/LocalStorage/cookies.sqlite",
+    ] {
+        assert!(
+            local_storage_profile(root, Path::new(path)).is_none(),
+            "{path}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn skips_symlink_profiles_and_refuses_sidecar_symlinks() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let profile = uuid::Uuid::new_v4().to_string();
+    let (path, writer) = database(outside.path(), &profile);
+    std::fs::create_dir(root.path().join("WebsiteDataStore")).unwrap();
+    symlink(
+        outside.path().join("WebsiteDataStore").join(&profile),
+        root.path().join("WebsiteDataStore").join(&profile),
+    )
+    .unwrap();
+    let before = file_bytes(&sidecar(&path, "-wal"));
+    assert!(scan(root.path(), true).files.is_empty());
+    assert_eq!(file_bytes(&sidecar(&path, "-wal")), before);
+    drop(writer);
+    let target = outside.path().join("unrelated");
+    std::fs::write(&target, "keep").unwrap();
+    symlink(&target, sidecar(&path, "-wal")).unwrap();
+    assert_eq!(checkpoint(&path), Checkpoint::Failed);
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "keep");
+}
+
+#[test]
+fn scan_and_diagnostic_output_are_bounded_and_ignore_other_databases() {
+    let root = tempfile::tempdir().unwrap();
+    for _ in 0..=MAX_DATABASES {
+        let (_, connection) = database(root.path(), &uuid::Uuid::new_v4().to_string());
+        drop(connection);
+    }
+    let snapshot = scan(root.path(), true);
+    assert!(!snapshot.complete);
+    assert_eq!(snapshot.files.len(), MAX_DATABASES);
+    let json = serde_json::to_string(&snapshot).unwrap();
+    assert!(json.len() < 64 * 1024);
+    assert!(!json.contains("keep my unsent draft"));
+    let report = root.path().join("health.json");
+    write_report(&report, &snapshot).unwrap();
+    write_report(&report, &snapshot).unwrap();
+    assert_eq!(std::fs::read_to_string(report).unwrap(), json);
+}
+
+#[test]
+fn app_database_checkpoint_preserves_committed_state() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("miaogit.sqlite");
+    let db = Database::open(&path).unwrap();
+    let inspect = Connection::open(&path).unwrap();
+    inspect
+        .execute(
+            "INSERT INTO app_metadata(key,value,updated_at) VALUES('storage-test','keep','now')",
+            [],
+        )
+        .unwrap();
+    db.maintain_wal();
+    assert_eq!(file_bytes(&sidecar(&path, "-wal")), 0);
+    assert_eq!(
+        inspect
+            .query_row::<String, _, _>(
+                "SELECT value FROM app_metadata WHERE key='storage-test'",
+                [],
+                |row| row.get(0)
+            )
+            .unwrap(),
+        "keep"
+    );
+}

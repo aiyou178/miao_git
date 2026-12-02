@@ -8,6 +8,7 @@ MiaoGit (喵叽) is a Tauri desktop application for working on the real GitLab a
 - `src-tauri/src/git/` and `src-tauri/src/review/`: shared Git objects, diff/cache and Markdown preparation.
 - `src-tauri/src/gitlab/`: existing GitLab API and legacy-session compatibility; retain GitLab-specific operations.
 - `src-tauri/src/db/`: shared SQLite persistence and transactional migration; `db.rs` retains compatibility operations.
+- `src-tauri/src/storage/`: website LocalStorage write budgets and lock-aware WAL monitoring/maintenance. Never unlink live WebKit databases or sidecars.
 - `src/features/review/`: shared review UI, typed native client and view-local interaction.
 - `src/app/` and `src/styles/`: app shell, appearance and styles.
 - `src/test/`: all TypeScript tests, helpers, mocks, fixtures and Vitest configuration.
@@ -36,6 +37,7 @@ MiaoGit (喵叽) is a Tauri desktop application for working on the real GitLab a
 ```sh
 npm ci
 npm run check:layout
+npm run check:storage
 npm run typecheck:test
 npm run build
 npm test

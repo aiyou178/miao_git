@@ -1,3 +1,4 @@
+import { schedulePreference, writePreference } from "../../app/persistence";
 import {
   PipelineStatusBadge,
   Pipelines,
@@ -2156,7 +2157,7 @@ export function ReviewPanel({
                 ...(selectedKey ? { mergeRequestKey: selectedKey } : {}),
                 tab,
                 listScrollTop: event.currentTarget.scrollTop,
-              });
+              }, true);
             }}
           >
             <div className="sticky top-0 z-10 flex items-center gap-2 border-b bg-background/95 px-4 py-2 text-[11px] text-muted-foreground backdrop-blur">
@@ -4207,7 +4208,7 @@ function ActivityTimeline({
   );
   const setActivityFilter = (value: ReviewActivityFilter) => {
     setFilter(value);
-    window.localStorage.setItem(GITLAB_ACTIVITY_FILTER_KEY, value);
+    writePreference(GITLAB_ACTIVITY_FILTER_KEY, value);
   };
   return (
     <section
@@ -6431,7 +6432,7 @@ export function Changes({
     if (expandRequestId) setExpanded(true);
   }, [expandRequestId, continuous]);
   useEffect(
-    () => localStorage.setItem("miaogit.gitlab.diff-file-mode", fileTreeMode),
+    () => { writePreference("miaogit.gitlab.diff-file-mode", fileTreeMode); },
     [fileTreeMode],
   );
   useEffect(() => {
@@ -6571,7 +6572,7 @@ export function Changes({
     [updateFileBrowserWidth],
   );
   const persistFileBrowserWidth = useCallback((width: number) => {
-    localStorage.setItem(GITLAB_DIFF_FILE_BROWSER_WIDTH_KEY, String(width));
+    writePreference(GITLAB_DIFF_FILE_BROWSER_WIDTH_KEY, String(width));
   }, []);
   useEffect(() => {
     if (!fileBrowserVisible) return;
@@ -6874,11 +6875,11 @@ export function Changes({
   useEffect(() => {
     if (!active || !expanded) return;
     const navigate = (event: KeyboardEvent) => {
+      const editing = "input, textarea, select, [contenteditable='true']";
       if (
-        event.target instanceof Element &&
-        event.target.matches(
-          "input, textarea, select, [contenteditable='true']",
-        )
+        event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey ||
+        (event.target instanceof Element && event.target.closest(editing)) ||
+        document.activeElement?.closest(editing)
       )
         return;
       if (event.key.toLowerCase() === "n") {
@@ -10173,8 +10174,9 @@ function readReviewWorkspaceLocation(): ReviewWorkspaceLocation | null {
   }
 }
 
-function writeReviewWorkspaceLocation(value: ReviewWorkspaceLocation) {
-  localStorage.setItem(GITLAB_WORKSPACE_LOCATION_KEY, JSON.stringify(value));
+function writeReviewWorkspaceLocation(value: ReviewWorkspaceLocation, scrolling = false) {
+  if (scrolling) schedulePreference(GITLAB_WORKSPACE_LOCATION_KEY, JSON.stringify(value));
+  else writePreference(GITLAB_WORKSPACE_LOCATION_KEY, JSON.stringify(value));
 }
 
 function isDetailTab(value: unknown): value is DetailTab {
@@ -10483,7 +10485,7 @@ function readVisibleMergeRequestStates(): MergeRequestListState[] {
   }
 }
 function writeVisibleMergeRequestStates(value: MergeRequestListState[]) {
-  localStorage.setItem(MERGE_REQUEST_STATE_FILTER_KEY, JSON.stringify(value));
+  writePreference(MERGE_REQUEST_STATE_FILTER_KEY, JSON.stringify(value));
 }
 function readVisibleMergeRequestScopes(
   key = MERGE_REQUEST_SCOPE_FILTER_KEY,
@@ -10505,7 +10507,7 @@ function writeVisibleMergeRequestScopes(
   value: ReviewMergeRequestScope[],
   key = MERGE_REQUEST_SCOPE_FILTER_KEY,
 ) {
-  localStorage.setItem(key, JSON.stringify(value));
+  writePreference(key, JSON.stringify(value));
 }
 function readDiffViewMode(): "side-by-side" | "unified" {
   return localStorage.getItem(GITLAB_DIFF_VIEW_MODE_KEY) === "unified"
@@ -10528,7 +10530,7 @@ function writeDiffViewMode(
   value: "side-by-side" | "unified",
   update: (value: "side-by-side" | "unified") => void,
 ) {
-  localStorage.setItem(GITLAB_DIFF_VIEW_MODE_KEY, value);
+  writePreference(GITLAB_DIFF_VIEW_MODE_KEY, value);
   update(value);
 }
 function mergeReviewUsers(...groups: ReviewUser[][]) {

@@ -1,3 +1,5 @@
+import { TAB_STORAGE_BYTES, writePreference } from "./persistence";
+
 export interface BrowserTab { id: string; initialUrl?: string; title?: string }
 export interface BrowserTabs { pages: BrowserTab[]; activePageId: string }
 
@@ -24,12 +26,16 @@ export function restorableAddress(value?: string) {
 }
 
 function storedTabs(): Record<string, BrowserTabs> {
-  try { const stored = JSON.parse(localStorage.getItem(key) ?? "{}"); return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {}; }
+  try {
+    const text = localStorage.getItem(key);
+    if (!text || text.length * 2 > TAB_STORAGE_BYTES) return {};
+    const stored = JSON.parse(text);
+    return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+  }
   catch { return {}; }
 }
 
-export function restoreTabs(owner: string): BrowserTabs {
-  const saved = storedTabs()[owner];
+function normalizedTabs(saved: BrowserTabs | undefined): BrowserTabs {
   if (!Array.isArray(saved?.pages)) return emptyTabs();
   const seen = new Set<string>();
   const pages = saved.pages.slice(0, 32).flatMap(page => {
@@ -40,6 +46,20 @@ export function restoreTabs(owner: string): BrowserTabs {
   return pages.length ? { pages, activePageId: seen.has(saved.activePageId) ? saved.activePageId : pages[0].id } : emptyTabs();
 }
 
+export function restoreTabs(owner: string): BrowserTabs {
+  return normalizedTabs(storedTabs()[owner]);
+}
+
 export function persistTabs(owner: string, session: BrowserTabs) {
-  localStorage.setItem(key, JSON.stringify({ ...storedTabs(), [owner]: { ...session, pages: session.pages.map(page => ({ ...page, initialUrl: restorableAddress(page.initialUrl) })) } }));
+  if (!owner || owner.length > 160 || ["__proto__", "prototype", "constructor"].includes(owner)) return;
+  const saved = storedTabs();
+  const entries = Object.entries(saved).filter(([id]) => id !== owner && id.length <= 160).slice(-15)
+    .map(([id, tabs]) => [id, normalizedTabs(tabs)] as const);
+  entries.push([owner, normalizedTabs(session)]);
+  let text = JSON.stringify(Object.fromEntries(entries));
+  while ((key.length + text.length) * 2 > TAB_STORAGE_BYTES && entries.length > 1) {
+    entries.shift();
+    text = JSON.stringify(Object.fromEntries(entries));
+  }
+  writePreference(key, text);
 }

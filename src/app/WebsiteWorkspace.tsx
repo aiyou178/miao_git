@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowRight, Copy, ExternalLink, Globe, Loader2, Pencil, Plus, RotateCw, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, Copy, ExternalLink, Globe, Loader2, Pencil, Plus, RotateCw, X } from "lucide-react";
 import { ConnectionDialog } from "../features/review/ConnectionDialog";
 import { ChromeSessionImportDialog, useChromeSessionImportSupported } from "../features/review/ChromeSessionImportDialog";
 import { reviewClient } from "../features/review/client";
@@ -13,11 +13,97 @@ const ReviewPanel = lazy(() => import("../features/review/ReviewPanel").then(m =
 const CommitPanel = lazy(() => import("../features/review/ReviewCommitDiffPanel").then(m => ({ default: m.ReviewCommitDiffPanel })));
 export interface WebsiteTarget { id: string; owner: string; url: string }
 
+type PatchView = { url: string; review: WebsiteReview };
+function matchingPatch(view: PatchView | undefined, url: string | undefined) {
+  return view && view.url === url ? view : undefined;
+}
+
 let panelOperations = Promise.resolve();
 function enqueue(operation: () => Promise<void>) {
   const pending = panelOperations.then(operation);
   panelOperations = pending.catch(() => {});
   return pending;
+}
+
+function WebsiteAddressInput({ value, onDraft }: { value: string; onDraft: (value: string | null) => void }) {
+  const press = useRef<{ x: number; y: number } | null>(null);
+  const leftWindow = useRef(false);
+  const frame = useRef(0);
+  const cancelIfDragged = (x: number, y: number) => {
+    if (press.current && Math.hypot(x - press.current.x, y - press.current.y) > 3) press.current = null;
+  };
+  useEffect(() => {
+    const leave = () => { leftWindow.current = true; window.cancelAnimationFrame(frame.current); };
+    window.addEventListener("blur", leave);
+    return () => { window.removeEventListener("blur", leave); window.cancelAnimationFrame(frame.current); };
+  }, []);
+  return <input className="field h-9 min-w-0 flex-1 text-sm" aria-label="Website address" spellCheck={false} value={value}
+    onPointerDown={event => {
+      window.cancelAnimationFrame(frame.current);
+      const input = event.currentTarget;
+      const entering = leftWindow.current || document.activeElement !== input || !document.hasFocus();
+      press.current = entering && event.button === 0 && !event.shiftKey ? { x: event.clientX, y: event.clientY } : null;
+      leftWindow.current = false;
+      if (press.current) {
+        // A sibling WebView can leave this field's old selection in place.
+        // Let the ensuing mousedown start a fresh selection at the pointer.
+        input.focus({ preventScroll: true });
+        if (input.selectionStart !== input.selectionEnd) input.setSelectionRange(input.selectionStart, input.selectionStart);
+      }
+    }}
+    onPointerMove={event => { if (event.buttons & 1) cancelIfDragged(event.clientX, event.clientY); }}
+    onPointerUp={event => cancelIfDragged(event.clientX, event.clientY)}
+    onPointerCancel={() => { press.current = null; }}
+    onFocus={event => { if (!press.current) event.currentTarget.select(); }}
+    onBlur={() => { press.current = null; window.cancelAnimationFrame(frame.current); }}
+    onClick={event => {
+      if (!press.current) return;
+      press.current = null;
+      const input = event.currentTarget;
+      input.select();
+      // After returning from a sibling WebView, WebKit can still collapse the old
+      // selection *after* click. Finish the gesture before the next paint.
+      frame.current = window.requestAnimationFrame(() => {
+        if (document.activeElement === input && document.hasFocus() && input.value === value &&
+          (input.selectionStart !== 0 || input.selectionEnd !== value.length)) input.select();
+      });
+    }}
+    onKeyDown={event => {
+      window.cancelAnimationFrame(frame.current);
+      leftWindow.current = false;
+      if (event.key === "Escape") onDraft(null);
+    }}
+    onChange={event => onDraft(event.target.value)} />;
+}
+
+function CopyUrlButton({ url, onError }: { url: string; onError: (reason: unknown) => void }) {
+  const [copied, setCopied] = useState(false);
+  const resetTimer = useRef<number>();
+  const attempt = useRef(0);
+  useEffect(() => () => {
+    attempt.current++;
+    window.clearTimeout(resetTimer.current);
+  }, []);
+
+  const copy = async () => {
+    const current = ++attempt.current;
+    try {
+      await navigator.clipboard.writeText(url);
+      if (current !== attempt.current) return;
+      setCopied(true);
+      window.clearTimeout(resetTimer.current);
+      resetTimer.current = window.setTimeout(() => setCopied(false), 2000);
+    } catch (reason) {
+      if (current !== attempt.current) return;
+      setCopied(false);
+      onError(reason);
+    }
+  };
+  return <button type="button" className={`icon-button shrink-0 ${copied ? "w-auto gap-1 px-2" : ""}`}
+    aria-label="Copy URL" title={copied ? "Copied" : "Copy URL"} onClick={copy}>
+    {copied ? <Check aria-hidden="true" className="h-4 w-4 text-primary" /> : <Copy aria-hidden="true" className="h-4 w-4" />}
+    <span role="status" className={copied ? "text-xs" : "sr-only"}>{copied ? "Copied" : ""}</span>
+  </button>;
 }
 
 export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail, onActivate, ready, catalogError, onOwner, onRefresh, target, onTargetHandled }: {
@@ -37,11 +123,10 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   const [chromeImport, setChromeImport] = useState<{ connection: Connection; ownerId: string; pageId: string } | null>(null);
   const modalOpen = dialog || Boolean(chromeImport);
   const [routes, setRoutes] = useState<Record<string, ReviewLocalDiffRequest | undefined>>({});
-  const [patchViews, setPatchViews] = useState<Record<string, { url: string; review: WebsiteReview } | undefined>>({});
+  const [patchViews, setPatchViews] = useState<Record<string, PatchView | undefined>>({});
   const observed = useRef({ page: "", url: "" });
   const bypass = useRef(new Map<string, string>());
-  const patchView = patchViews[page];
-  const patch = patchView?.url === tab.initialUrl ? patchView : null;
+  const patch = matchingPatch(patchViews[page], tab.initialUrl);
   const route = routes[page];
   const [routeSites, setRouteSites] = useState<Record<string, Connection | undefined>>({});
   const [subscribed, setSubscribed] = useState(false);
@@ -50,8 +135,11 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   const pending = useRef(new Map<string, { url: string; bypass: boolean; back?: boolean }>());
   const content = useRef<HTMLElement>(null);
   const alive = useRef(true);
-  const current = useRef({ active, dialog: modalOpen, route, patch, routes, page, tabs, connections, onActivate });
-  current.current = { active, dialog: modalOpen, route, patch, routes, page, tabs, connections, onActivate };
+  const [panelHidden, setPanelHidden] = useState(true);
+  const panelGeneration = useRef(0);
+  const [hideFailure, setHideFailure] = useState<{ message: string; retry: () => void } | null>(null);
+  const current = useRef({ active, dialog: modalOpen, route, patch, routes, patchViews, page, tabs, connections, onActivate });
+  current.current = { active, dialog: modalOpen, route, patch, routes, patchViews, page, tabs, connections, onActivate };
   const pageUrl = route?.url || patch?.url || tab.initialUrl;
   const url = pageUrl || owner?.baseUrl || "";
   const matchingSites = connections.filter(connection => {
@@ -105,9 +193,14 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
       const off = await subscription;
       if (stopped) off(); else removers.push(off);
     };
-    const relevant = (id: string, source: string) => !stopped && current.current.active && !current.current.dialog && id === ownerId && current.current.page === source;
+    const ownsWebsite = (source: string) => {
+      const { tabs, routes, patchViews } = current.current;
+      const item = tabs.pages.find(item => item.id === source);
+      return item && !routes[source] && !matchingPatch(patchViews[source], item.initialUrl);
+    };
+    const relevant = (id: string, source: string) => !stopped && current.current.active && !current.current.dialog && id === ownerId && current.current.page === source && ownsWebsite(source);
     const panelEvent = (event: ReviewWebPanelEvent) => {
-      if (stopped || event.connectionId !== ownerId) return;
+      if (stopped || event.connectionId !== ownerId || !ownsWebsite(event.pageId)) return;
       if (event.kind === "location") {
         const next = webAddress(event.url);
         if (!next) return;
@@ -117,7 +210,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
         }
         setTabs(session => session.pages.some(item => item.id === event.pageId && item.initialUrl !== next)
           ? { ...session, pages: session.pages.map(item => item.id === event.pageId ? { ...item, initialUrl: next } : item) } : session);
-      } else if (event.kind === "refresh" && relevant(ownerId, event.pageId) && !current.current.route) {
+      } else if (event.kind === "refresh" && relevant(ownerId, event.pageId)) {
         void reviewClient.reloadReviewWebPanel(ownerId, event.pageId).catch(report);
       }
     };
@@ -130,11 +223,11 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
         if (!site) site = (await reviewClient.listReviewConnections().catch(() => [])).find(c => c.id === request.connectionId);
         if (!applies() || !site) return;
         setDraft(null); setError(""); setRouteSites(values => ({ ...values, [request.pageId]: site }));
-        setRoutes(values => ({ ...values, [request.pageId]: request }));
+        setRoutes(values => values[request.pageId] ? values : { ...values, [request.pageId]: request });
       })),
       listen(reviewClient.onReviewWebPageOpenRequest(request => {
         const next = webAddress(request.url);
-        if (next && relevant(request.connectionId, request.sourcePageId) && !current.current.route) newTab(next);
+        if (next && relevant(request.connectionId, request.sourcePageId)) newTab(next);
       })),
       listen(reviewClient.onReviewWebPageShortcutRequest(request => {
         const next = current.current.tabs.pages[request.shortcutNumber - 1];
@@ -154,6 +247,9 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
 
   useEffect(() => {
     if (!visible || !ownerId || !content.current) return;
+    const generation = ++panelGeneration.current;
+    setPanelHidden(false);
+    setHideFailure(null);
     let stopped = false;
     let shown = false;
     let attempted: typeof observed.current | undefined;
@@ -205,7 +301,19 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     void poll();
     return () => {
       stopped = true; clearTimeout(timer); resize.disconnect(); window.removeEventListener("resize", sync);
-      void enqueue(() => reviewClient.hideReviewWebPanel(ownerId, page)).catch(() => {});
+      // A pending show can still take native keyboard focus. Expose the editor
+      // only after this page's hide has finished behind it in the same queue.
+      const currentHandoff = () => alive.current && generation === panelGeneration.current;
+      const hide = () => enqueue(() => reviewClient.hideReviewWebPanel(ownerId, page)).then(() => {
+        if (currentHandoff()) setPanelHidden(true);
+      }).catch(reason => {
+        if (currentHandoff()) setHideFailure({ message: String(reason), retry: () => {
+          if (!currentHandoff()) return;
+          setHideFailure(null);
+          void hide();
+        } });
+      });
+      void hide();
     };
   }, [ownerId, page, visible, navigation[page]]);
 
@@ -274,10 +382,10 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
           event.preventDefault(); const address = webAddress(draft ?? url, url || owner.baseUrl);
           if (address) navigate(address); else setError("Invalid website URL");
         }}>
-          <input className="field h-9 min-w-0 flex-1 text-sm" aria-label="Website address" spellCheck={false} value={draft ?? url} onFocus={event => event.target.select()} onChange={event => setDraft(event.target.value)} onKeyDown={event => { if (event.key === "Escape") setDraft(null); }} />
+          <WebsiteAddressInput value={draft ?? url} onDraft={setDraft} />
           <button className="icon-button" title="Go to URL" aria-label="Go to URL"><ArrowRight className="h-4 w-4" /></button>
         </form>
-        <button className="icon-button" aria-label="Copy URL" title="Copy URL" onClick={() => void navigator.clipboard.writeText(url).catch(report)}><Copy className="h-4 w-4" /></button>
+        <CopyUrlButton key={`${page}:${url}`} url={url} onError={report} />
         {route || patch ? <button className="icon-button" aria-label="View diff on website" title="View diff on website" onClick={() => navigate(url, true)}><Globe className="h-4 w-4" /></button>
           : <button className="icon-button" aria-label="Reload website" title="Reload website" onClick={() => void reviewClient.reloadReviewWebPanel(owner.id, page).catch(report)}><RotateCw className="h-4 w-4" /></button>}
         <button className="icon-button" aria-label="Open in system browser" title="Open in system browser" onClick={() => void reviewClient.openReviewExternal(owner.id, url).catch(report)}><ExternalLink className="h-4 w-4" /></button>
@@ -285,7 +393,10 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
       </>}
       {!owner && <span className="flex-1" />}
     </ShellHeader>
-    {(error || catalogError) && <div role="alert" className="ml-12 px-3 py-1 text-sm text-destructive">{error || catalogError}</div>}
+    {(hideFailure || error || catalogError) && <div role="alert" className="ml-12 px-3 py-1 text-sm text-destructive">
+      {hideFailure?.message || error || catalogError}
+      {hideFailure && <button className="ml-2 underline" onClick={hideFailure.retry}>Retry</button>}
+    </div>}
     <div className="ml-12 flex min-h-0 flex-1">
       {tabsOpen && owner && <aside className="flex w-56 flex-none flex-col gap-2 border-r bg-card p-2" aria-label="Website tabs">
         <div className="flex items-center gap-1"><span className="min-w-0 flex-1 px-2 text-xs font-medium">Web tabs</span>
@@ -334,9 +445,9 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
         {tabs.pages.map(item => {
           const itemRoute = routes[item.id];
           const itemSite = routeSites[item.id];
-          const itemPatch = patchViews[item.id];
-          const itemActive = active && page === item.id && !modalOpen;
-          if (!itemRoute && (!itemPatch || itemPatch.url !== item.initialUrl)) return null;
+          const itemPatch = matchingPatch(patchViews[item.id], item.initialUrl);
+          const itemActive = active && page === item.id && !modalOpen && panelHidden;
+          if (!itemRoute && !itemPatch) return null;
           return <div key={item.id} hidden={!itemActive} className="relative h-full min-h-0">
             <Suspense fallback={<Loader2 className="animate-spin" />}>
               {itemRoute && itemSite ? itemRoute.commit

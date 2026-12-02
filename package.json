@@ -16,6 +16,7 @@
     "test:backend": "cargo test --manifest-path src-tauri/Cargo.toml",
     "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
     "check:layout": "node scripts/check-test-layout.mjs",
+    "check:storage": "node scripts/check-storage-budget.mjs",
     "check:package": "node scripts/check-package.mjs"
   },
   "dependencies": {

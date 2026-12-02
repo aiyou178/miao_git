@@ -27,7 +27,8 @@ impl Database {
     fn initialize(mut connection: SqlConnection) -> AppResult<Self> {
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
+             PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=4194304;",
         )?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > 2 {
@@ -50,6 +51,19 @@ impl Database {
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
+    }
+    pub(crate) fn maintain_wal(&self) {
+        if let Some(connection) = self.connection.try_lock() {
+            // The application owns this connection; all statements and
+            // transactions are scoped under the same mutex.
+            let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            });
+        }
     }
     pub fn gitlab_notification_preferences(&self) -> AppResult<ReviewNotificationPreferences> {
         self.connection.lock().query_row(
@@ -202,8 +216,13 @@ impl Database {
         self.browser_connection(id)?;
         self.connection.lock().execute(
             r#"INSERT INTO app_metadata (key,value,updated_at) VALUES (?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-               ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"#,
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at WHERE value IS NOT excluded.value"#,
             params![format!("gitlab_web_panel_url:{id}:{page_id}"), url],
+        )?;
+        self.connection.lock().execute(
+            "DELETE FROM app_metadata WHERE substr(key,1,length(?1))=?1 AND rowid NOT IN
+             (SELECT rowid FROM app_metadata WHERE substr(key,1,length(?1))=?1 ORDER BY updated_at DESC, rowid DESC LIMIT 32)",
+            [format!("gitlab_web_panel_url:{id}:")],
         )?;
         Ok(())
     }

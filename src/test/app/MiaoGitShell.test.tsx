@@ -52,6 +52,101 @@ function storedPages() {
 }
 
 describe("MiaoGit shell", () => {
+  it("selects the website address on entry and leaves caret placement and dragging native", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const user = userEvent.setup();
+    render(<MiaoGitShell />);
+    const input = await screen.findByRole<HTMLInputElement>("textbox", { name: "Website address" });
+    const selection = () => [input.selectionStart, input.selectionEnd];
+
+    await user.pointer({ target: input, offset: 6, keys: "[MouseLeft]" });
+    expect(selection()).toEqual([0, input.value.length]);
+    await user.pointer({ target: input, offset: 12, keys: "[MouseLeft]" });
+    expect(selection()).toEqual([12, 12]);
+    // The website takes native focus, but the shell still reports this input as active.
+    fireEvent.blur(window);
+    fireEvent.focus(window);
+    expect(input).toHaveFocus();
+    await user.pointer({ target: input, offset: 7, keys: "[MouseLeft>]" });
+    input.select(); // WebKit still reports its old selection during the click.
+    // Simulate the browser collapsing it after the input's click handler, before paint.
+    window.addEventListener("click", () => input.setSelectionRange(7, 7), { once: true });
+    await user.pointer({ keys: "[/MouseLeft]" });
+    await waitFor(() => expect(selection()).toEqual([0, input.value.length]));
+    await user.pointer({ target: input, offset: 12, keys: "[MouseLeft]" });
+    expect(selection()).toEqual([12, 12]);
+    const original = input.value;
+    await user.keyboard("x");
+    expect(input.value).toBe(original.slice(0, 12) + "x" + original.slice(12));
+
+    await user.tab();
+    await user.pointer([
+      { target: input, offset: 8, coords: { clientX: 52, clientY: 20 }, keys: "[MouseLeft>]" },
+      { target: input, offset: 14, coords: { clientX: 94, clientY: 20 } },
+      { keys: "[/MouseLeft]" },
+    ]);
+    expect(selection()).toEqual([8, 14]);
+    await user.tab();
+    await user.tab({ shift: true });
+    expect(input).toHaveFocus();
+    expect(selection()).toEqual([0, input.value.length]);
+
+    // Returning from a child WebView, a press inside the old selection would
+    // otherwise start dragging that text instead of selecting a new range.
+    fireEvent.blur(window);
+    fireEvent.focus(window);
+    let oldTextDraggable = false;
+    input.addEventListener("mousedown", () => { oldTextDraggable = input.selectionStart !== input.selectionEnd; }, { once: true });
+    await user.pointer([
+      { target: input, offset: 14, coords: { clientX: 94, clientY: 20 }, keys: "[MouseLeft>]" },
+      { target: input, offset: 8, coords: { clientX: 52, clientY: 20 } },
+      { keys: "[/MouseLeft]" },
+    ]);
+    expect(oldTextDraggable).toBe(false);
+    expect(selection()).toEqual([8, 14]);
+    const beforeDragEdit = input.value;
+    await user.keyboard("z");
+    expect(input.value).toBe(beforeDragEdit.slice(0, 8) + "z" + beforeDragEdit.slice(14));
+  });
+
+  it("confirms completed URL copies, restarts the feedback on repeat and reports a failed copy", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    userEvent.setup();
+    const write = vi.spyOn(navigator.clipboard, "writeText");
+    let finish!: () => void;
+    write.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    render(<MiaoGitShell />);
+    const button = await screen.findByRole("button", { name: "Copy URL" });
+    const address = screen.getByRole<HTMLInputElement>("textbox", { name: "Website address" });
+    const currentUrl = address.value;
+    fireEvent.change(address, { target: { value: "https://unsubmitted.example/" } });
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(button);
+      expect(write).toHaveBeenCalledWith(currentUrl);
+      expect(screen.queryByText("Copied")).toBeNull();
+      await act(async () => finish());
+      expect(screen.getByText("Copied")).toBeVisible();
+      act(() => vi.advanceTimersByTime(1500));
+      write.mockResolvedValueOnce();
+      await act(async () => { fireEvent.click(button); });
+      act(() => vi.advanceTimersByTime(1500));
+      expect(screen.getByText("Copied")).toBeVisible();
+      act(() => vi.advanceTimersByTime(500));
+      expect(screen.queryByText("Copied")).toBeNull();
+
+      write.mockRejectedValueOnce(new Error("Clipboard unavailable"));
+      await act(async () => { fireEvent.click(button); });
+      expect(screen.getByRole("alert")).toHaveTextContent("Clipboard unavailable");
+      expect(screen.queryByText("Copied")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      write.mockRestore();
+    }
+  });
+
   it("keeps compact tabs clickable and handles numbered shortcuts from native UI and websites", async () => {
     const client = new FakeReviewClient();
     client.gitlabConnections = [connection];
@@ -111,7 +206,7 @@ describe("MiaoGit shell", () => {
       fireEvent.keyDown(editor, { key: "2", metaKey: true });
       expect(screen.queryByRole("textbox", { name: "Native draft" })).not.toBeInTheDocument();
       act(() => client.webTabShortcutListeners.forEach(report => report(1)));
-      expect(screen.getByRole("textbox", { name: "Native draft" })).toBe(editor);
+      expect(await screen.findByRole("textbox", { name: "Native draft" })).toBe(editor);
       expect(editor).toHaveValue("Preserve my review");
       await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
       const rail = screen.getByRole("navigation", { name: "Workspaces" });
@@ -125,6 +220,64 @@ describe("MiaoGit shell", () => {
       rect.mockRestore();
       localStorage.removeItem("miaogit.web-pages");
     }
+  });
+
+  it("waits for the website to release input and ignores its late events while typing in the diff", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const show = vi.spyOn(client, "showReviewWebPanel");
+    let finishHide!: () => void;
+    const hide = vi.spyOn(client, "hideReviewWebPanel").mockImplementationOnce(() => new Promise<void>(resolve => { finishHide = resolve; }));
+    const reload = vi.spyOn(client, "reloadReviewWebPanel");
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    const route = { connectionId: connection.id, pageId: "main", url: `${connection.baseUrl}/team/repo/-/merge_requests/4/diffs` };
+    storedPages();
+    try {
+      render(<MiaoGitShell />);
+      await waitFor(() => expect(show).toHaveBeenCalled());
+      act(() => client.gitlabLocalDiffListeners.forEach(report => report({ ...route, requestId: "click" })));
+      await waitFor(() => expect(hide).toHaveBeenCalledWith(connection.id, "main"));
+      expect(screen.queryByRole("textbox", { name: "Native draft" })).toBeNull();
+      await act(async () => finishHide());
+      const input = await screen.findByRole<HTMLInputElement>("textbox", { name: "Native draft" });
+      await userEvent.type(input, "Review text");
+      input.setSelectionRange(2, 6, "backward");
+      act(() => {
+        client.gitlabWebPanelListeners.forEach(report => report({ ...route, kind: "location", url: connection.baseUrl }));
+        client.gitlabWebPanelListeners.forEach(report => report({ ...route, kind: "refresh" }));
+        client.gitlabLocalDiffListeners.forEach(report => report({ ...route, requestId: "late-navigation" }));
+      });
+      expect(screen.getByRole("textbox", { name: "Native draft" })).toBe(input);
+      expect(input).toHaveFocus();
+      expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([2, 6, "backward"]);
+      await userEvent.keyboard("ad");
+      expect(input).toHaveValue("Read text");
+      expect(input.selectionStart).toBe(4);
+      expect(reload).not.toHaveBeenCalled();
+      expect(restoreTabs(connection.id).pages[0].initialUrl).toBeUndefined();
+    } finally {
+      rect.mockRestore();
+      localStorage.removeItem("miaogit.web-pages");
+    }
+  });
+
+  it("can retry a failed handoff and open the requested diff", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const show = vi.spyOn(client, "showReviewWebPanel");
+    const hide = vi.spyOn(client, "hideReviewWebPanel").mockRejectedValueOnce(new Error("Could not hide website"));
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    try {
+      render(<MiaoGitShell />);
+      await waitFor(() => expect(show).toHaveBeenCalled());
+      act(() => client.gitlabLocalDiffListeners.forEach(report => report({ requestId: "diff", connectionId: connection.id, pageId: "main", url: `${connection.baseUrl}/team/repo/-/merge_requests/4/diffs` })));
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent("Could not hide website");
+      expect(screen.queryByRole("textbox", { name: "Native draft" })).toBeNull();
+      await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+      expect(await screen.findByRole("textbox", { name: "Native draft" })).toBeVisible();
+      expect(hide).toHaveBeenCalledTimes(2);
+    } finally { rect.mockRestore(); }
   });
 
   it("shows website tabs without an account filter and persists a new tab's renamed label", async () => {
