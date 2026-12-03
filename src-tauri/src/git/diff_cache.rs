@@ -33,6 +33,9 @@ impl Default for DiffCache {
     }
 }
 impl DiffCache {
+    pub(crate) fn get<T: DeserializeOwned>(&self, repository: &Path, key: Value) -> Option<T> {
+        read(&entry_path(repository, &key))
+    }
     pub(crate) fn busy(&self, repository: &Path) -> bool {
         self.locks.lock().iter().any(|(path, weak)| {
             path.starts_with(repository)
@@ -62,15 +65,8 @@ impl DiffCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = AppResult<T>>,
     {
-        // Test repositories may have a worktree; app repositories are bare.
-        let git_dir = if repository.join(".git").is_dir() {
-            repository.join(".git")
-        } else {
-            repository.to_owned()
-        };
-        let directory = git_dir.join("miaogit-diffs-v1");
-        let digest = Sha256::digest(key.to_string().as_bytes());
-        let path = directory.join(format!("{digest:x}.json"));
+        let path = entry_path(repository, &key);
+        let directory = path.parent().expect("cache entry has a directory");
         let _guard = self.lock(&path).await;
         if let Some(value) = read(&path) {
             return Ok(value);
@@ -80,11 +76,24 @@ impl DiffCache {
         // prevent a valid diff from being displayed.
         if let Ok(bytes) = serde_json::to_vec(&value) {
             if bytes.len() as u64 <= MAX_ENTRY_BYTES {
-                let _ = write(&directory, &path, &bytes);
+                let _ = write(directory, &path, &bytes);
             }
         }
         Ok(value)
     }
+}
+
+fn entry_path(repository: &Path, key: &Value) -> PathBuf {
+    // Test repositories may have a worktree; app repositories are bare.
+    let git_dir = if repository.join(".git").is_dir() {
+        repository.join(".git")
+    } else {
+        repository.to_owned()
+    };
+    let digest = Sha256::digest(key.to_string().as_bytes());
+    git_dir
+        .join("miaogit-diffs-v1")
+        .join(format!("{digest:x}.json"))
 }
 
 fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {

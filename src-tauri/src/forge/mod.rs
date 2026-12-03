@@ -251,6 +251,26 @@ impl ForgeService {
         n: &str,
         selection: Option<ReviewDiffSelection>,
     ) -> AppResult<DiffSnapshot> {
+        self.diff_inner(id, repo, n, selection, false).await
+    }
+    pub async fn diff_catalog(
+        &self,
+        id: &str,
+        repo: &str,
+        n: &str,
+        selection: Option<ReviewDiffSelection>,
+    ) -> AppResult<DiffSnapshot> {
+        self.diff_inner(id, repo, n, selection, true).await
+    }
+    async fn diff_inner(
+        &self,
+        id: &str,
+        repo: &str,
+        n: &str,
+        selection: Option<ReviewDiffSelection>,
+        metadata_only: bool,
+    ) -> AppResult<DiffSnapshot> {
+        let started = std::time::Instant::now();
         let connection = self.db.forge_connection(id)?;
         let selection = selection.unwrap_or(ReviewDiffSelection {
             mode: "target".into(),
@@ -291,6 +311,8 @@ impl ForgeService {
             };
             commentable = false;
         }
+        let remote_ms = started.elapsed().as_millis();
+        let git_started = std::time::Instant::now();
         let mut path = self.git.ensure(&connection, &spec).await?;
         if connection.forge == ForgeKind::Github && selection.mode == "commit" {
             let commit = self
@@ -321,10 +343,28 @@ impl ForgeService {
             spec.refs = self.git.commit_refs(&path, &commit.id).await?;
             commentable = false;
         }
-        let files = self
-            .git
-            .files(&path, &spec.refs, selection.ignore_whitespace)
-            .await?;
+        let git_ms = git_started.elapsed().as_millis();
+        let files_started = std::time::Instant::now();
+        let (files, stats_pending) = if metadata_only {
+            self.git
+                .file_catalog(&path, &spec.refs, selection.ignore_whitespace)
+                .await?
+        } else {
+            (
+                self.git
+                    .files(&path, &spec.refs, selection.ignore_whitespace)
+                    .await?,
+                false,
+            )
+        };
+        crate::git::timing::record(
+            &path,
+            json!({
+                "stage":"review_ready", "remoteMs":remote_ms, "gitMs":git_ms,
+                "filesMs":files_started.elapsed().as_millis(), "totalMs":started.elapsed().as_millis(),
+                "files":files.len(), "statsPending":stats_pending,
+            }),
+        );
         if selection.mode == "target" {
             let key = snapshot_id(&spec.refs);
             self.db.review_snapshot_put(
@@ -354,6 +394,7 @@ impl ForgeService {
             files,
             selection,
             commentable,
+            stats_pending,
         })
     }
     pub async fn pinned(
@@ -429,9 +470,31 @@ impl ForgeService {
         url: &str,
         ignore: bool,
     ) -> AppResult<ReviewCommitDiff> {
+        self.commit_diff_inner(id, url, ignore, false).await
+    }
+    pub async fn commit_diff_catalog(
+        &self,
+        id: &str,
+        url: &str,
+        ignore: bool,
+    ) -> AppResult<ReviewCommitDiff> {
+        self.commit_diff_inner(id, url, ignore, true).await
+    }
+    async fn commit_diff_inner(
+        &self,
+        id: &str,
+        url: &str,
+        ignore: bool,
+        metadata_only: bool,
+    ) -> AppResult<ReviewCommitDiff> {
+        let started = std::time::Instant::now();
         let connection = self.db.forge_connection(id)?;
         if connection.forge == ForgeKind::Gitlab {
-            return self.gitlab.commit_diff(id, url, ignore).await;
+            return if metadata_only {
+                self.gitlab.commit_diff_catalog(id, url, ignore).await
+            } else {
+                self.gitlab.commit_diff(id, url, ignore).await
+            };
         }
         let (repo, sha) = github::parse_commit_url(url)?;
         let commit = self.github.commit(id, &repo, &sha).await?;
@@ -451,9 +514,25 @@ impl ForgeService {
                 head_sha: commit.id.clone(),
             },
         };
+        let remote_ms = started.elapsed().as_millis();
+        let git_started = std::time::Instant::now();
         let path = self.git.ensure(&connection, &spec).await?;
         let refs = self.git.commit_refs(&path, &commit.id).await?;
-        let files = self.git.files(&path, &refs, ignore).await?;
+        let git_ms = git_started.elapsed().as_millis();
+        let files_started = std::time::Instant::now();
+        let (files, stats_pending) = if metadata_only {
+            self.git.file_catalog(&path, &refs, ignore).await?
+        } else {
+            (self.git.files(&path, &refs, ignore).await?, false)
+        };
+        crate::git::timing::record(
+            &path,
+            json!({
+                "stage":"commit_ready", "remoteMs":remote_ms, "gitMs":git_ms,
+                "filesMs":files_started.elapsed().as_millis(), "totalMs":started.elapsed().as_millis(),
+                "files":files.len(), "statsPending":stats_pending,
+            }),
+        );
         Ok(ReviewCommitDiff {
             project_id: repo.clone(),
             project_path: repo,
@@ -469,6 +548,7 @@ impl ForgeService {
                     ..Default::default()
                 },
                 commentable: false,
+                stats_pending,
             },
         })
     }

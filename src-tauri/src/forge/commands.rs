@@ -126,10 +126,25 @@ pub enum ReviewOperation {
         project_id: String,
         merge_request_iid: String,
         selection: Option<ReviewDiffSelection>,
+        metadata_only: Option<bool>,
     },
     CommitDiffGet {
         connection_id: String,
         url: String,
+        ignore_whitespace: Option<bool>,
+        metadata_only: Option<bool>,
+    },
+    DiffStatisticsGet {
+        connection_id: String,
+        project_id: String,
+        merge_request_iid: String,
+        selection: Option<ReviewDiffSelection>,
+        refs: DiffRefs,
+    },
+    CommitDiffStatisticsGet {
+        connection_id: String,
+        project_id: String,
+        commit_sha: String,
         ignore_whitespace: Option<bool>,
     },
     CommitFilePatch {
@@ -995,26 +1010,72 @@ pub async fn review_invoke(
             project_id,
             merge_request_iid,
             selection,
-        } => serde_json::to_value(
-            crate::commands::gitlab_diff_get(
-                state,
-                connection_id,
-                project_id,
-                merge_request_iid,
-                selection,
-            )
-            .await?,
-        )
-        .map_err(command_error),
+            metadata_only,
+        } => {
+            let project = super::gitlab_id(&project_id).map_err(command_error)?;
+            let iid = super::gitlab_id(&merge_request_iid).map_err(command_error)?;
+            encode(if metadata_only.unwrap_or(false) {
+                forge
+                    .gitlab
+                    .diff_catalog(&connection_id, project, iid, selection)
+                    .await
+            } else {
+                forge
+                    .gitlab
+                    .diff(&connection_id, project, iid, selection)
+                    .await
+            })
+        }
         CommitDiffGet {
             connection_id,
             url,
             ignore_whitespace,
-        } => serde_json::to_value(
-            crate::commands::gitlab_commit_diff_get(state, connection_id, url, ignore_whitespace)
-                .await?,
-        )
-        .map_err(command_error),
+            metadata_only,
+        } => encode(if metadata_only.unwrap_or(false) {
+            forge
+                .gitlab
+                .commit_diff_catalog(&connection_id, &url, ignore_whitespace.unwrap_or(false))
+                .await
+        } else {
+            forge
+                .gitlab
+                .commit_diff(&connection_id, &url, ignore_whitespace.unwrap_or(false))
+                .await
+        }),
+        DiffStatisticsGet {
+            connection_id,
+            project_id,
+            merge_request_iid,
+            selection,
+            refs,
+        } => encode(
+            forge
+                .gitlab
+                .diff_statistics(
+                    &connection_id,
+                    super::gitlab_id(&project_id).map_err(command_error)?,
+                    super::gitlab_id(&merge_request_iid).map_err(command_error)?,
+                    selection,
+                    refs,
+                )
+                .await,
+        ),
+        CommitDiffStatisticsGet {
+            connection_id,
+            project_id,
+            commit_sha,
+            ignore_whitespace,
+        } => encode(
+            forge
+                .gitlab
+                .commit_diff_statistics(
+                    &connection_id,
+                    super::gitlab_id(&project_id).map_err(command_error)?,
+                    &commit_sha,
+                    ignore_whitespace.unwrap_or(false),
+                )
+                .await,
+        ),
         CommitFilePatch {
             connection_id,
             project_id,
@@ -1647,7 +1708,17 @@ async fn shared_diff(
             project_id,
             merge_request_iid,
             selection,
-        } => encode(
+            metadata_only,
+        } => encode(if metadata_only.unwrap_or(false) {
+            forge
+                .diff_catalog(
+                    connection_id,
+                    project_id,
+                    merge_request_iid,
+                    selection.clone(),
+                )
+                .await
+        } else {
             forge
                 .diff(
                     connection_id,
@@ -1655,8 +1726,50 @@ async fn shared_diff(
                     merge_request_iid,
                     selection.clone(),
                 )
-                .await,
-        ),
+                .await
+        }),
+        DiffStatisticsGet {
+            connection_id,
+            project_id,
+            merge_request_iid,
+            selection,
+            refs,
+        } => {
+            match forge
+                .pinned(
+                    connection_id,
+                    project_id,
+                    merge_request_iid,
+                    selection.clone(),
+                    Some(refs.clone()),
+                )
+                .await
+            {
+                Ok((path, refs, ignore)) => encode(forge.git.files(&path, &refs, ignore).await),
+                Err(e) => Err(command_error(e)),
+            }
+        }
+        CommitDiffStatisticsGet {
+            connection_id,
+            project_id,
+            commit_sha,
+            ignore_whitespace,
+        } => {
+            let connection = match forge.db.forge_connection(connection_id) {
+                Ok(c) => c,
+                Err(e) => return Some(Err(command_error(e))),
+            };
+            let path = forge.git.path(&connection, project_id);
+            match forge.git.commit_refs(&path, commit_sha).await {
+                Ok(refs) => encode(
+                    forge
+                        .git
+                        .files(&path, &refs, ignore_whitespace.unwrap_or(false))
+                        .await,
+                ),
+                Err(e) => Err(command_error(e)),
+            }
+        }
         DiffFilePatch {
             connection_id,
             project_id,
@@ -1755,12 +1868,17 @@ async fn github_dispatch(
         CommitDiffGet {
             url,
             ignore_whitespace,
+            metadata_only,
             ..
-        } => encode(
+        } => encode(if metadata_only.unwrap_or(false) {
+            forge
+                .commit_diff_catalog(id, url, ignore_whitespace.unwrap_or(false))
+                .await
+        } else {
             forge
                 .commit_diff(id, url, ignore_whitespace.unwrap_or(false))
-                .await,
-        ),
+                .await
+        }),
         CommitFilePatch {
             project_id,
             commit_sha,

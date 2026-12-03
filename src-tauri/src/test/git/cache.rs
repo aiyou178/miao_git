@@ -85,6 +85,54 @@ struct RemoteState {
 }
 
 #[tokio::test]
+async fn local_catalog_and_pinned_file_reads_do_not_require_a_live_login() {
+    let (service, _directory, connection, _source, refs) = fixture();
+    service
+        .secrets
+        .delete(&token_account(&connection.id))
+        .unwrap();
+    let (files, pending) = service
+        .local_diff_catalog(&connection, 42, &refs, false)
+        .await
+        .unwrap();
+    assert!(pending);
+    assert_eq!(files.len(), 1);
+    assert!(files[0].additions.is_none());
+    let patch = service
+        .file_patch(
+            &connection.id,
+            42,
+            7,
+            "file.txt",
+            "file.txt",
+            Some(3),
+            None,
+            Some(refs.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(patch.contains("+after"));
+    let stats = service
+        .diff_statistics(&connection.id, 42, 7, None, refs.clone())
+        .await
+        .unwrap();
+    assert_eq!(stats[0].additions, Some(1));
+    assert_eq!(stats[0].deletions, Some(1));
+    let (warm, pending) = service
+        .local_diff_catalog(&connection, 42, &refs, false)
+        .await
+        .unwrap();
+    assert!(!pending);
+    assert_eq!(warm, stats);
+    let mut invalid = refs;
+    invalid.head_sha = "--unsafe".into();
+    assert!(service
+        .diff_statistics(&connection.id, 42, 7, None, invalid)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn revalidates_remote_refs_but_reads_files_from_the_displayed_snapshot() {
     let (service, _directory, mut connection, source, initial_refs) = fixture();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

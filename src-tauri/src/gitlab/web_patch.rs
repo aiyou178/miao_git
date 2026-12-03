@@ -31,6 +31,7 @@ impl Captured {
             .map(|v| v.version.clone())
             .collect();
         let diff = DiffSnapshot {
+            stats_pending: false,
             source: "github_website".into(),
             completeness: "complete".into(),
             refs: DiffRefs {

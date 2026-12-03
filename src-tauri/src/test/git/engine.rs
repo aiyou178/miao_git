@@ -77,7 +77,46 @@ async fn common_engine_handles_markdown_renames_deletions_images_and_cached_read
         start_sha: before,
         head_sha: after,
     };
+    let shallow = dir.path().join("shallow.git");
+    git(
+        dir.path(),
+        &[
+            "clone",
+            "--bare",
+            "--depth=1",
+            url::Url::from_directory_path(&source).unwrap().as_str(),
+            shallow.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        engine
+            .commit_refs(&shallow, &refs.head_sha)
+            .await
+            .unwrap()
+            .base_sha,
+        refs.base_sha,
+        "depth-one fetches must not turn a parent diff into an entire-repository diff"
+    );
+    let (catalog, pending) = engine.file_catalog(&cache, &refs, false).await.unwrap();
+    assert!(pending);
+    assert!(catalog
+        .iter()
+        .all(|file| file.additions.is_none() && file.patch.is_none()));
+    let timings = std::fs::read_to_string(cache.join("miaogit-diffs-v1/timings.jsonl")).unwrap();
+    assert!(timings.contains("\"stage\":\"catalog\""));
+    assert!(!timings.contains("\"stage\":\"statistics\""));
+    let first = engine
+        .patch(&cache, &refs, "guide.md", "README.md", Some(3), false)
+        .await
+        .unwrap();
+    assert!(
+        first.contains("After"),
+        "a file is readable before whole-diff statistics"
+    );
     let files = engine.files(&cache, &refs, false).await.unwrap();
+    let (warm, pending) = engine.file_catalog(&cache, &refs, false).await.unwrap();
+    assert!(!pending);
+    assert_eq!(warm, files);
     assert!(files
         .iter()
         .any(|f| f.new_path == "gone.txt" && f.change_kind == "deleted"));

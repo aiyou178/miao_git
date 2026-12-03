@@ -99,6 +99,13 @@ pub(crate) fn apply_numstat(files: &mut [DiffFile], output: &[u8]) -> AppResult<
             files[index].deletions = parse_numstat_count(deletions)?;
         }
     }
+    // Whitespace-only or mode-only changes can have no numstat record.
+    for file in files {
+        if !file.binary {
+            file.additions.get_or_insert(0);
+            file.deletions.get_or_insert(0);
+        }
+    }
     Ok(())
 }
 

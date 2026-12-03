@@ -13,6 +13,7 @@ import { ConnectionDialog } from "./ConnectionDialog";
 import { ReviewListLayout, useReviewListVisibility } from "./ReviewListLayout";
 import { GitHubReviewActions } from "./ReviewActions";
 import { ReviewCommentTextarea } from "./ReviewCommentTextarea";
+import { useDiffPreparation, diffPreparationFileKey } from "./useDiffPreparation";
 import {
   useCallback,
   useEffect,
@@ -20,6 +21,7 @@ import {
   useMemo,
   useRef,
   useState,
+  memo,
   type ReactNode,
 } from "react";
 import {
@@ -948,35 +950,11 @@ export function ReviewPanel({
           )
             return;
           const first = value.files[0] ?? null;
-          let firstPatch = first?.patch ?? "";
-          if (
-            first &&
-            first.patch == null &&
-            !first.binary &&
-            !first.tooLarge
-          ) {
-            firstPatch = await reviewClient.getReviewDiffFilePatch(
-              selected.connectionId,
-              selected.projectId,
-              selected.iid,
-              first.oldPath,
-              first.newPath,
-              DEFAULT_DIFF_CONTEXT_LINES,
-              routed.selection,
-              value.refs,
-            );
-          }
-          if (
-            stopped ||
-            generation !== diffLoadGeneration.current ||
-            latestRouteRequestId.current !== routed.request.requestId
-          )
-            return;
           setDiffSelection(routed.selection);
           setDiff(value);
           setPatchCache({});
           setSelectedFile(first);
-          setPatch(firstPatch);
+          setPatch(first?.patch ?? "");
           pendingRoute.current = null;
           routeHandled.current?.({ request: routed.request, ok: true });
         } catch (reason) {
@@ -1290,26 +1268,6 @@ export function ReviewPanel({
           : null) ??
         value.files[0] ??
         null;
-      let firstPatch = first?.patch ?? "";
-      if (
-        first &&
-        first.patch == null &&
-        !first.binary &&
-        !first.tooLarge &&
-        !isUnchangedRename(first)
-      ) {
-        firstPatch = await reviewClient.getReviewDiffFilePatch(
-          detail.connectionId,
-          detail.projectId,
-          detail.iid,
-          first.oldPath,
-          first.newPath,
-          DEFAULT_DIFF_CONTEXT_LINES,
-          selection,
-          value.refs,
-        );
-      }
-      if (generation !== diffLoadGeneration.current) return;
       setDiffSelection(selection);
       setDiff(value);
       const url = new URL(detail.webUrl);
@@ -1323,16 +1281,28 @@ export function ReviewPanel({
       }
       onLocalDiffUrlChange?.(detail.connectionId, url.toString());
       setPatchCache(
-        first && !first.binary && !first.tooLarge
+        first?.patch != null
           ? {
               [diffPatchCacheKey(first, DEFAULT_DIFF_CONTEXT_LINES, value)]:
-                firstPatch,
+                first.patch,
             }
           : {},
       );
       setSelectedFile(first);
-      setPatch(firstPatch);
+      setPatch(first?.patch ?? "");
       setPatchContextLines(DEFAULT_DIFF_CONTEXT_LINES);
+      // Publish the catalog before waiting for a selected file. Continuous
+      // views use their visible-first queue and must not fetch it twice here.
+      if (!webLayout && first && first.patch == null && !first.binary && !first.tooLarge && !isUnchangedRename(first)) {
+        setBusy("patch");
+        const text = await reviewClient.getReviewDiffFilePatch(
+          detail.connectionId, detail.projectId, detail.iid, first.oldPath, first.newPath,
+          DEFAULT_DIFF_CONTEXT_LINES, selection, value.refs,
+        );
+        if (generation !== diffLoadGeneration.current) return;
+        setPatch(text);
+        setPatchCache(current => ({ ...current, [diffPatchCacheKey(first, DEFAULT_DIFF_CONTEXT_LINES, value)]: text }));
+      }
     } catch (reason) {
       if (generation === diffLoadGeneration.current) {
         if (refreshLatest) setDiffRefreshError(formatError(reason));
@@ -6265,9 +6235,9 @@ export function Changes({
   commits,
   versions,
   selection,
-  diff,
+  diff: initialDiff,
   discussions,
-  selectedFile,
+  selectedFile: initialSelectedFile,
   patch,
   busy,
   expandRequestId,
@@ -6302,9 +6272,21 @@ export function Changes({
   onSelect: (file: DiffFile) => void;
   onPublished: (discussion: ReviewThread) => void;
 }) {
+  const preparation = useDiffPreparation({
+    connectionId: detail.connectionId, projectId: detail.projectId,
+    mergeRequestIid: detail.iid, diff: initialDiff, active, preload: continuous && !website,
+  });
+  const diff = useMemo(() => initialDiff ? { ...initialDiff, files: preparation.files } : null,
+    [initialDiff, preparation.files]);
+  const selectedFile = initialSelectedFile && (preparation.files.find(file =>
+    diffFileKey(file) === diffFileKey(initialSelectedFile)) ?? initialSelectedFile);
   const [expanded, setExpanded] = useState(true);
   const continuousRoot = useRef<HTMLDivElement>(null);
   const continuousFiles = useRef(new Map<string, HTMLElement>());
+  const registerContinuousFile = useCallback((file: DiffFile, element: HTMLElement | null) => {
+    if (element) continuousFiles.current.set(diffFileKey(file), element);
+    else continuousFiles.current.delete(diffFileKey(file));
+  }, []);
   const pendingFileJump = useRef<string | null>(null);
   const continuousScrollFrame = useRef<number | null>(null);
   const [activeContinuousPath, setActiveContinuousPath] = useState<
@@ -6399,6 +6381,14 @@ export function Changes({
   const [commentPosition, setCommentPosition] =
     useState<SplitDiffLineSelection | null>(null);
   const [viewedPaths, setViewedPaths] = useState<Set<string>>(new Set());
+  const setContinuousFileViewed = useCallback((path: string, next: boolean) => {
+    setViewedPaths(current => {
+      const updated = new Set(current);
+      if (next) updated.add(path);
+      else updated.delete(path);
+      return updated;
+    });
+  }, []);
   const [viewedBusy, setViewedBusy] = useState(false);
   const [binaryBlobs, setBinaryBlobs] = useState<{
     old?: ReviewDiffBlob;
@@ -6901,7 +6891,7 @@ export function Changes({
     window.addEventListener("keydown", navigate);
     return () => window.removeEventListener("keydown", navigate);
   }, [active, expanded, navigateFile]);
-  if (!diff) return <Loading label="Computing the exact local diff…" />;
+  if (!diff) return <Loading label="Loading local diff…" />;
   return (
     <>
       {expanded && !website && !embedded && (
@@ -7232,6 +7222,7 @@ export function Changes({
                 <ReviewFileTree
                   files={filteredFiles}
                   totalFiles={diff.files}
+                  statsPending={preparation.statsPending}
                   selectedFile={
                     continuous
                       ? (diff.files.find(
@@ -7338,19 +7329,11 @@ export function Changes({
                   discussions={discussions}
                   root={continuousRoot}
                   initial={index === 0}
-                  register={(element) => {
-                    if (element)
-                      continuousFiles.current.set(diffFileKey(file), element);
-                    else continuousFiles.current.delete(diffFileKey(file));
-                  }}
+                  register={registerContinuousFile}
+                  loadInitialPatch={website ? undefined : preparation.requestPatch}
                   indexedPatch={
-                    (findIndexKey === findDiffKey
-                      ? findPatches[diffFileKey(file)]
-                      : undefined) ??
-                    (selectedFile &&
-                    diffFileKey(selectedFile) === diffFileKey(file)
-                      ? patch
-                      : undefined)
+                    (findIndexKey === findDiffKey ? findPatches[diffFileKey(file)] : undefined) ??
+                    preparation.patches[diffPreparationFileKey(file)]
                   }
                   findQuery={findOpen ? findQuery : ""}
                   findMatch={
@@ -7363,14 +7346,7 @@ export function Changes({
                   viewMode={viewMode}
                   onPublished={onPublished}
                   viewed={viewedPaths.has(file.newPath)}
-                  onViewed={(next) =>
-                    setViewedPaths((current) => {
-                      const updated = new Set(current);
-                      if (next) updated.add(file.newPath);
-                      else updated.delete(file.newPath);
-                      return updated;
-                    })
-                  }
+                  onViewed={setContinuousFileViewed}
                 />
               ))}
               {!filteredFiles.length && (
@@ -7650,7 +7626,7 @@ export function Changes({
   );
 }
 
-function ContinuousDiffFile({
+const ContinuousDiffFile = memo(function ContinuousDiffFile({
   website,
   detail,
   diff,
@@ -7660,6 +7636,7 @@ function ContinuousDiffFile({
   initial,
   register,
   indexedPatch,
+  loadInitialPatch,
   findQuery,
   findMatch,
   viewMode,
@@ -7674,14 +7651,15 @@ function ContinuousDiffFile({
   discussions: ReviewThread[];
   root: React.RefObject<HTMLDivElement>;
   initial: boolean;
-  register: (element: HTMLElement | null) => void;
+  register: (file: DiffFile, element: HTMLElement | null) => void;
   indexedPatch?: string;
+  loadInitialPatch?: (file: DiffFile) => Promise<string>;
   findQuery: string;
   findMatch: ReviewDiffFindMatch | null;
   viewMode: "side-by-side" | "unified";
   onPublished: (discussion: ReviewThread) => void;
   viewed: boolean;
-  onViewed: (viewed: boolean) => void;
+  onViewed: (path: string, viewed: boolean) => void;
 }) {
   const host = useRef<HTMLElement | null>(null);
   const [visible, setVisible] = useState(initial);
@@ -7741,8 +7719,10 @@ function ContinuousDiffFile({
       (file.patch != null || indexedPatch != null) &&
       context === DEFAULT_DIFF_CONTEXT_LINES &&
       revision === 0
-    )
+    ) {
+      setBusy(false);
       return;
+    }
     let stopped = false;
     setBusy(true);
     setError(null);
@@ -7774,7 +7754,7 @@ function ContinuousDiffFile({
           setBlobs(next);setImageErrors(errors);
         }
       } else {
-        const next = website ? await reviewClient.websiteResource(website.snapshot, "context", {path:file.newPath, lines:context, ignore:!!diff.selection.ignoreWhitespace}) : await reviewClient.getReviewDiffFilePatch(
+        const next = website ? await reviewClient.websiteResource(website.snapshot, "context", {path:file.newPath, lines:context, ignore:!!diff.selection.ignoreWhitespace}) : context === DEFAULT_DIFF_CONTEXT_LINES && revision === 0 && loadInitialPatch ? await loadInitialPatch(file) : await reviewClient.getReviewDiffFilePatch(
           detail.connectionId,
           detail.projectId,
           detail.iid,
@@ -7809,6 +7789,7 @@ function ContinuousDiffFile({
     diff.selection,
     file,
     indexedPatch,
+    loadInitialPatch,
   ]);
   const threads = useMemo(
     () =>
@@ -7841,7 +7822,7 @@ function ContinuousDiffFile({
     <section
       ref={(element) => {
         host.current = element;
-        register(element);
+        register(file, element);
       }}
       data-diff-path={file.newPath}
       data-diff-old-path={file.oldPath}
@@ -7869,10 +7850,10 @@ function ContinuousDiffFile({
         {!isUnchangedRename(file) && (
           <>
             <span className="text-xs text-[color:var(--diff-added)]">
-              +{file.additions ?? 0}
+              {file.additions == null ? "…" : `+${file.additions}`}
             </span>
             <span className="text-xs text-[color:var(--diff-removed)]">
-              −{file.deletions ?? 0}
+              {file.deletions == null ? "…" : `−${file.deletions}`}
             </span>
           </>
         )}
@@ -7890,7 +7871,7 @@ function ContinuousDiffFile({
                 file.newPath,
                 !viewed,
               );
-              onViewed(!viewed);
+              onViewed(file.newPath, !viewed);
             } catch (reason) {
               setError(formatError(reason));
             } finally {
@@ -8034,7 +8015,7 @@ function ContinuousDiffFile({
       )}
     </section>
   );
-}
+});
 
 function MergeRequestMarkdownDiff({
   detail,

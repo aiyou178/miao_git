@@ -300,6 +300,8 @@ pub struct DiffSnapshot {
     pub files: Vec<DiffFile>,
     pub selection: ReviewDiffSelection,
     pub commentable: bool,
+    #[serde(default)]
+    pub stats_pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -13,6 +13,15 @@ const files: DiffFile[] = [
 ];
 
 describe("ReviewFileTree", () => {
+  it("waits for statistics instead of presenting unknown totals as zero", () => {
+    const view = render(<ReviewFileTree files={files} statsPending selectedFile={null} query="" onSelect={vi.fn()} />);
+    const totals = screen.getByRole("group", { name: "Total changed lines" });
+    expect(totals).toHaveAttribute("aria-busy", "true");
+    expect(within(totals).queryByText("+0")).toBeNull();
+    view.rerender(<ReviewFileTree files={files} selectedFile={null} query="" onSelect={vi.fn()} />);
+    expect(totals).toHaveAttribute("aria-busy", "false");
+    expect(totals).toHaveTextContent("+8−27");
+  });
   it.each(["tree", "list"] as const)("identifies unchanged and edited renames in %s mode", (mode) => {
     const renamed = { ...changedFile("util/new.py", 0, 0), oldPath: "views/old.py", changeKind: "renamed" };
     const edited = { ...changedFile("util/edited.py", 4, 2), oldPath: "views/edited.py", changeKind: "renamed" };

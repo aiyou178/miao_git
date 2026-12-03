@@ -7,6 +7,7 @@ import { ReviewFileTree } from './ReviewFileTree';
 import { UnifiedDiff, type ReviewPanelRouteResult } from './ReviewPanel';
 import { ImageDiffPreview as BinaryDiffPreview, ImagePreviewToggle, imageDiffSides, isImageDiffFile, type ImageErrors } from "./ImageDiffPreview";
 import { ReviewSplitDiff } from './ReviewSplitDiff';
+import { useDiffPreparation } from './useDiffPreparation';
 import { diffFileLabel, FileChangeBadge, isUnchangedRename } from './reviewFileChange';
 import {
   isMarkdownDiffFile, MarkdownRenderedDiff, RenderedMarkdownToggle,
@@ -22,7 +23,7 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit, active 
   const handled = useRef(onRouteHandled);
   handled.current = onRouteHandled;
   const [data, setData] = useState<ReviewCommitDiff | null>(null);
-  const [selected, setSelected] = useState<DiffFile | null>(null);
+  const [initialSelected, setSelected] = useState<DiffFile | null>(null);
   const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
   const [mode, setMode] = useState<'side-by-side' | 'unified'>('side-by-side');
   const [query, setQuery] = useState('');
@@ -36,6 +37,12 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit, active 
   const [imageErrors, setImageErrors] = useState<ImageErrors>({});
   const [renderedMarkdown, setRenderedMarkdown] = useState(false);
   const patchCache = useRef(new Map<string, string>());
+  const preparation = useDiffPreparation({
+    connectionId: request.connectionId, projectId: data?.projectId ?? "",
+    commitSha: data?.commit.id, diff: data?.diff ?? null, active, preload: false,
+  });
+  const selected = initialSelected && (preparation.files.find(file =>
+    file.oldPath === initialSelected.oldPath && file.newPath === initialSelected.newPath) ?? initialSelected);
   const keyFor = (value: ReviewCommitDiff, file: DiffFile, lines: number) => JSON.stringify([
     value.commit.id, value.diff.selection.ignoreWhitespace, file.oldPath, file.newPath, lines,
   ]);
@@ -51,12 +58,6 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit, active 
       try {
         const value = await reviewClient.getReviewCommitDiff(request.connectionId, request.url, ignoreWhitespace);
         const first = value.diff.files[0] ?? null;
-        if (first && !first.binary && !first.tooLarge && !isUnchangedRename(first)) {
-          const text = first.patch ?? await reviewClient.getReviewCommitFilePatch(
-            request.connectionId, value.projectId, value.commit.id, first.oldPath, first.newPath, 3, ignoreWhitespace,
-          );
-          if (!stopped) patchCache.current.set(keyFor(value, first, 3), text);
-        }
         if (stopped) return;
         setData(value);
         setSelected(first);
@@ -132,7 +133,7 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit, active 
   }, [request.connectionId]);
 
   if (!data) return <div className="absolute inset-0 z-20 grid place-items-center bg-card text-sm" role="status">
-    <span className="flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" />Computing commit diff…</span>
+    <span className="flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" />Loading commit diff…</span>
   </div>;
 
   return <section className="gitlab-local-workspace absolute inset-0 z-20 flex min-h-0 flex-col bg-card" aria-label="Local commit diff">
@@ -150,7 +151,7 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit, active 
     <div className="flex min-h-0 flex-1">
       <aside className="flex w-64 min-w-40 max-w-[35%] flex-shrink-0 flex-col border-r">
         <div className="border-b p-2"><input className="field h-8 text-xs" placeholder="Filter files" aria-label="Filter commit files" value={query} onChange={(event) => setQuery(event.target.value)} /></div>
-        <div className="scrollbar-thin min-h-0 flex-1 overflow-auto"><ReviewFileTree files={data.diff.files} selectedFile={selected} query={query} onSelect={(file) => { setSelected(file); setContext(3); }} /></div>
+        <div className="scrollbar-thin min-h-0 flex-1 overflow-auto"><ReviewFileTree files={preparation.files} statsPending={preparation.statsPending} selectedFile={selected} query={query} onSelect={(file) => { setSelected(file); setContext(3); }} /></div>
       </aside>
       <main className="flex min-w-0 flex-1 flex-col bg-[color:var(--diff-background)] text-[color:var(--diff-code)]">
         {selected && <header className="flex min-w-0 items-center gap-2 border-b border-[color:var(--diff-border)] px-3 py-2">

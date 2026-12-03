@@ -364,6 +364,7 @@ export interface DiffSnapshot {
   files: DiffFile[];
   selection: ReviewDiffSelection;
   commentable: boolean;
+  statsPending?: boolean;
 }
 
 export interface ReviewCommitDiff {

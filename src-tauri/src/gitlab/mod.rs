@@ -1,6 +1,8 @@
 pub(crate) mod web_patch;
 
-use crate::git::metadata::{apply_numstat, parse_name_status};
+use crate::git::metadata::apply_numstat;
+#[cfg(test)]
+use crate::git::metadata::parse_name_status;
 #[cfg(test)]
 #[path = "../test/git/cache.rs"]
 mod cache_tests;
@@ -2289,6 +2291,28 @@ impl GitLabService {
         url: &str,
         ignore_whitespace: bool,
     ) -> AppResult<crate::models::ReviewCommitDiff> {
+        self.commit_diff_inner(connection_id, url, ignore_whitespace, false)
+            .await
+    }
+
+    pub async fn commit_diff_catalog(
+        &self,
+        connection_id: &str,
+        url: &str,
+        ignore_whitespace: bool,
+    ) -> AppResult<crate::models::ReviewCommitDiff> {
+        self.commit_diff_inner(connection_id, url, ignore_whitespace, true)
+            .await
+    }
+
+    async fn commit_diff_inner(
+        &self,
+        connection_id: &str,
+        url: &str,
+        ignore_whitespace: bool,
+        metadata_only: bool,
+    ) -> AppResult<crate::models::ReviewCommitDiff> {
+        let started = Instant::now();
         let connection = self.get_connection(connection_id)?;
         let (project_path, reference) = parse_commit_url(&connection, &Url::parse(url)?)?;
         let project: RemoteProjectSummary = self
@@ -2325,12 +2349,31 @@ impl GitLabService {
                 "GitLab returned a different commit".into(),
             ));
         }
+        let remote_ms = started.elapsed().as_millis();
+        let git_started = Instant::now();
         let refs = self
             .local_commit_refs(&connection, project.id, &commit.id)
             .await?;
-        let files = self
-            .local_diff_files(&connection, project.id, &refs, ignore_whitespace)
-            .await?;
+        let git_ms = git_started.elapsed().as_millis();
+        let files_started = Instant::now();
+        let (files, stats_pending) = if metadata_only {
+            self.local_diff_catalog(&connection, project.id, &refs, ignore_whitespace)
+                .await?
+        } else {
+            (
+                self.local_diff_files(&connection, project.id, &refs, ignore_whitespace)
+                    .await?,
+                false,
+            )
+        };
+        crate::git::timing::record(
+            &self.cache_path(&connection.id, project.id),
+            json!({
+                "stage":"commit_ready", "remoteMs":remote_ms, "gitMs":git_ms,
+                "filesMs":files_started.elapsed().as_millis(), "totalMs":started.elapsed().as_millis(),
+                "files":files.len(), "statsPending":stats_pending,
+            }),
+        );
         let selection = ReviewDiffSelection {
             mode: "commit".into(),
             commit_sha: Some(commit.id.clone()),
@@ -2348,6 +2391,7 @@ impl GitLabService {
                 files,
                 selection,
                 commentable: false,
+                stats_pending,
             },
         })
     }
@@ -2365,7 +2409,7 @@ impl GitLabService {
         validate_diff_path(old_path)?;
         validate_diff_path(new_path)?;
         validate_diff_context_lines(context_lines)?;
-        let connection = self.get_connection(connection_id)?;
+        let connection = self.db.gitlab_connection_get(connection_id)?;
         let refs = self
             .local_commit_refs(&connection, project_id, commit_sha)
             .await?;
@@ -2393,7 +2437,7 @@ impl GitLabService {
         if !matches!(side, "old" | "new") {
             return Err(AppError::InvalidInput("Diff blob side is invalid".into()));
         }
-        let connection = self.get_connection(connection_id)?;
+        let connection = self.db.gitlab_connection_get(connection_id)?;
         let refs = self
             .local_commit_refs(&connection, project_id, commit_sha)
             .await?;
@@ -2551,6 +2595,30 @@ impl GitLabService {
         iid: i64,
         selection: Option<ReviewDiffSelection>,
     ) -> AppResult<DiffSnapshot> {
+        self.diff_inner(connection_id, project_id, iid, selection, false)
+            .await
+    }
+
+    pub async fn diff_catalog(
+        &self,
+        connection_id: &str,
+        project_id: i64,
+        iid: i64,
+        selection: Option<ReviewDiffSelection>,
+    ) -> AppResult<DiffSnapshot> {
+        self.diff_inner(connection_id, project_id, iid, selection, true)
+            .await
+    }
+
+    async fn diff_inner(
+        &self,
+        connection_id: &str,
+        project_id: i64,
+        iid: i64,
+        selection: Option<ReviewDiffSelection>,
+        metadata_only: bool,
+    ) -> AppResult<DiffSnapshot> {
+        let started = Instant::now();
         let connection = self.get_connection(connection_id)?;
         let mr = self
             .diff_merge_request(&connection, project_id, iid)
@@ -2558,16 +2626,40 @@ impl GitLabService {
         let (selection, exact_refs, commentable) = self
             .resolve_diff_selection(&connection, &mr, project_id, iid, selection)
             .await?;
+        let remote_ms = started.elapsed().as_millis();
+        let git_started = Instant::now();
         self.prepare_git_cache(&connection, &mr, &exact_refs)
             .await?;
-        let files = self
-            .local_diff_files(
+        let git_ms = git_started.elapsed().as_millis();
+        let files_started = Instant::now();
+        let (files, stats_pending) = if metadata_only {
+            self.local_diff_catalog(
                 &connection,
                 project_id,
                 &exact_refs,
                 selection.ignore_whitespace,
             )
-            .await?;
+            .await?
+        } else {
+            (
+                self.local_diff_files(
+                    &connection,
+                    project_id,
+                    &exact_refs,
+                    selection.ignore_whitespace,
+                )
+                .await?,
+                false,
+            )
+        };
+        crate::git::timing::record(
+            &self.cache_path(&connection.id, project_id),
+            json!({
+                "stage":"review_ready", "remoteMs":remote_ms, "gitMs":git_ms,
+                "filesMs":files_started.elapsed().as_millis(), "totalMs":started.elapsed().as_millis(),
+                "files":files.len(), "statsPending":stats_pending,
+            }),
+        );
         Ok(DiffSnapshot {
             source: "local_git".into(),
             completeness: "complete".into(),
@@ -2575,7 +2667,39 @@ impl GitLabService {
             files,
             selection,
             commentable,
+            stats_pending,
         })
+    }
+
+    pub async fn diff_statistics(
+        &self,
+        connection_id: &str,
+        project_id: i64,
+        iid: i64,
+        selection: Option<ReviewDiffSelection>,
+        refs: DiffRefs,
+    ) -> AppResult<Vec<DiffFile>> {
+        let connection = self.db.gitlab_connection_get(connection_id)?;
+        let (refs, ignore) = self
+            .file_snapshot(&connection, project_id, iid, selection, Some(refs))
+            .await?;
+        self.restore_file_objects(&connection, project_id, iid, &refs)
+            .await?;
+        self.local_diff_files(&connection, project_id, &refs, ignore)
+            .await
+    }
+
+    pub async fn commit_diff_statistics(
+        &self,
+        connection_id: &str,
+        project_id: i64,
+        sha: &str,
+        ignore: bool,
+    ) -> AppResult<Vec<DiffFile>> {
+        let connection = self.db.gitlab_connection_get(connection_id)?;
+        let refs = self.local_commit_refs(&connection, project_id, sha).await?;
+        self.local_diff_files(&connection, project_id, &refs, ignore)
+            .await
     }
 
     pub async fn file_patch(
@@ -2592,7 +2716,7 @@ impl GitLabService {
         validate_diff_path(old_path)?;
         validate_diff_path(new_path)?;
         let context_lines = validate_diff_context_lines(context_lines)?;
-        let connection = self.get_connection(connection_id)?;
+        let connection = self.db.gitlab_connection_get(connection_id)?;
         let (refs, ignore_whitespace) = self
             .file_snapshot(&connection, project_id, iid, selection, refs)
             .await?;
@@ -2780,7 +2904,7 @@ impl GitLabService {
         if !matches!(side, "old" | "new") {
             return Err(AppError::InvalidInput("Diff blob side is invalid".into()));
         }
-        let connection = self.get_connection(connection_id)?;
+        let connection = self.db.gitlab_connection_get(connection_id)?;
         let (refs, _) = self
             .file_snapshot(&connection, project_id, iid, selection, refs)
             .await?;
@@ -5357,6 +5481,32 @@ impl GitLabService {
             .join(format!("{project_id}.git"))
     }
 
+    async fn local_diff_catalog(
+        &self,
+        connection: &Connection,
+        project_id: i64,
+        refs: &DiffRefs,
+        ignore: bool,
+    ) -> AppResult<(Vec<DiffFile>, bool)> {
+        let path = self.cache_path(&connection.id, project_id);
+        if let Some(files) = self.diff_cache.get(
+            &path,
+            json!([
+                "files",
+                connection.base_url,
+                refs.base_sha,
+                refs.head_sha,
+                ignore,
+            ]),
+        ) {
+            return Ok((files, false));
+        }
+        Ok((
+            crate::git::catalog::files(&self.diff_cache, &path, refs, ignore).await?,
+            true,
+        ))
+    }
+
     async fn local_diff_files(
         &self,
         connection: &Connection,
@@ -5388,38 +5538,8 @@ impl GitLabService {
         ignore_whitespace: bool,
     ) -> AppResult<Vec<DiffFile>> {
         let cache = self.cache_path(&connection.id, project_id);
-        let output = if ignore_whitespace {
-            self.git_output(
-                &cache,
-                connection,
-                [
-                    "diff",
-                    "--ignore-all-space",
-                    "--name-status",
-                    "-z",
-                    &refs.base_sha,
-                    &refs.head_sha,
-                ],
-            )
-            .await?
-        } else {
-            self.git_output(
-                &cache,
-                connection,
-                [
-                    "diff",
-                    "--name-status",
-                    "-z",
-                    &refs.base_sha,
-                    &refs.head_sha,
-                ],
-            )
-            .await?
-        };
-        if output.len() > MAX_GIT_METADATA_BYTES {
-            return Err(AppError::Runtime("Git diff metadata is too large".into()));
-        }
-        let mut files = parse_name_status(&output)?;
+        let mut files =
+            crate::git::catalog::files(&self.diff_cache, &cache, refs, ignore_whitespace).await?;
         let numstat = if ignore_whitespace {
             self.git_output(
                 &cache,
@@ -5505,6 +5625,31 @@ impl GitLabService {
         };
         let target_ref = format!("+refs/heads/{}:refs/miaogit/target", mr.target_branch);
         let head_ref = format!("+refs/merge-requests/{}/head:refs/miaogit/head", mr.iid);
+        // The API already pinned the comparison. Its two trees suffice;
+        // fetching hundreds of history commits is only a compatibility fallback.
+        let base_ref = format!("+{}:refs/miaogit/objects/{}", refs.base_sha, refs.base_sha);
+        let pinned_head = format!("+{}:refs/miaogit/objects/{}", refs.head_sha, refs.head_sha);
+        if self
+            .git_output(
+                &cache,
+                connection,
+                [
+                    "fetch",
+                    "--force",
+                    "--no-tags",
+                    "--depth=1",
+                    repository_url,
+                    &base_ref,
+                    &pinned_head,
+                ],
+            )
+            .await
+            .is_ok()
+            && self.git_cache_contains_refs(&cache, connection, refs).await
+        {
+            self.prune_git_cache(&cache)?;
+            return Ok(());
+        }
         self.git_output(
             &cache,
             connection,
@@ -5623,6 +5768,11 @@ impl GitLabService {
         connection: &Connection,
         args: [&str; N],
     ) -> AppResult<Vec<u8>> {
+        // A local diff/object read must not wait for Keychain, OAuth refresh,
+        // cookies or a live website. Only fetching needs remote authorization.
+        if args.first() != Some(&"fetch") {
+            return crate::git::process::output(cache, &args, None).await;
+        }
         let git = which::which("git")
             .map_err(|_| AppError::Runtime("Git executable is unavailable".into()))?;
         let repository_url = Url::parse(&connection.base_url)?;
@@ -5667,7 +5817,8 @@ impl GitLabService {
                 }
             }
         }
-        timeout(Duration::from_secs(120), async {
+        let started = Instant::now();
+        let result = timeout(Duration::from_secs(120), async {
             let mut retries = 0;
             loop {
                 let mut child = command.spawn()?;
@@ -5710,7 +5861,14 @@ impl GitLabService {
             }
         })
         .await
-        .map_err(|_| AppError::Runtime("Git operation timed out".into()))?
+        .map_err(|_| AppError::Runtime("Git operation timed out".into()))?;
+        crate::git::timing::record(
+            cache,
+            json!({
+                "stage":"fetch", "elapsedMs":started.elapsed().as_millis(), "ok":result.is_ok(),
+            }),
+        );
+        result
     }
 }
 
