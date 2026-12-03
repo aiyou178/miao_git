@@ -22,6 +22,22 @@ const request = {
 };
 
 describe("repository commit diffs", () => {
+  it("opens the catalog while the selected patch is still pending", async () => {
+    const client = new FakeReviewClient();
+    const data = await client.getReviewCommitDiff("site", request.url);
+    data.diff.files[0].patch = null;
+    vi.spyOn(client, "getReviewCommitDiff").mockResolvedValue(data);
+    let finish!: (text: string) => void;
+    vi.spyOn(client, "getReviewCommitFilePatch").mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    const handled = vi.fn();
+    render(<ReviewCommitDiffPanel request={request} onRouteHandled={handled} onExit={() => {}} />);
+    expect(await screen.findByRole("region", { name: "Local commit diff" })).toBeVisible();
+    expect(screen.getByRole("treeitem", { name: /main.ts/ })).toBeVisible();
+    expect(handled).toHaveBeenCalledWith({ request, ok: true });
+    expect(screen.getByRole("status")).toHaveTextContent("Loading exact local file");
+    await act(async () => { finish("@@ -1 +1 @@\n-before\n+ready"); });
+    expect(await screen.findByText("ready")).toBeVisible();
+  });
   it("loads without a merge request, supports whitespace, context and unified rendering", async () => {
     const client = new FakeReviewClient();
     const resolveMr = vi.spyOn(client, "resolveReviewMergeRequest");

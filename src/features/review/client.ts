@@ -25,6 +25,7 @@ import type {
   ReviewRequest,
   ReviewUser,
   DiffSnapshot,
+  DiffFile,
   ReviewCommitDiff,
   ReviewDiffBlob,
   MarkdownDiff,
@@ -163,7 +164,7 @@ export const reviewClient = {
     url: string,
     ignoreWhitespace?: boolean,
   ): Promise<ReviewCommitDiff> =>
-    invoke("gitlab_commit_diff_get", { connectionId, url, ignoreWhitespace }),
+    invoke("gitlab_commit_diff_get", { connectionId, url, ignoreWhitespace, metadataOnly: true }),
   getReviewCommitFilePatch: (
     connectionId: string,
     projectId: string,
@@ -546,7 +547,19 @@ export const reviewClient = {
       projectId,
       mergeRequestIid,
       selection,
+      metadataOnly: true,
     }),
+  getReviewDiffStatistics: (
+    connectionId: string, projectId: string, mergeRequestIid: string,
+    selection: ReviewDiffSelection, refs: DiffRefs,
+  ): Promise<DiffFile[]> => invoke("diff_statistics_get", {
+    connectionId, projectId, mergeRequestIid, selection, refs,
+  }),
+  getReviewCommitDiffStatistics: (
+    connectionId: string, projectId: string, commitSha: string, ignoreWhitespace: boolean,
+  ): Promise<DiffFile[]> => invoke("commit_diff_statistics_get", {
+    connectionId, projectId, commitSha, ignoreWhitespace,
+  }),
   getReviewDiffFilePatch: (
     connectionId: string,
     projectId: string,

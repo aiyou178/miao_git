@@ -1,5 +1,8 @@
+pub(crate) mod catalog;
 pub(crate) mod diff_cache;
 pub(crate) mod metadata;
+pub(crate) mod process;
+pub(crate) mod timing;
 use crate::{
     crypto::SecretStore,
     error::{AppError, AppResult},
@@ -12,11 +15,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    process::Stdio,
     sync::Arc,
-    time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command};
 use url::Url;
 
 #[derive(Clone)]
@@ -72,63 +72,21 @@ impl GitEngine {
         Ok(())
     }
     async fn output(&self, path: &Path, args: &[&str], header: Option<&str>) -> AppResult<Vec<u8>> {
-        let git = which::which("git")
-            .map_err(|_| AppError::Runtime("Git executable is unavailable".into()))?;
-        let mut command = Command::new(git);
-        command
-            .args(args)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env(
-                "GIT_CONFIG_GLOBAL",
-                if cfg!(windows) { "NUL" } else { "/dev/null" },
-            )
-            .env("GIT_CONFIG_COUNT", "2")
-            .env("GIT_CONFIG_KEY_0", "credential.helper")
-            .env("GIT_CONFIG_VALUE_0", "")
-            .env("GIT_CONFIG_KEY_1", "http.followRedirects")
-            .env("GIT_CONFIG_VALUE_1", "false")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(header) = header {
-            command
-                .env("GIT_CONFIG_COUNT", "3")
-                .env("GIT_CONFIG_KEY_2", "http.extraHeader")
-                .env("GIT_CONFIG_VALUE_2", header);
+        process::output(path, args, header).await
+    }
+    pub async fn file_catalog(
+        &self,
+        path: &Path,
+        refs: &DiffRefs,
+        ignore: bool,
+    ) -> AppResult<(Vec<DiffFile>, bool)> {
+        if let Some(files) = self
+            .cache
+            .get(path, json!(["files", refs.base_sha, refs.head_sha, ignore]))
+        {
+            return Ok((files, false));
         }
-        if path.exists() {
-            command.current_dir(path);
-        }
-        let run = async {
-            let mut child = command.spawn()?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| AppError::Runtime("Git output unavailable".into()))?;
-            let stderr = child
-                .stderr
-                .take()
-                .ok_or_else(|| AppError::Runtime("Git error output unavailable".into()))?;
-            let (out, err, status) = tokio::try_join!(
-                bounded(stdout, 8 * 1024 * 1024),
-                bounded(stderr, 16 * 1024),
-                async { child.wait().await.map_err(AppError::from) }
-            )?;
-            if !status.success() {
-                let detail = if header.is_some() {
-                    "Git operation failed; check repository access and authorization".to_owned()
-                } else {
-                    String::from_utf8_lossy(&err).chars().take(1000).collect()
-                };
-                return Err(AppError::Runtime(detail));
-            }
-            Ok(out)
-        };
-        tokio::time::timeout(Duration::from_secs(120), run)
-            .await
-            .map_err(|_| AppError::Runtime("Git operation timed out".into()))?
+        Ok((catalog::files(&self.cache, path, refs, ignore).await?, true))
     }
     pub async fn contains(&self, path: &Path, refs: &DiffRefs) -> bool {
         for sha in [&refs.base_sha, &refs.head_sha] {
@@ -194,6 +152,35 @@ impl GitEngine {
         if !spec.head_ref.starts_with("refs/") || spec.head_ref.contains([' ', ':', '\n', '\\']) {
             return Err(AppError::Security("Invalid review ref".into()));
         }
+        let base_object = format!(
+            "+{}:refs/miaogit/objects/{}",
+            spec.refs.base_sha, spec.refs.base_sha
+        );
+        let head_object = format!(
+            "+{}:refs/miaogit/objects/{}",
+            spec.refs.head_sha, spec.refs.head_sha
+        );
+        if self
+            .output(
+                &path,
+                &[
+                    "fetch",
+                    "--force",
+                    "--no-tags",
+                    "--depth=1",
+                    remote.as_str(),
+                    &base_object,
+                    &head_object,
+                ],
+                header.as_deref(),
+            )
+            .await
+            .is_ok()
+            && self.contains(&path, &spec.refs).await
+        {
+            self.prune(&path)?;
+            return Ok(path);
+        }
         for depth in ["256", "4096"] {
             self.output(
                 &path,
@@ -247,20 +234,7 @@ impl GitEngine {
                 path,
                 json!(["files", refs.base_sha, refs.head_sha, ignore]),
                 || async {
-                    let mut args = vec![
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--find-renames",
-                        "--name-status",
-                        "-z",
-                    ];
-                    if ignore {
-                        args.push("--ignore-all-space");
-                    }
-                    args.extend([refs.base_sha.as_str(), refs.head_sha.as_str(), "--"]);
-                    let mut files =
-                        metadata::parse_name_status(&self.output(path, &args, None).await?)?;
+                    let mut files = catalog::files(&self.cache, path, refs, ignore).await?;
                     let mut args = vec![
                         "diff",
                         "--no-ext-diff",
@@ -470,16 +444,22 @@ impl GitEngine {
     pub async fn commit_refs(&self, path: &Path, sha: &str) -> AppResult<DiffRefs> {
         validate_sha(sha)?;
         let output = self
-            .output(path, &["rev-list", "--parents", "-n", "1", sha], None)
+            .output(
+                path,
+                &["cat-file", "-p", &format!("{sha}^{{commit}}")],
+                None,
+            )
             .await?;
         let text = String::from_utf8_lossy(&output);
-        let fields: Vec<_> = text.split_whitespace().collect();
-        let head = fields
-            .first()
-            .ok_or_else(|| AppError::NotFound("Commit".into()))?
-            .to_string();
-        let base = if let Some(parent) = fields.get(1) {
-            parent.to_string()
+        // rev-list hides parents at a shallow boundary. The stored object
+        // retains the real parent even after a depth-one snapshot fetch.
+        let base = if let Some(parent) = text
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .find_map(|line| line.strip_prefix("parent "))
+        {
+            validate_sha(parent)?;
+            parent.to_owned()
         } else {
             let bytes = self
                 .output(path, &["hash-object", "-t", "tree", "-w", "--stdin"], None)
@@ -489,7 +469,7 @@ impl GitEngine {
         Ok(DiffRefs {
             base_sha: base.clone(),
             start_sha: base,
-            head_sha: head,
+            head_sha: sha.to_owned(),
         })
     }
     fn prune(&self, keep: &Path) -> AppResult<()> {
@@ -539,26 +519,6 @@ impl GitEngine {
         }
         Ok(())
     }
-}
-async fn bounded(
-    mut stream: impl tokio::io::AsyncRead + Unpin,
-    limit: usize,
-) -> AppResult<Vec<u8>> {
-    let mut data = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        if data.len() + n > limit {
-            return Err(AppError::Runtime(
-                "Git output exceeds its size limit".into(),
-            ));
-        }
-        data.extend_from_slice(&chunk[..n]);
-    }
-    Ok(data)
 }
 pub fn validate_sha(sha: &str) -> AppResult<()> {
     if !(40..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {

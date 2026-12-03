@@ -1,5 +1,36 @@
 use super::*;
 #[test]
+fn progressive_diff_wire_keeps_statistics_pinned_and_catalog_selection_explicit() {
+    let value: ReviewOperation = serde_json::from_value(json!({
+        "operation":"diff_get",
+        "args":{"connectionId":"site","projectId":"owner/repo","mergeRequestIid":"7","metadataOnly":true}
+    })).unwrap();
+    assert!(matches!(
+        value,
+        ReviewOperation::DiffGet {
+            metadata_only: Some(true),
+            ..
+        }
+    ));
+    let value: ReviewOperation = serde_json::from_value(json!({
+        "operation":"diff_statistics_get",
+        "args":{"connectionId":"site","projectId":"owner/repo","mergeRequestIid":"7",
+            "selection":{"mode":"target","ignoreWhitespace":true},
+            "refs":{"baseSha":"a".repeat(40),"startSha":"b".repeat(40),"headSha":"c".repeat(40)}}
+    }))
+    .unwrap();
+    match value {
+        ReviewOperation::DiffStatisticsGet {
+            refs, selection, ..
+        } => {
+            assert_eq!(refs.head_sha, "c".repeat(40));
+            assert!(selection.unwrap().ignore_whitespace);
+        }
+        _ => panic!("wrong operation"),
+    }
+}
+
+#[test]
 fn typed_wire_protocol_matches_client_operation_names_and_preserves_opaque_ids() {
     let value: ReviewOperation =
         serde_json::from_value(json!({"operation":"oauth_start","args":{"connectionId":"site"}}))

@@ -40,6 +40,7 @@ export function orderedDiffFiles(files: DiffFile[], mode: "tree" | "list"): Diff
 export function ReviewFileTree({
   files,
   totalFiles = files,
+  statsPending = false,
   selectedFile,
   query,
   mode = "tree",
@@ -47,6 +48,7 @@ export function ReviewFileTree({
 }: {
   files: DiffFile[];
   totalFiles?: DiffFile[];
+  statsPending?: boolean;
   selectedFile: DiffFile | null;
   query: string;
   mode?: "tree" | "list";
@@ -57,6 +59,7 @@ export function ReviewFileTree({
     additions: sum.additions + (file.additions ?? 0),
     deletions: sum.deletions + (file.deletions ?? 0),
   }), { additions: 0, deletions: 0 }), [totalFiles]);
+  const totalsReady = !statsPending;
   const visibleFiles = useMemo(
     () =>
       normalizedQuery
@@ -137,10 +140,11 @@ export function ReviewFileTree({
             role="group"
             aria-label="Total changed lines"
             title="Total added and removed lines across all changed files"
+            aria-busy={!totalsReady}
             className="flex items-center gap-1 whitespace-nowrap text-[11px] tabular-nums"
           >
-            <span className="text-emerald-600">+{totals.additions}</span>
-            <span className="text-red-500">−{totals.deletions}</span>
+            <span className="text-emerald-600">{totalsReady ? `+${totals.additions}` : "…"}</span>
+            <span className="text-red-500">{totalsReady ? `−${totals.deletions}` : "…"}</span>
           </span>
           <button
             type="button"

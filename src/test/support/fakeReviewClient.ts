@@ -14,6 +14,7 @@ import type {
   ReviewRequest,
   ReviewUser,
   DiffSnapshot,
+  DiffFile,
   MarkdownDiff,
   ReviewThread,
   ReviewApprovalState,
@@ -853,6 +854,19 @@ export class FakeReviewClient implements ReviewClient {
     _refs?: DiffRefs,
   ) {
     return "@@ -1 +1 @@\n-old\n+new";
+  }
+  async getReviewDiffStatistics(
+    connectionId: string, projectId: string, iid: string, selection: ReviewDiffSelection,
+    _refs: DiffRefs,
+  ): Promise<DiffFile[]> {
+    return (await this.getReviewDiff(connectionId, projectId, iid, selection)).files;
+  }
+  async getReviewCommitDiffStatistics(
+    connectionId: string, projectId: string, sha: string, ignoreWhitespace: boolean,
+  ): Promise<DiffFile[]> {
+    return (await this.getReviewDiff(connectionId, projectId, "", {
+      mode: "commit", commitSha: sha, ignoreWhitespace,
+    })).files;
   }
   async getReviewDiffFileBlob(
     _connectionId: string,

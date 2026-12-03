@@ -76,6 +76,51 @@ function configuredClient() {
 }
 
 describe("ReviewPanel", () => {
+  it("opens before the first patch and preserves an editor when background files and statistics finish", async () => {
+    const client = configuredClient();
+    const create = vi.spyOn(client, "createReviewComment");
+    const snapshot = await client.getReviewDiff();
+    snapshot.statsPending = true;
+    snapshot.files[0].patch = null;
+    snapshot.files[0].additions = snapshot.files[0].deletions = null;
+    snapshot.files.push({ ...snapshot.files[0], oldPath: "src/other.ts", newPath: "src/other.ts" });
+    vi.spyOn(client, "getReviewDiff").mockResolvedValue(snapshot);
+    let firstReady!: (patch: string) => void;
+    let otherReady!: (patch: string) => void;
+    let statsReady!: (files: typeof snapshot.files) => void;
+    const first = new Promise<string>(resolve => { firstReady = resolve; });
+    const other = new Promise<string>(resolve => { otherReady = resolve; });
+    vi.spyOn(client, "getReviewDiffFilePatch").mockImplementation(
+      (_site, _repo, _iid, path) => path === "src/main.ts" ? first : other,
+    );
+    vi.spyOn(client, "getReviewDiffStatistics").mockReturnValue(
+      new Promise(resolve => { statsReady = resolve; }),
+    );
+    const handled = vi.fn();
+    const request = { requestId: "progressive", connectionId: connection.id, pageId: "main",
+      url: `${mergeRequest.webUrl}/diffs` };
+    render(<ReviewPanel routeRequest={request} onRouteHandled={handled}
+      webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0 }} />);
+    const firstFile = await screen.findByRole("region", { name: "Diff for src/main.ts" });
+    expect(firstFile).toBeVisible();
+    expect(handled).toHaveBeenCalledWith({ request, ok: true });
+    expect(within(firstFile).queryByRole("button", { name: "Comment on new line 1" })).toBeNull();
+    await act(async () => { firstReady("@@ -1 +1 @@\n-before\n+first ready"); });
+    await userEvent.click(await within(firstFile).findByRole("button", { name: "Comment on new line 1" }));
+    const input = screen.getByLabelText("Inline comment");
+    await userEvent.type(input, "Keep ");
+    expect(input).toHaveFocus();
+    await act(async () => {
+      otherReady("@@ -1 +1 @@\n-before\n+other ready");
+      statsReady(snapshot.files.map(file => ({ ...file, additions: 1, deletions: 1 })));
+    });
+    expect(screen.getByLabelText("Inline comment")).toBe(input);
+    expect(input).toHaveFocus();
+    await userEvent.type(input, "this");
+    expect(input).toHaveValue("Keep this");
+    expect(create).not.toHaveBeenCalled();
+  });
+
   beforeEach(() => {
     localStorage.clear();
     window.getSelection()?.removeAllRanges();
