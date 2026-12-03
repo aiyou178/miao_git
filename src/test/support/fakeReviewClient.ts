@@ -259,6 +259,13 @@ export class FakeReviewClient implements ReviewClient {
   > = [];
   gitlabWebPanelListeners: Array<(event: ReviewWebPanelEvent) => void> = [];
   webTabShortcutListeners: Array<(number: number) => void> = [];
+  storageReadyListeners: Array<() => void> = [];
+  async onWebsiteStorageReady(listener: () => void) {
+    this.storageReadyListeners.push(listener);
+    return () => {
+      this.storageReadyListeners = this.storageReadyListeners.filter(item => item !== listener);
+    };
+  }
   gitlabWebPanelCalls: Array<
     | {
         operation: "show";

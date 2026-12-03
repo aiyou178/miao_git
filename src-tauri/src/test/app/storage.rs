@@ -44,7 +44,7 @@ fn busy_reader_preserves_data_then_retries_and_reclaims_wal() {
     reader
         .execute_batch("BEGIN; SELECT * FROM ItemTable")
         .unwrap();
-    for _ in 0..80 {
+    for _ in 0..320 {
         writer
             .execute(
                 "UPDATE ItemTable SET value=randomblob(65536) WHERE key='cache'",
@@ -53,11 +53,15 @@ fn busy_reader_preserves_data_then_retries_and_reclaims_wal() {
             .unwrap();
     }
     let before = file_bytes(&sidecar(&path, "-wal"));
-    assert!(before > 4 * 1024 * 1024);
-    let blocked = scan(root.path(), true);
+    assert!(before > CHECKPOINT_BYTES);
+    let blocked = scan(root.path(), false);
     assert!(blocked.complete);
     assert_eq!(blocked.files.len(), 1);
     assert_eq!(blocked.files[0].checkpoint, Checkpoint::Busy);
+    assert_eq!(
+        rotation_candidates(&blocked),
+        HashSet::from([profile.clone()])
+    );
     assert!(file_bytes(&sidecar(&path, "-wal")) >= before);
     let latest: Vec<u8> = writer
         .query_row("SELECT value FROM ItemTable WHERE key='cache'", [], |row| {
@@ -65,7 +69,7 @@ fn busy_reader_preserves_data_then_retries_and_reclaims_wal() {
         })
         .unwrap();
     drop(reader);
-    let retried = scan(root.path(), true);
+    let retried = scan(root.path(), false);
     assert_eq!(retried.files[0].checkpoint, Checkpoint::Truncated);
     assert_eq!(retried.total_wal_bytes, 0);
     assert!(retried.reclaimed_bytes >= before);
@@ -125,6 +129,74 @@ fn detects_aggregate_profile_pressure_not_only_one_database() {
         ..Default::default()
     };
     assert_eq!(paused_profiles(&snapshot), HashSet::from(["one".into()]));
+}
+
+#[test]
+fn rotation_waits_for_requests_and_backs_off_without_losing_other_profiles() {
+    let now = std::time::Instant::now();
+    let mut state = State::default();
+    state.rotation_needed = HashSet::from(["busy-profile".into(), "orphan-profile".into()]);
+    state
+        .webviews
+        .insert("page-one".into(), ("busy-profile".into(), None));
+    state
+        .webviews
+        .insert("page-two".into(), ("busy-profile".into(), None));
+    state
+        .webviews
+        .insert("other".into(), ("other-profile".into(), None));
+    state.operations.insert("busy-profile".into(), 1);
+    assert!(
+        state.begin_rotation(now).is_none(),
+        "never interrupt an in-flight comment"
+    );
+    state.operations.clear();
+    let (profile, labels) = state.begin_rotation(now).unwrap();
+    assert_eq!(profile, "busy-profile");
+    assert_eq!(
+        labels.into_iter().collect::<HashSet<_>>(),
+        HashSet::from(["page-one".into(), "page-two".into()])
+    );
+    assert!(
+        state
+            .begin_rotation(now + Duration::from_secs(60))
+            .is_none(),
+        "no simultaneous cycle"
+    );
+    state.rotating.clear();
+    assert!(state
+        .begin_rotation(now + Duration::from_secs(29))
+        .is_none());
+    assert!(state
+        .begin_rotation(now + Duration::from_secs(30))
+        .is_some());
+    assert!(state.webviews.contains_key("other"));
+}
+
+#[test]
+fn only_busy_website_wals_above_the_soft_budget_need_rotation() {
+    let make = |profile: &str, size, checkpoint| WalFile {
+        profile: profile.into(),
+        database_bytes: 4096,
+        wal_bytes_before: size,
+        wal_bytes: size,
+        checkpoint,
+    };
+    let snapshot = Snapshot {
+        complete: true,
+        files: vec![
+            make("idle", CHECKPOINT_BYTES, Checkpoint::Busy),
+            make("default", PROFILE_WAL_BYTES + 1, Checkpoint::Busy),
+            make("website", CHECKPOINT_BYTES + 1, Checkpoint::Busy),
+            make("unreadable", PROFILE_WAL_BYTES + 1, Checkpoint::Failed),
+            make("healthy", 0, Checkpoint::Truncated),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        rotation_candidates(&snapshot),
+        HashSet::from(["website".into()])
+    );
 }
 
 #[test]

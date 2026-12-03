@@ -1,6 +1,9 @@
 #[cfg(target_os = "macos")]
 #[path = "../../gitlab/macos_panel_host.rs"]
 mod macos_panel_host;
+#[cfg(target_os = "macos")]
+#[path = "../../storage/page_cycle.rs"]
+mod page_cycle;
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -127,6 +130,98 @@ mod macos {
                 javascript(&site, "draft.focus(); draft.value"),
                 "website draft!"
             );
+        }
+        storage_cycle(mtm, &home);
+    }
+
+    fn storage_cycle(mtm: MainThreadMarker, home: &NSView) {
+        use super::page_cycle::{evict_memory_cache, Page};
+        use objc2_foundation::{NSURLRequest, NSURL};
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/fixture", listener.local_addr().unwrap());
+        let guard = include_str!("../../storage/web_storage.js")
+            .replace("__MIAOGIT_STORAGE_PAUSED__", "false");
+        let html = format!("<!doctype html><head><script>{guard}</script></head><body><input><div style='height:2000px'></div></body>");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut request = [0; 4096];
+                if stream.read(&mut request).is_err() {
+                    continue;
+                }
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", html.len(), html);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
+        let mut sites = Vec::new();
+        for _ in 0..2 {
+            let page = unsafe {
+                let config = WKWebViewConfiguration::new(mtm);
+                config.setWebsiteDataStore(&store);
+                WKWebView::initWithFrame_configuration(
+                    WKWebView::alloc(mtm),
+                    NSRect::new(NSPoint::ZERO, NSSize::new(400., 300.)),
+                    &config,
+                )
+            };
+            home.addSubview(&page);
+            unsafe {
+                page.loadRequest(&NSURLRequest::requestWithURL(
+                    &NSURL::URLWithString(&NSString::from_str(&url)).unwrap(),
+                ));
+            }
+            wait_for(|| (!unsafe { page.isLoading() }).then_some(()));
+            sites.push(page);
+        }
+        for (n, site) in sites.iter().enumerate() {
+            assert_eq!(javascript(site, &format!("localStorage.setItem('keep','local'); sessionStorage.setItem('keep','tab-{n}'); document.cookie='login=synthetic'; 'ok'")), "ok");
+            assert_eq!(
+                javascript(
+                    site,
+                    "JSON.stringify(__miaogitStorageBudget.prepareRotation())"
+                )
+                .contains("\"ready\":true"),
+                true
+            );
+        }
+        let captured = sites
+            .iter()
+            .map(|site| Page::capture(site, 0., 100.).unwrap())
+            .collect::<Vec<_>>();
+        for (site, page) in sites.iter().zip(captured.iter()) {
+            page.blank(site);
+            wait_for(|| {
+                (!unsafe { site.isLoading() }
+                    && unsafe { site.URL().unwrap().absoluteString().unwrap().to_string() }
+                        == "about:blank")
+                    .then_some(())
+            });
+        }
+        let done = Rc::new(Cell::new(false));
+        let completion = done.clone();
+        evict_memory_cache(&sites[0], &RcBlock::new(move || completion.set(true)));
+        wait_for(|| done.get().then_some(()));
+        for ((site, page), n) in sites.iter().zip(captured.iter()).zip(0..) {
+            assert_eq!((page.x, page.y), (0., 100.));
+            page.restore(site);
+            wait_for(|| {
+                (!unsafe { site.isLoading() }
+                    && unsafe { site.URL().unwrap().absoluteString().unwrap().to_string() } == url)
+                    .then_some(())
+            });
+            assert_eq!(javascript(site, "localStorage.getItem('keep')"), "local");
+            assert_eq!(
+                javascript(site, "sessionStorage.getItem('keep')"),
+                format!("tab-{n}")
+            );
+            assert!(javascript(site, "document.cookie").contains("login=synthetic"));
         }
     }
 }

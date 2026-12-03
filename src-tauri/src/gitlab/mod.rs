@@ -669,10 +669,19 @@ impl GitLabService {
             .general_autofill_enabled(true)
             .title(format!("Sign in to {}", connection.display_name))
             .inner_size(980.0, 760.0)
-            .on_navigation(move |_| {
-                crate::storage::navigation_allowed(&navigation_app, &navigation_store)
+            .on_navigation(move |url| {
+                (crate::storage::is_rotating(
+                    &navigation_app,
+                    &web_login_window_label(&navigation_store),
+                ) && crate::storage::rotation_navigation(
+                    &web_login_window_label(&navigation_store),
+                    url,
+                )) || crate::storage::navigation_allowed(&navigation_app, &navigation_store)
             })
             .on_page_load(move |_window, payload| {
+                if crate::storage::is_rotating(&document_app, &document_label) {
+                    return;
+                }
                 if payload.event() == PageLoadEvent::Finished {
                     crate::storage::document_loaded(&document_app, &document_label);
                     page_load_service
@@ -711,9 +720,13 @@ impl GitLabService {
             AppError::Runtime("GitLab web panel is unavailable in this runtime".into())
         })?;
         crate::storage::wait_ready(app).await;
-        require_web_storage(app, &store_id)?;
-        let (panel_position, panel_size) = web_panel_layout(app, &bounds)?;
         let label = web_panel_label(id, page_id);
+        // An existing document may contain the input that deferred maintenance.
+        // Keep it accessible so the user can finish, without allowing new pages.
+        if app.get_webview(&label).is_none() || crate::storage::is_rotating(app, &label) {
+            require_web_storage(app, &store_id)?;
+        }
+        let (panel_position, panel_size) = web_panel_layout(app, &bounds)?;
         let sibling_prefix = web_panel_connection_prefix(id);
         for (sibling_label, sibling) in app.webviews() {
             if sibling_label.starts_with(&sibling_prefix) && sibling_label != label {
@@ -790,6 +803,9 @@ impl GitLabService {
                 .initialization_script(gitlab_diff_navigation_script(&connection, &panel_key))
                 .initialization_script(include_str!("webview/find.js"))
                 .on_navigation(move |target| {
+                    if crate::storage::is_rotating(&navigation_app, &navigation_label) {
+                        return crate::storage::rotation_navigation(&navigation_label, target);
+                    }
                     if is_gitlab_detection_report(target) {
                         if github {
                             return false;
@@ -977,6 +993,9 @@ impl GitLabService {
                     NewWindowResponse::Deny
                 })
                 .on_page_load(move |_webview, payload| {
+                    if crate::storage::is_rotating(&page_load_app, &page_load_label) {
+                        return;
+                    }
                     if !valid_web_panel_url_for_app(&page_load_app, payload.url()) {
                         return;
                     }
@@ -1257,6 +1276,9 @@ impl GitLabService {
         let Some(app) = self.app.as_ref() else {
             return Ok(false);
         };
+        if crate::storage::is_rotating(app, &web_panel_label(id, page_id)) {
+            return Ok(false);
+        }
         let Some(webview) = app.get_webview(&web_panel_label(id, page_id)) else {
             return Ok(false);
         };
@@ -5104,7 +5126,6 @@ impl GitLabService {
             )
         })?;
         let store_id = self.db.gitlab_web_session_store_id(&connection.id)?;
-        require_web_storage(app, &store_id)?;
         let login_label = web_login_window_label(&store_id);
         if app.get_webview(&login_label).is_some()
             || self
@@ -5115,6 +5136,7 @@ impl GitLabService {
         {
             return Ok(false);
         }
+        require_web_storage(app, &store_id)?;
         let page_load_service = self.clone();
         let page_load_store_id = store_id.clone();
         let navigation_app = app.clone();
@@ -5134,10 +5156,19 @@ impl GitLabService {
         .skip_taskbar(true)
         .visible(false)
         .focused(false)
-        .on_navigation(move |_| {
-            crate::storage::navigation_allowed(&navigation_app, &navigation_store)
+        .on_navigation(move |url| {
+            (crate::storage::is_rotating(
+                &navigation_app,
+                &web_login_window_label(&navigation_store),
+            ) && crate::storage::rotation_navigation(
+                &web_login_window_label(&navigation_store),
+                url,
+            )) || crate::storage::navigation_allowed(&navigation_app, &navigation_store)
         })
         .on_page_load(move |_window, payload| {
+            if crate::storage::is_rotating(&document_app, &document_label) {
+                return;
+            }
             if payload.event() == PageLoadEvent::Finished {
                 crate::storage::document_loaded(&document_app, &document_label);
                 page_load_service.record_web_session_page_load(&page_load_store_id, payload.url());
@@ -6977,7 +7008,7 @@ fn require_web_storage(app: &AppHandle, store: &str) -> AppResult<()> {
         Ok(())
     } else {
         Err(AppError::Runtime(
-            "Website storage is at its write limit; quit and reopen MiaoGit to finish storage maintenance".into(),
+            "Website storage maintenance is in progress; retry shortly".into(),
         ))
     }
 }

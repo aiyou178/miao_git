@@ -1,7 +1,7 @@
 (() => {
   // This script runs in website documents, never handles credentials or IPC,
   // and preserves synchronous Storage writes (including named properties).
-  if (window.__miaogitStorageBudget) return;
+  if (window.__miaogitStorageBudget || location.href === 'about:blank') return;
   const CACHE = 'gl-snowplow-pseudonymized-urls';
   const CACHE_BYTES = 64 * 1024;
   const ITEM_BYTES = 4 * 1024 * 1024;
@@ -155,7 +155,83 @@
       window.frames[i].postMessage({ type: '__miaogit_storage_pause', paused }, '*');
     }
   };
-  Object.defineProperty(window, '__miaogitStorageBudget', { value: { pause } });
+  let rotating = false;
+  let pendingWrites = 0;
+  const edited = new Set();
+  let untrackedEdits = false;
+  const editable = element => element instanceof Element
+    && element.matches('input, textarea, select, [contenteditable="true"]');
+  const markEdited = event => {
+    if (!editable(event.target)) return;
+    if (edited.size >= 512) untrackedEdits = true;
+    else edited.add(event.target);
+  };
+  document.addEventListener('input', markEdited, true);
+  document.addEventListener('change', markEdited, true);
+  const unsaved = element => {
+    if (!element.isConnected) { edited.delete(element); return false; }
+    if (element instanceof HTMLInputElement && element.type === 'file') return Boolean(element.files?.length);
+    if (element instanceof HTMLSelectElement) return [...element.options].some(o => o.selected !== o.defaultSelected);
+    if (element instanceof HTMLInputElement && ['checkbox', 'radio'].includes(element.type)) return element.checked !== element.defaultChecked;
+    if ('value' in element) return element.value !== '' && element.value !== element.defaultValue;
+    return Boolean(element.textContent?.trim());
+  };
+  const writeRequest = method => !['GET', 'HEAD', 'OPTIONS'].includes(String(method ?? 'GET').toUpperCase());
+  if (typeof window.fetch === 'function') {
+    const fetch = window.fetch;
+    window.fetch = function (input, options) {
+      const write = writeRequest(options?.method ?? input?.method);
+      if (rotating && write) return Promise.reject(new TypeError('Website storage maintenance'));
+      if (write) pendingWrites++;
+      try {
+        const result = Reflect.apply(fetch, this, arguments);
+        return write ? Promise.resolve(result).finally(() => pendingWrites--) : result;
+      } catch (error) {
+        if (write) pendingWrites--;
+        throw error;
+      }
+    };
+  }
+  if (typeof window.XMLHttpRequest === 'function') {
+    const requests = new WeakMap();
+    const prototype = XMLHttpRequest.prototype, open = prototype.open, send = prototype.send;
+    prototype.open = function (method) { requests.set(this, writeRequest(method)); return Reflect.apply(open, this, arguments); };
+    prototype.send = function () {
+      const write = requests.get(this);
+      if (rotating && write) throw new TypeError('Website storage maintenance');
+      if (write) {
+        pendingWrites++;
+        let finished = false;
+        const done = () => { if (!finished) { finished = true; pendingWrites--; } };
+        this.addEventListener('loadend', done, { once: true });
+        try { return Reflect.apply(send, this, arguments); }
+        catch (error) { done(); throw error; }
+      }
+      return Reflect.apply(send, this, arguments);
+    };
+  }
+  const cancelRotation = () => {
+    rotating = false;
+    for (let i = 0; i < frames.length; i++) {
+      try { frames[i].__miaogitStorageBudget?.cancelRotation(); } catch {}
+    }
+  };
+  const prepareRotation = () => {
+    const ready = document.readyState === 'complete' && !pendingWrites && !untrackedEdits && frames.length <= 32
+      && !(document.hasFocus() && editable(document.activeElement))
+      && ![...edited].some(unsaved);
+    if (!ready) return { ready: false };
+    for (let i = 0; i < frames.length; i++) {
+      try {
+        if (!frames[i].__miaogitStorageBudget?.prepareRotation().ready) {
+          cancelRotation(); return { ready: false };
+        }
+      } catch { cancelRotation(); return { ready: false }; }
+    }
+    rotating = true;
+    return { ready: true, x: scrollX, y: scrollY };
+  };
+  Object.defineProperty(window, '__miaogitStorageBudget', { value: { pause, prepareRotation, cancelRotation } });
   window.addEventListener('message', event => {
     if (event.source === window.parent && window !== window.top
       && event.data?.type === '__miaogit_storage_pause' && typeof event.data.paused === 'boolean') pause(event.data.paused);

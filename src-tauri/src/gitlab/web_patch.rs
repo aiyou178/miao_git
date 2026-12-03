@@ -80,6 +80,9 @@ async fn read_snapshot(
     expected: &str,
     refresh: Option<&Captured>,
 ) -> Option<Review> {
+    let _operation =
+        crate::storage::website_operation(service.app.as_ref()?, &web_panel_label(id, page))
+            .ok()?;
     let target = Url::parse(expected).ok()?;
     if website::github_diff(&target) != Some(false)
         || !website::supported_selection(&target, true, false)
@@ -336,6 +339,8 @@ pub async fn resource(
     request: &Resource,
 ) -> Result<Value, String> {
     let label = web_panel_label(id, page);
+    let app = service.app.as_ref().ok_or("Website tab closed")?;
+    let _operation = crate::storage::website_operation(app, &label).map_err(|e| e.to_string())?;
     let entry = SNAPSHOTS
         .lock()
         .iter()

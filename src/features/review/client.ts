@@ -918,4 +918,6 @@ export const reviewClient = {
     listen<ReviewWebPanelEvent>("gitlab://web-panel-event", (event) =>
       listener(event.payload),
     ),
+  onWebsiteStorageReady: async (listener: () => void): Promise<Unlisten> =>
+    listen("miaogit://storage-ready", listener),
 };

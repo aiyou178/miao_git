@@ -19,6 +19,11 @@ use tauri::{AppHandle, Manager};
 
 use crate::{commands::AppState, db::Database};
 
+#[cfg(target_os = "macos")]
+mod page_cycle;
+#[cfg(target_os = "macos")]
+mod rotation;
+
 const CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 const PROFILE_WAL_BYTES: u64 = 64 * 1024 * 1024;
 const TOTAL_WAL_BYTES: u64 = 256 * 1024 * 1024;
@@ -65,6 +70,39 @@ struct State {
     all_paused: bool,
     // label -> (physical profile identifier, last applied pause state)
     webviews: HashMap<String, (String, Option<bool>)>,
+    rotation_needed: HashSet<String>,
+    rotating: HashSet<String>,
+    retry_after: HashMap<String, std::time::Instant>,
+    operations: HashMap<String, usize>,
+    recovered_pending: bool,
+}
+
+impl State {
+    fn begin_rotation(&mut self, now: std::time::Instant) -> Option<(String, Vec<String>)> {
+        let profile = self
+            .rotation_needed
+            .iter()
+            .find(|profile| {
+                self.operations.get(*profile).copied().unwrap_or(0) == 0
+                    && !self.rotating.contains(*profile)
+                    && self
+                        .retry_after
+                        .get(*profile)
+                        .is_none_or(|after| now >= *after)
+                    && self.webviews.values().any(|(owner, _)| owner == *profile)
+            })?
+            .clone();
+        let labels = self
+            .webviews
+            .iter()
+            .filter(|(_, (owner, _))| owner == &profile)
+            .map(|(label, _)| label.clone())
+            .collect();
+        self.rotating.insert(profile.clone());
+        self.retry_after
+            .insert(profile.clone(), now + Duration::from_secs(30));
+        Some((profile, labels))
+    }
 }
 
 pub(crate) struct StorageBudget {
@@ -113,6 +151,8 @@ pub(crate) fn start(app: &AppHandle, data: &Path, db: Database) {
             let _ =
                 tauri::async_runtime::spawn_blocking(move || next.maintain(&next_db, false)).await;
             budget.apply(&handle);
+            #[cfg(target_os = "macos")]
+            budget.rotate_if_needed(&handle, &db).await;
         }
     });
 }
@@ -137,6 +177,66 @@ pub(crate) fn navigation_allowed(app: &AppHandle, store: &str) -> bool {
 pub(crate) fn is_stopping(app: &AppHandle) -> bool {
     app.try_state::<Arc<StorageBudget>>()
         .is_some_and(|budget| budget.stopping.load(Ordering::Acquire))
+}
+
+pub(crate) fn is_rotating(app: &AppHandle, label: &str) -> bool {
+    app.try_state::<Arc<StorageBudget>>().is_some_and(|budget| {
+        let state = budget.state.lock();
+        state
+            .webviews
+            .get(label)
+            .is_some_and(|(profile, _)| state.rotating.contains(profile))
+    })
+}
+
+pub(crate) fn rotation_navigation(label: &str, url: &url::Url) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        rotation::navigation(label, url)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (label, url);
+        false
+    }
+}
+
+/// A website request, especially a comment, must finish before its document is cycled.
+pub(crate) struct WebsiteOperation(Option<(Arc<StorageBudget>, String)>);
+
+impl Drop for WebsiteOperation {
+    fn drop(&mut self) {
+        if let Some((budget, profile)) = self.0.take() {
+            let mut state = budget.state.lock();
+            if let Some(count) = state.operations.get_mut(&profile) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.operations.remove(&profile);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn website_operation(
+    app: &AppHandle,
+    label: &str,
+) -> crate::error::AppResult<WebsiteOperation> {
+    let Some(budget) = app.try_state::<Arc<StorageBudget>>() else {
+        return Ok(WebsiteOperation(None));
+    };
+    let mut state = budget.state.lock();
+    let Some((profile, _)) = state.webviews.get(label) else {
+        return Ok(WebsiteOperation(None));
+    };
+    let profile = profile.clone();
+    if state.rotating.contains(&profile) {
+        return Err(crate::error::AppError::Runtime(
+            "Website storage maintenance is in progress; retry shortly".into(),
+        ));
+    }
+    *state.operations.entry(profile.clone()).or_default() += 1;
+    Ok(WebsiteOperation(Some((budget.inner().clone(), profile))))
 }
 
 pub(crate) fn shutdown_phase(app: &AppHandle, phase: &'static str) {
@@ -225,7 +325,7 @@ impl StorageBudget {
 
     fn paused(&self, profile: &str) -> bool {
         let state = self.state.lock();
-        state.all_paused || state.paused.contains(profile)
+        state.all_paused || state.paused.contains(profile) || state.rotating.contains(profile)
     }
 
     fn maintain(&self, db: &Database, all: bool) -> bool {
@@ -249,8 +349,12 @@ impl StorageBudget {
         snapshot.paused_profiles.sort();
         {
             let mut state = self.state.lock();
-            state.all_paused = !snapshot.complete || snapshot.total_wal_bytes > TOTAL_WAL_BYTES;
+            let all_paused = !snapshot.complete || snapshot.total_wal_bytes > TOTAL_WAL_BYTES;
+            state.recovered_pending |= (state.all_paused && !all_paused)
+                || state.paused.iter().any(|profile| !paused.contains(profile));
+            state.all_paused = all_paused;
             state.paused = paused;
+            state.rotation_needed = rotation_candidates(&snapshot);
         }
         // Replace one small diagnostic file; do not append a growing log or
         // include URLs, cookie values, LocalStorage contents or credentials.
@@ -267,9 +371,10 @@ impl StorageBudget {
         let mut state = self.state.lock();
         let all_paused = state.all_paused;
         let paused = state.paused.clone();
+        let rotating = state.rotating.clone();
         state.webviews.retain(|label, _| views.contains_key(label));
         for (label, (profile, applied)) in &mut state.webviews {
-            let blocked = all_paused || paused.contains(profile);
+            let blocked = all_paused || paused.contains(profile) || rotating.contains(profile);
             if *applied != Some(blocked) {
                 if let Some(view) = views.get(label) {
                     let script = format!("window.__miaogitStorageBudget?.pause({blocked});");
@@ -283,7 +388,92 @@ impl StorageBudget {
             let blocked = all_paused || paused.contains("default");
             let _ = main.eval(format!("globalThis.__miaogitStorageReadOnly = {blocked};"));
         }
+        let notify = state.recovered_pending && state.rotating.is_empty();
+        if notify {
+            state.recovered_pending = false;
+        }
+        drop(state);
+        if notify {
+            use tauri::Emitter;
+            let _ = app.emit_to("main", "miaogit://storage-ready", ());
+        }
     }
+
+    #[cfg(target_os = "macos")]
+    async fn rotate_if_needed(self: &Arc<Self>, app: &AppHandle, db: &Database) {
+        let plan = {
+            let mut state = self.state.lock();
+            if self.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            state.begin_rotation(std::time::Instant::now())
+        };
+        let Some((profile, labels)) = plan else {
+            return;
+        };
+        self.apply(app);
+        let guard = RotationGuard {
+            budget: self.clone(),
+            app: app.clone(),
+            profile: profile.clone(),
+            labels: labels.clone(),
+        };
+        let outcome = rotation::run(app, &labels, self.clone(), db.clone()).await;
+        let retry = self.clone();
+        let retry_db = db.clone();
+        let _ =
+            tauri::async_runtime::spawn_blocking(move || retry.maintain(&retry_db, false)).await;
+        let recovered = !self.paused_without_rotation(&profile);
+        let _ = write_report(
+            &self.report.with_file_name("storage-rotation.json"),
+            &serde_json::json!({
+                "at": chrono::Utc::now().timestamp(), "profile": profile,
+                "outcome": outcome, "recovered": recovered,
+            }),
+        );
+        drop(guard);
+        if recovered || outcome == "deferred" {
+            self.state.lock().recovered_pending = true;
+        }
+        // Checkpoint-only recoveries use the same notification, including a
+        // blocked startup before any website WebView could be registered.
+        self.apply(app);
+    }
+
+    fn paused_without_rotation(&self, profile: &str) -> bool {
+        let state = self.state.lock();
+        state.all_paused || state.paused.contains(profile)
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct RotationGuard {
+    budget: Arc<StorageBudget>,
+    app: AppHandle,
+    profile: String,
+    labels: Vec<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for RotationGuard {
+    fn drop(&mut self) {
+        // Also restore if shutdown/cancellation interrupts an asynchronous step.
+        rotation::restore(&self.app, &self.labels);
+        self.budget.state.lock().rotating.remove(&self.profile);
+    }
+}
+
+fn rotation_candidates(snapshot: &Snapshot) -> HashSet<String> {
+    snapshot
+        .files
+        .iter()
+        .filter(|file| {
+            file.profile != "default"
+                && file.wal_bytes > CHECKPOINT_BYTES
+                && matches!(file.checkpoint, Checkpoint::Busy)
+        })
+        .map(|file| file.profile.clone())
+        .collect()
 }
 
 pub(crate) fn final_exit(app: &AppHandle) {
@@ -537,8 +727,7 @@ pub(crate) fn exit_requested(app: &AppHandle, api: tauri::ExitRequestApi, code: 
         let outcome = bounded_shutdown(
             async move {
                 let state = work_app.state::<Arc<AppState>>().inner().clone();
-                // Closing WebKit readers is normal application shutdown, after session
-                // cookies have been persisted. Never rotate a live tab to reclaim WAL.
+                // Persist sessions before closing readers during application shutdown.
                 state.gitlab.prepare_storage_shutdown().await;
                 work_budget.shutdown_record("checkpointing", None);
                 for _ in 0..20 {
