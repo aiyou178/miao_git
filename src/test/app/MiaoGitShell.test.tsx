@@ -187,6 +187,25 @@ describe("MiaoGit shell", () => {
     }
   });
 
+  it("automatically retries a website blocked by storage maintenance", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const show = vi.spyOn(client, "showReviewWebPanel").mockRejectedValueOnce(new Error("Website storage maintenance is in progress; retry shortly"));
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    storedPages();
+    try {
+      render(<MiaoGitShell />);
+      await screen.findByText(/Website storage maintenance is in progress/);
+      act(() => client.storageReadyListeners.forEach(notify => notify()));
+      await waitFor(() => expect(show).toHaveBeenCalledTimes(2));
+      expect(screen.queryByText(/Website storage maintenance is in progress/)).not.toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
+    } finally {
+      rect.mockRestore();
+      localStorage.removeItem("miaogit.web-pages");
+    }
+  });
+
   it("retains the native diff and its draft while switching website tabs with the panel open or collapsed", async () => {
     const client = new FakeReviewClient();
     client.gitlabConnections = [connection];
@@ -201,6 +220,10 @@ describe("MiaoGit shell", () => {
       act(() => client.gitlabLocalDiffListeners.forEach(report => report({ requestId: "native-main", connectionId: "site", pageId: "main", url: connection.baseUrl + "/team/repo/-/merge_requests/4/diffs" })));
       const editor = await screen.findByRole("textbox", { name: "Native draft" });
       await userEvent.type(editor, "Preserve my review");
+      act(() => client.storageReadyListeners.forEach(notify => notify()));
+      expect(screen.getByRole("textbox", { name: "Native draft" })).toBe(editor);
+      expect(editor).toHaveValue("Preserve my review");
+      expect(editor).toHaveFocus();
       await waitFor(() => expect(hide).toHaveBeenCalledWith("site", "main"));
       expect(screen.getByRole("complementary", { name: "Website tabs" })).toBeVisible();
       fireEvent.keyDown(editor, { key: "2", metaKey: true });

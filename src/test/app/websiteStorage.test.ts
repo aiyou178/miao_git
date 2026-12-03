@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 
 // Keep JSDOM's real Storage implementation, separate from the shell test mock.
 type TestPage = { window: Window & typeof globalThis };
@@ -18,6 +18,7 @@ function page(before?: (window: Window) => void) {
   let time = Date.now();
   Object.defineProperty(window.performance, "now", { value: () => time });
   window.Date.now = () => time;
+  Object.defineProperty(window.document, "readyState", { configurable: true, value: "complete" });
   before?.(window as unknown as Window);
   const original = window.Storage.prototype.setItem;
   let writes = 0;
@@ -27,6 +28,8 @@ function page(before?: (window: Window) => void) {
     window, storage: window.localStorage, writes: () => writes,
     advance: (ms: number) => { time += ms; },
     pause: (value: boolean) => window.eval(`window.__miaogitStorageBudget.pause(${value})`),
+    prepare: (): { ready: boolean } => window.eval("window.__miaogitStorageBudget.prepareRotation()"),
+    cancel: () => window.eval("window.__miaogitStorageBudget.cancelRotation()"),
   };
 }
 function entry(url: string, timestamp: number) {
@@ -129,4 +132,59 @@ it("preserves storage-event identity and construction for local and session stor
   const legacy = new test.window.StorageEvent("unused");
   legacy.initStorageEvent("storage", false, false, "draft", "", "value", test.window.location.href, test.storage);
   expect(legacy.storageArea).toBe(test.storage);
+});
+
+it("defers maintenance for edited fields and allows it when the draft is cleared", () => {
+  const test = page();
+  test.window.document.body.innerHTML = '<textarea></textarea><input type="checkbox"><div contenteditable="true"></div>';
+  const [text, check, rich] = Array.from(test.window.document.body.children);
+  for (const element of [text, check, rich]) {
+    if (element instanceof test.window.HTMLTextAreaElement) element.value = "keep my comment";
+    else if (element instanceof test.window.HTMLInputElement) element.checked = true;
+    else element.textContent = "rich draft";
+    element.dispatchEvent(new test.window.Event("input", { bubbles: true }));
+    expect(test.prepare().ready).toBe(false);
+    if (element instanceof test.window.HTMLTextAreaElement) element.value = "";
+    else if (element instanceof test.window.HTMLInputElement) element.checked = false;
+    else element.textContent = "";
+    expect(test.prepare().ready).toBe(true);
+    test.cancel();
+  }
+  text.remove();
+  expect(test.prepare().ready).toBe(true);
+});
+
+it("lets in-flight website writes finish and never retries or submits one during rotation", async () => {
+  let finish!: (value: Response) => void;
+  const request = vi.fn(() => new Promise<Response>(resolve => { finish = resolve; }));
+  const test = page(window => { (window as Window & typeof globalThis).fetch = request; });
+  const pending = test.window.fetch("/save", { method: "POST", body: "comment" });
+  expect(test.prepare().ready).toBe(false);
+  finish(new Response("saved"));
+  await pending;
+  expect(test.prepare().ready).toBe(true);
+  await expect(test.window.fetch("/save", { method: "POST", body: "another comment" })).rejects.toThrow(/maintenance/);
+  expect(request).toHaveBeenCalledOnce();
+  test.cancel();
+  const next = test.window.fetch("/save", { method: "POST" });
+  finish(new Response("saved"));
+  await next;
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it("waits for XHR completion and preserves cookies and persistent state while deferring", () => {
+  const test = page(window => {
+    window.localStorage.setItem("draft", "unchanged");
+    window.document.cookie = "session=synthetic";
+    vi.spyOn((window as Window & typeof globalThis).XMLHttpRequest.prototype, "send").mockImplementation(() => {});
+  });
+  const xhr = new test.window.XMLHttpRequest();
+  xhr.open("POST", "/save");
+  xhr.send();
+  expect(test.prepare().ready).toBe(false);
+  xhr.dispatchEvent(new test.window.Event("loadend"));
+  expect(test.prepare().ready).toBe(true);
+  expect(test.storage.getItem("draft")).toBe("unchanged");
+  expect(test.window.document.cookie).toContain("session=synthetic");
+  test.cancel();
 });

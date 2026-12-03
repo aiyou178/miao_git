@@ -356,6 +356,14 @@ export function ReviewPanel({
   );
   const [busy, setBusy] = useState<string | null>("startup");
   const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let disposed = false;
+    let off: (() => void) | undefined;
+    void reviewClient.onWebsiteStorageReady(() => {
+      if (!disposed) setError(previous => previous?.includes("Website storage") ? null : previous);
+    }).then(unlisten => { if (disposed) unlisten(); else off = unlisten; });
+    return () => { disposed = true; off?.(); };
+  }, []);
   const [loginRequiredConnectionId, setLoginRequiredConnectionId] = useState<
     string | null
   >(null);

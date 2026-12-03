@@ -215,6 +215,14 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
       }
     };
     void Promise.all([
+      listen(reviewClient.onWebsiteStorageReady(() => {
+        if (stopped) return;
+        setError(previous => previous.includes("Website storage") ? "" : previous);
+        if (current.current.active && !current.current.route && !current.current.patch) {
+          const selected = current.current.page;
+          setNavigation(values => ({ ...values, [selected]: (values[selected] ?? 0) + 1 }));
+        }
+      })),
       listen(reviewClient.onReviewWebPanelEvent(panelEvent)),
       listen(reviewClient.onReviewLocalDiffRequest(async request => {
         const applies = () => relevant(request.browserConnectionId ?? request.connectionId, request.pageId);
@@ -269,9 +277,9 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
         shown = true;
         const command = pending.current.get(page);
         if (command) {
-          pending.current.delete(page);
-          if (command.back && await reviewClient.reviewWebPanelHistory(ownerId, page, true)) return;
-          await reviewClient.navigateReviewWebPanel(ownerId, page, command.url, command.bypass);
+          const wentBack = command.back && await reviewClient.reviewWebPanelHistory(ownerId, page, true);
+          if (!wentBack) await reviewClient.navigateReviewWebPanel(ownerId, page, command.url, command.bypass);
+          if (pending.current.get(page) === command) pending.current.delete(page);
         }
       }).catch(reason => { if (!stopped) report(reason); });
     };
