@@ -6364,7 +6364,7 @@ export function Changes({
     if (!root || !anchor || anchor.scope !== viewedScopeKey) return;
     const element = anchor.element.isConnected ? anchor.element : anchor.fallback;
     const header = element?.isConnected ? element.querySelector<HTMLElement>("header") : null;
-    if (header) root.scrollTop += header.getBoundingClientRect().top -
+    if (header && element) root.scrollTop += element.getBoundingClientRect().top + element.clientTop -
       root.getBoundingClientRect().top - anchor.offset;
   });
   const viewedPaths = useMemo(
