@@ -1,9 +1,10 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { useRef, useState } from 'react';
 
 import { ReviewSplitDiff, parseUnifiedDiff } from "../../features/review/ReviewSplitDiff";
+import { UnifiedDiff } from "../../features/review/ReviewPanel";
 import { ReviewCommentTextarea } from "../../features/review/ReviewCommentTextarea";
 
 function DraftEditor() {
@@ -36,6 +37,66 @@ describe("ReviewSplitDiff", () => {
     expect(matches[0]).not.toHaveClass("is-current");
     expect(matches[1]).toHaveClass("is-current");
     expect(matches[1]).toHaveAttribute("data-diff-find-current", "true");
+  });
+
+  it("observes unified diff content as one block rather than observing every source line", () => {
+    const targets: Element[] = [];
+    const OriginalObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      observe(target: Element) { targets.push(target); }
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    try {
+      const patch = '@@ -1,300 +1,300 @@\n' + Array.from({ length: 300 }, (_, index) => ` line ${index + 1}`).join('\n');
+      render(<UnifiedDiff patch={patch} findQuery="line 200" findMatch={{
+        id: "unified:200", fileKey: "large.txt", oldPath: "large.txt", newPath: "large.txt",
+        side: "new", row: 200, line: 200, start: 0, length: 8,
+      }} />);
+      expect(new Set(targets).size).toBe(2);
+      expect(targets.some(target => target.hasAttribute("data-diff-line"))).toBe(false);
+    } finally { globalThis.ResizeObserver = OriginalObserver; }
+  });
+
+  it("keeps the requested search occurrence visible as preceding files grow until the reader scrolls", async () => {
+    const observers: Array<{ update: () => void; targets: Element[] }> = [];
+    const OriginalObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      record: { update: () => void; targets: Element[] };
+      constructor(update: () => void) { this.record = { update, targets: [] }; observers.push(this.record); }
+      observe(target: Element) { this.record.targets.push(target); }
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    try {
+      const patch = '@@ -1,2000 +1,2000 @@\n' + Array.from({ length: 2000 }, (_, index) => ` line ${index + 1}`).join('\n');
+      function SharedScroll() {
+        const root = useRef<HTMLDivElement>(null);
+        return <div ref={root} data-diff-scroll-root data-testid="shared-scroll"><section data-testid="preceding-file" /><section>
+          <ReviewSplitDiff path="large.txt" patch={patch} scrollRoot={root} findQuery="line 1000"
+            findMatch={{ id: "large:new:1000", fileKey: "large", oldPath: "large.txt", newPath: "large.txt", side: "new", row: 1000, line: 1000, start: 0, length: 9 }} />
+        </section></div>;
+      }
+      render(<SharedScroll />);
+      const root = screen.getByTestId("shared-scroll");
+      const viewport = screen.getByTestId("gitlab-split-diff-viewport");
+      let precedingHeight = 1000;
+      Object.defineProperty(root, "clientHeight", { configurable: true, value: 480 });
+      root.getBoundingClientRect = () => new DOMRect(0, 0, 980, 480);
+      viewport.getBoundingClientRect = () => new DOMRect(0, precedingHeight - root.scrollTop, 980, 48000);
+      await waitFor(() => expect(root.scrollTop).toBe(24784));
+      fireEvent.scroll(root);
+      expect(document.querySelector("[data-diff-find-current='true']")).toHaveTextContent("line 1000");
+      const preceding = screen.getByTestId("preceding-file");
+      precedingHeight = 3000;
+      act(() => observers.filter(value => value.targets.includes(preceding)).forEach(value => value.update()));
+      await waitFor(() => expect(root.scrollTop).toBe(26784));
+      fireEvent.wheel(root);
+      precedingHeight = 6000;
+      act(() => observers.filter(value => value.targets.includes(preceding)).forEach(value => value.update()));
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(root.scrollTop).toBe(26784);
+    } finally { globalThis.ResizeObserver = OriginalObserver; }
   });
 
   it('keeps offscreen shared diffs dormant until they approach the viewport', () => {
@@ -173,10 +234,11 @@ describe("ReviewSplitDiff", () => {
     );
 
     const code = document.querySelector(
-      '[data-diff-side="new"][title="new copy value"]',
+      '[data-diff-side="new"][data-diff-line="1"]',
     );
     expect(code).toBeInstanceOf(HTMLSpanElement);
     expect(code).toHaveClass("gitlab-diff-code");
+    expect(code).not.toHaveAttribute("title");
     await userEvent.click(code!);
     expect(selectLine).not.toHaveBeenCalled();
 

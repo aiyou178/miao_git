@@ -26,10 +26,10 @@ export function MiaoGitShell() {
   useEffect(() => { void refresh().catch(reason => setError(String(reason))); }, [refresh]);
   const owner = connections.find(c => c.id === ownerId) ?? connections[0];
   useEffect(() => { if (owner) writePreference(ownerKey, owner.id); }, [owner?.id]);
-  const openWebsite = useCallback((id: string, url: string) => {
+  const openWebsite = useCallback((id: string, url: string, newTab = false) => {
     setOwnerId(id);
     setMode("website");
-    setTarget({ id: crypto.randomUUID(), owner: id, url });
+    setTarget({ id: crypto.randomUUID(), owner: id, url, newTab });
   }, []);
   const consumeTarget = useCallback((id: string) => setTarget(pending => pending?.id === id ? null : pending), []);
   const updateCatalog = useCallback((values: Connection[]) => setConnections(values), []);

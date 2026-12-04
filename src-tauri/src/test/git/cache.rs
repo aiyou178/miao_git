@@ -133,7 +133,7 @@ async fn local_catalog_and_pinned_file_reads_do_not_require_a_live_login() {
 }
 
 #[tokio::test]
-async fn revalidates_remote_refs_but_reads_files_from_the_displayed_snapshot() {
+async fn revalidates_remote_refs_concurrently_but_reads_files_from_the_displayed_snapshot() {
     let (service, _directory, mut connection, source, initial_refs) = fixture();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -150,42 +150,48 @@ async fn revalidates_remote_refs_but_reads_files_from_the_displayed_snapshot() {
     let remote = state.clone();
     let server = tokio::spawn(async move {
         loop {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.windows(4).any(|chunk| chunk == b"\r\n\r\n") {
-                let mut bytes = [0_u8; 4096];
-                let count = stream.read(&mut bytes).await.unwrap();
-                if count == 0 {
-                    break;
+            let (first, _) = listener.accept().await.unwrap();
+            let (second, _) = timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("MR and latest version requests must arrive before either response")
+                .unwrap();
+            for mut stream in [first, second] {
+                let mut request = Vec::new();
+                while !request.windows(4).any(|chunk| chunk == b"\r\n\r\n") {
+                    let mut bytes = [0_u8; 4096];
+                    let count = stream.read(&mut bytes).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&bytes[..count]);
                 }
-                request.extend_from_slice(&bytes[..count]);
-            }
-            let request = String::from_utf8(request).unwrap();
-            assert!(request.to_lowercase().contains("private-token: test-token"));
-            let path = request.split_whitespace().nth(1).unwrap();
-            let (status, body) = {
-                let mut state = remote.lock();
-                state.paths.push(path.to_owned());
-                let refs = &state.refs;
-                if state.denied {
-                    ("403 Forbidden", json!({"message":"denied"}).to_string())
-                } else if path.ends_with("/versions?per_page=1") {
-                    ("200 OK", json!([{
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.to_lowercase().contains("private-token: test-token"));
+                let path = request.split_whitespace().nth(1).unwrap();
+                let (status, body) = {
+                    let mut state = remote.lock();
+                    state.paths.push(path.to_owned());
+                    let refs = &state.refs;
+                    if state.denied {
+                        ("403 Forbidden", json!({"message":"denied"}).to_string())
+                    } else if path.ends_with("/versions?per_page=1") {
+                        ("200 OK", json!([{
                         "id":1, "base_commit_sha":refs.base_sha, "start_commit_sha":refs.start_sha,
                         "head_commit_sha":if state.inconsistent { "f".repeat(40) } else { refs.head_sha.clone() },
                     }]).to_string())
-                } else {
-                    assert_eq!(path, "/api/v4/projects/42/merge_requests/7");
-                    ("200 OK", json!({
+                    } else {
+                        assert_eq!(path, "/api/v4/projects/42/merge_requests/7");
+                        ("200 OK", json!({
                         "id":7,"iid":7,"target_project_id":42,"title":"Cache MR","state":"opened",
                         "source_branch":"feature","target_branch":"main","author":{},
                         "web_url":"http://example.test/mr/7","created_at":"2026-11-14T00:00:00Z",
                         "updated_at":"2026-11-14T00:00:00Z",
                         "diff_refs":{"base_sha":refs.base_sha,"start_sha":refs.start_sha,"head_sha":refs.head_sha},
                     }).to_string())
-                }
-            };
-            stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                    }
+                };
+                stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
         }
     });
     let first = service.diff(&connection.id, 42, 7, None).await.unwrap();
@@ -453,5 +459,81 @@ async fn persists_diff_results_and_separates_context_whitespace_origin_and_proje
     assert!(
         !repository.exists(),
         "changing the origin must discard its repository cache"
+    );
+}
+
+#[tokio::test]
+async fn version_selection_reuses_summaries_without_fetching_full_diffs_or_expanded_mr_details() {
+    let (service, _directory, mut connection, _source, refs) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    connection.base_url = format!("http://{}", listener.local_addr().unwrap());
+    connection.api_base_url = format!("{}/api/v4/", connection.base_url);
+    service.db.gitlab_connection_upsert(&connection).unwrap();
+    let current = refs.clone();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.windows(4).any(|chunk| chunk == b"\r\n\r\n") {
+            let mut bytes = [0_u8; 4096];
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert!(count > 0);
+            request.extend_from_slice(&bytes[..count]);
+        }
+        let request = String::from_utf8(request).unwrap();
+        assert_eq!(
+            request.split_whitespace().nth(1).unwrap(),
+            "/api/v4/projects/42/merge_requests/7/versions?per_page=100&page=1"
+        );
+        let body = json!([
+            {"id":2,"base_commit_sha":current.base_sha,"start_commit_sha":current.start_sha,"head_commit_sha":current.head_sha},
+            {"id":1,"base_commit_sha":current.base_sha,"start_commit_sha":current.start_sha,"head_commit_sha":"c".repeat(40)}
+        ]).to_string();
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    });
+    let mr = serde_json::from_value::<RemoteMergeRequest>(json!({
+        "id":7,"iid":7,"target_project_id":42,"title":"MR","state":"opened",
+        "source_branch":"feature","target_branch":"main","author":{},
+        "web_url":"http://example.test/mr/7","created_at":"2026-11-14T00:00:00Z","updated_at":"2026-11-14T00:00:00Z",
+        "diff_refs":{"base_sha":refs.base_sha,"start_sha":refs.start_sha,"head_sha":refs.head_sha},
+    })).unwrap().into_dto(&connection.id, &[]);
+    let selection = Some(ReviewDiffSelection {
+        mode: "version".into(),
+        version_id: Some("1".into()),
+        ..Default::default()
+    });
+    // The selector and cold historical route share a single summary request.
+    // Neither downloads /versions/:id patches or expanded MR details.
+    let (versions, selected) = tokio::join!(
+        service.diff_versions(&connection.id, 42, 7),
+        service.resolve_diff_selection(&connection, &mr, refs.clone(), 42, 7, selection.clone()),
+    );
+    assert_eq!(versions.unwrap().len(), 2);
+    let (_, old_refs, commentable) = selected.unwrap();
+    assert_eq!(old_refs.head_sha, "c".repeat(40));
+    assert!(!commentable);
+    server.await.unwrap();
+    // With the server gone, the already observed immutable version is still resolvable locally.
+    let (_, warm_refs, _) = service
+        .resolve_diff_selection(&connection, &mr, refs, 42, 7, selection)
+        .await
+        .unwrap();
+    assert_eq!(warm_refs, old_refs);
+    let versions = service
+        .db
+        .review_snapshots(&connection.id, "42", "7")
+        .unwrap();
+    assert!(
+        versions
+            .iter()
+            .find(|version| version.id == "2")
+            .unwrap()
+            .current
+    );
+    assert!(
+        !versions
+            .iter()
+            .find(|version| version.id == "1")
+            .unwrap()
+            .current
     );
 }

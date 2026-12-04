@@ -931,10 +931,10 @@ describe("ReviewPanel", () => {
   it("opens the routed diff before auxiliary Review metadata finishes", async () => {
     const client = configuredClient();
     let rejectCommits!: (reason: Error) => void;
-    vi.spyOn(client, "getReviewMergeRequest").mockRejectedValueOnce(
+    const detail = vi.spyOn(client, "getReviewMergeRequest").mockRejectedValueOnce(
       new Error("temporary detail network error"),
     );
-    vi.spyOn(client, "getReviewApprovalState").mockRejectedValueOnce(
+    const approval = vi.spyOn(client, "getReviewApprovalState").mockRejectedValueOnce(
       new Error("temporary approval network error"),
     );
     vi.spyOn(client, "listReviewCommits").mockImplementationOnce(
@@ -946,6 +946,10 @@ describe("ReviewPanel", () => {
     vi.spyOn(client, "listReviewDiffVersions").mockRejectedValueOnce(
       new Error("temporary versions network error"),
     );
+    const relationships = vi.spyOn(client, "getReviewMergeRequestRelationships");
+    const time = vi.spyOn(client, "getReviewMergeRequestTimeStats");
+    const trains = vi.spyOn(client, "listReviewMergeTrains");
+    const todo = vi.spyOn(client, "getReviewTodoState");
     const diff = vi.spyOn(client, "getReviewDiff");
     const handled = vi.fn();
     const request = {
@@ -973,6 +977,7 @@ describe("ReviewPanel", () => {
     expect(
       screen.getByRole("dialog", { name: "Expanded side-by-side diff" }),
     ).toBeVisible();
+    for (const unused of [detail, approval, relationships, time, trains, todo]) expect(unused).not.toHaveBeenCalled();
     await act(async () =>
       rejectCommits(new Error("temporary commits network error")),
     );
@@ -980,6 +985,99 @@ describe("ReviewPanel", () => {
     expect(
       screen.getByRole("dialog", { name: "Expanded side-by-side diff" }),
     ).toBeVisible();
+  });
+
+  it("does not fetch review lists or counts for a diff-only website tab", async () => {
+    const client = configuredClient();
+    const pages = vi.spyOn(client, "listReviewMergeRequestPage");
+    const lists = vi.spyOn(client, "listReviewMergeRequests");
+    const request = { requestId: "diff-only-requests", connectionId: connection.id,
+      pageId: "main", url: `${mergeRequest.webUrl}/diffs` };
+    const props = { routeRequest: request, webLayout: { listVisible: false, localDiffVisible: true, listWidth: 0 } };
+    const view = render(<ReviewPanel {...props} />);
+    await screen.findByRole("region", { name: "Diff for src/main.ts" });
+    expect(pages).not.toHaveBeenCalled();
+    expect(lists).not.toHaveBeenCalled();
+    view.rerender(<ReviewPanel {...props} webLayout={{ ...props.webLayout, listVisible: true, listWidth: 300 }} />);
+    await waitFor(() => expect(pages).toHaveBeenCalled());
+  });
+
+  it("loads overview-only metadata only when opening Overview from a routed diff", async () => {
+    const client = configuredClient();
+    const detail = vi.spyOn(client, "getReviewMergeRequest");
+    const relationships = vi.spyOn(client, "getReviewMergeRequestRelationships");
+    const discussions = vi.spyOn(client, "listReviewDiscussions");
+    render(<ReviewPanel routeRequest={{ requestId: "overview-on-demand", connectionId: connection.id,
+      pageId: "main", url: `${mergeRequest.webUrl}/diffs` }} />);
+    await screen.findByRole("dialog", { name: "Expanded side-by-side diff" });
+    expect(detail).not.toHaveBeenCalled();
+    expect(relationships).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Close expanded diff" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    await waitFor(() => expect(detail).toHaveBeenCalledTimes(1));
+    expect(relationships).toHaveBeenCalledTimes(1);
+    const calls = discussions.mock.calls.length;
+    await userEvent.click(screen.getByRole("tab", { name: /^Changes/ }));
+    expect(discussions).toHaveBeenCalledTimes(calls);
+  });
+
+  it.each(["success", "failure"])("reloads Overview after a diff refresh invalidates its pending request (%s)", async (outcome) => {
+    const client = configuredClient();
+    let finishOld!: (value: ReviewRequest) => void;
+    let rejectOld!: (reason: Error) => void;
+    const updated = { ...structuredClone(mergeRequest), title: "Fresh overview after refresh" };
+    const overview = vi.spyOn(client, "getReviewMergeRequest")
+      .mockImplementationOnce(() => new Promise((resolve, reject) => { finishOld = resolve; rejectOld = reject; }))
+      .mockResolvedValueOnce(updated);
+    render(<ReviewPanel />);
+    await waitFor(() => expect(overview).toHaveBeenCalledTimes(1));
+    await userEvent.click(screen.getByRole("tab", { name: "Changes" }));
+    await screen.findByRole("button", { name: "Refresh diff" });
+    await userEvent.click(screen.getByRole("button", { name: "Refresh diff" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh diff" })).toBeEnabled());
+    await userEvent.click(screen.getByRole("button", { name: "Close expanded diff" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    await screen.findByRole("heading", { name: updated.title });
+    expect(overview).toHaveBeenCalledTimes(2);
+    await act(async () => outcome === "success"
+      ? finishOld({ ...mergeRequest, title: "Obsolete overview" })
+      : rejectOld(Error("Obsolete overview error")));
+    expect(screen.queryByText("Obsolete overview error")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: updated.title })).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Obsolete overview" })).not.toBeInTheDocument();
+  });
+
+  it("keeps revision metadata available when Overview fails", async () => {
+    const client = configuredClient();
+    vi.spyOn(client, "getReviewApprovalState").mockRejectedValueOnce(Error("Overview unavailable"));
+    vi.spyOn(client, "listReviewDiffVersions").mockResolvedValueOnce([{
+      id: "44", baseCommitSha: "a".repeat(40), startCommitSha: "a".repeat(40),
+      headCommitSha: "b".repeat(40), current: true,
+    }]);
+    render(<ReviewPanel />);
+    await screen.findByText("Overview unavailable");
+    await userEvent.click(screen.getByRole("tab", { name: "Changes" }));
+    expect(await screen.findByRole("option", { name: /Version 1/ })).toBeInTheDocument();
+  });
+
+  it("revalidates a cached Changes view after Overview observes new refs", async () => {
+    const client = configuredClient();
+    const snapshot = await client.getReviewDiff();
+    const fresh = structuredClone(snapshot);
+    fresh.refs.headSha = "c".repeat(40);
+    fresh.files[0].patch = "@@ -1 +1 @@\n-before\n+newly observed version";
+    const load = vi.spyOn(client, "getReviewDiff").mockResolvedValueOnce(snapshot).mockResolvedValueOnce(fresh);
+    const next = { ...structuredClone(mergeRequest), title: "MR with new remote refs", diffRefs: fresh.refs };
+    vi.spyOn(client, "getReviewMergeRequest").mockResolvedValueOnce(next);
+    render(<ReviewPanel routeRequest={{ requestId: "observed-new-refs", connectionId: connection.id,
+      pageId: "main", url: `${mergeRequest.webUrl}/diffs` }} />);
+    await screen.findByRole("dialog", { name: "Expanded side-by-side diff" });
+    await userEvent.click(screen.getByRole("button", { name: "Close expanded diff" }));
+    await userEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    await screen.findByRole("heading", { name: next.title });
+    await userEvent.click(screen.getByRole("tab", { name: /^Changes/ }));
+    await screen.findByText("newly observed version");
+    expect(load).toHaveBeenCalledTimes(2);
   });
 
   it("keeps a routed merged MR pinned when cached and live lists omit it during diff loading", async () => {
@@ -1328,7 +1426,7 @@ describe("ReviewPanel", () => {
           "data-diff-find-current",
           "true",
         );
-        if (mode === "unified") expect(visited[0]).toBe(cell);
+        if (mode === "unified") await waitFor(() => expect(visited[0]).toBe(cell));
         expect(fileJumps).toHaveLength(0);
 
         fireEvent.keyDown(input, { key: "Enter" });
@@ -1358,6 +1456,82 @@ describe("ReviewPanel", () => {
       }
     },
   );
+
+  it.each([false, true])("opens the changed file at the displayed head without changing viewed state (continuous: %s)", async (continuous) => {
+    const client = configuredClient();
+    const snapshot = await client.getReviewDiff();
+    snapshot.files = [
+      { ...snapshot.files[0], oldPath: "old.ts", newPath: "src/new file.ts", changeKind: "renamed" },
+      { ...snapshot.files[0], oldPath: "deleted.ts", newPath: "deleted.ts", changeKind: "deleted" },
+    ];
+    vi.spyOn(client, "getReviewDiff").mockResolvedValue(snapshot);
+    const viewed = vi.spyOn(client, "setReviewFileViewed");
+    const links = vi.spyOn(client, "getFileLinks");
+    const open = vi.fn();
+    render(<ReviewPanel onOpenWebUrl={open} {...(continuous ? {
+      routeRequest: { requestId: "view-file", connectionId: connection.id, pageId: "main", url: `${mergeRequest.webUrl}/diffs` },
+      webLayout: { listVisible: false, localDiffVisible: true, listWidth: 0 },
+    } : {})} />);
+    if (!continuous) {
+      await screen.findByRole("heading", { name: mergeRequest.title });
+      await userEvent.click(screen.getByRole("tab", { name: "Changes" }));
+    }
+    await userEvent.click(await screen.findByRole("button", { name: "View file src/new file.ts" }));
+    expect(links).toHaveBeenCalledWith(connection.id, "42", snapshot.refs);
+    expect(open).toHaveBeenCalledWith(connection.id,
+      `https://gitlab.example.test/team/miaogit/-/blob/${snapshot.refs.headSha}/src/new%20file.ts`, true);
+    expect(viewed).not.toHaveBeenCalled();
+    if (!continuous) await userEvent.click(screen.getByRole("button", { name: "Next changed file" }));
+    expect(screen.queryByRole("button", { name: "View file deleted.ts" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /View old file/ })).toBeNull();
+  });
+
+  it("keeps a manual file selection while search stays open and returns only on another search navigation", async () => {
+    const client = configuredClient();
+    const snapshot = await client.getReviewDiff();
+    snapshot.files = [
+      { ...snapshot.files[0], patch: "@@ -1 +1 @@\n-old\n+unique search result" },
+      { ...snapshot.files[0], oldPath: "second.ts", newPath: "second.ts", patch: "@@ -1 +1 @@\n-old\n+second file content" },
+    ];
+    vi.spyOn(client, "getReviewDiff").mockResolvedValue(snapshot);
+    render(<ReviewPanel />);
+    await screen.findByRole("heading", { name: mergeRequest.title });
+    await userEvent.click(screen.getByRole("tab", { name: "Changes" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Find in diff" }));
+    await userEvent.type(screen.getByLabelText("Find text in diff"), "unique search result");
+    await waitFor(() => expect(document.querySelector("[data-diff-find-current='true']")).toBeVisible());
+    await userEvent.click(screen.getByRole("button", { name: "Next changed file" }));
+    expect(await screen.findByText("second file content")).toBeVisible();
+    expect(screen.getByText("2/2")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Next diff match" }));
+    await waitFor(() => expect(document.querySelector("[data-diff-find-current='true']")).toBeVisible());
+    expect(screen.getByText("1/2")).toBeVisible();
+  });
+
+  it.each([false, true])("reveals a search match in a collapsed Markdown preview (continuous: %s)", async (continuous) => {
+    const client = configuredClient();
+    const snapshot = await client.getReviewDiff();
+    snapshot.files[0] = { ...snapshot.files[0], oldPath: "guide.md", newPath: "guide.md",
+      patch: "@@ -1 +1 @@\n-old\n+find this source" };
+    vi.spyOn(client, "getReviewDiff").mockResolvedValue(snapshot);
+    render(<ReviewPanel {...(continuous ? {
+      routeRequest: { requestId: "find-preview", connectionId: connection.id, pageId: "main", url: `${mergeRequest.webUrl}/diffs` },
+      webLayout: { listVisible: false, localDiffVisible: true, listWidth: 0 },
+    } : {})} />);
+    if (!continuous) {
+      await screen.findByRole("heading", { name: mergeRequest.title });
+      await userEvent.click(screen.getByRole("tab", { name: "Changes" }));
+    }
+    await userEvent.click(await screen.findByRole("button", { name: "Rendered markdown" }));
+    await screen.findByRole("heading", { name: "Guide" });
+    await userEvent.click(screen.getByRole("button", { name: "Collapse all files" }));
+    await userEvent.click(screen.getByRole("button", { name: "Find in diff" }));
+    const search = screen.getByRole("search", { name: "Find in diff" });
+    expect(search).not.toHaveClass("absolute");
+    await userEvent.type(within(search).getByLabelText("Find text in diff"), "find this source");
+    await waitFor(() => expect(document.querySelector("[data-diff-find-current='true']")).toBeVisible());
+    expect(screen.queryByRole("heading", { name: "Guide" })).toBeNull();
+  });
 
   it("previews binary image changes from exact local Git objects", async () => {
     const client = configuredClient();
@@ -1502,6 +1676,7 @@ describe("ReviewPanel", () => {
         ...structuredClone(snapshot),
         selection: selection ?? { mode: "target" },
       }));
+    const localFiles = vi.spyOn(client, "getReviewDiffStatistics").mockResolvedValue(snapshot.files);
     const patch = vi.spyOn(client, "getReviewDiffFilePatch");
     const versions = vi.spyOn(client, "listReviewDiffVersions");
     const commits = vi.spyOn(client, "listReviewCommits");
@@ -1528,17 +1703,16 @@ describe("ReviewPanel", () => {
     );
     await userEvent.click(screen.getByLabelText("Ignore whitespace changes"));
     await waitFor(() =>
-      expect(load).toHaveBeenLastCalledWith(connection.id, "42", "7", {
-        mode: "version",
-        versionId: "44",
-        ignoreWhitespace: true,
-      }),
+      expect(localFiles).toHaveBeenLastCalledWith(connection.id, "42", "7", {
+        mode: "version", versionId: "44", ignoreWhitespace: true,
+      }, snapshot.refs),
     );
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "Refresh diff" }),
       ).toBeEnabled(),
     );
+    expect(load).toHaveBeenCalledTimes(1);
     const fresh = structuredClone(snapshot);
     fresh.refs.headSha = "c".repeat(40);
     fresh.selection = { mode: "target", ignoreWhitespace: true };
@@ -1712,6 +1886,7 @@ describe("ReviewPanel", () => {
   it("recomputes the local diff when whitespace changes are ignored", async () => {
     const client = configuredClient();
     const diff = vi.spyOn(client, "getReviewDiff");
+    const local = vi.spyOn(client, "getReviewDiffStatistics");
     render(<ReviewPanel />);
     await screen.findByRole("heading", { name: "Add local large-MR review" });
     await userEvent.click(screen.getByRole("tab", { name: "Changes" }));
@@ -1719,11 +1894,148 @@ describe("ReviewPanel", () => {
       await screen.findByLabelText("Ignore whitespace changes"),
     );
     await waitFor(() =>
-      expect(diff).toHaveBeenLastCalledWith("gitlab-1", "42", "7", {
-        mode: "target",
-        ignoreWhitespace: true,
-      }),
+      expect(local).toHaveBeenLastCalledWith("gitlab-1", "42", "7", {
+        mode: "target", ignoreWhitespace: true,
+      }, mergeRequest.diffRefs),
     );
+    expect(diff).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])("expands and collapses all files and folds viewed files (continuous: %s)", async (continuous) => {
+    const client = configuredClient();
+    const snapshot = await client.getReviewDiff();
+    snapshot.files.push({ ...snapshot.files[0], oldPath: "src/second.ts", newPath: "src/second.ts" });
+    const load = vi.spyOn(client, "getReviewDiff").mockImplementation(async () => structuredClone(snapshot));
+    const listViewed = vi.spyOn(client, "listReviewViewedFiles");
+    const saveViewed = vi.spyOn(client, "setReviewFileViewed");
+    const props = continuous ? {
+      routeRequest: { requestId: "viewed-files", connectionId: connection.id,
+        pageId: "main", url: `${mergeRequest.webUrl}/diffs` },
+      webLayout: { listVisible: false, localDiffVisible: true, listWidth: 0 },
+    } : {};
+    const view = render(<ReviewPanel {...props} />);
+    if (!continuous) {
+      await screen.findByRole("heading", { name: mergeRequest.title });
+      await userEvent.click(screen.getByRole("tab", { name: "Changes" }));
+    }
+    const first = () => continuous
+      ? within(screen.getByRole("region", { name: "Diff for src/main.ts" })) : screen;
+    const expectCollapsed = (collapsed: boolean) => {
+      if (continuous) expect(first().getByRole("button", {
+        name: `${collapsed ? "Expand" : "Collapse"} diff for src/main.ts`,
+      })).toHaveAttribute("aria-expanded", String(!collapsed));
+      else expect(screen.getByRole("button", {
+        name: collapsed ? "Show file contents" : "Hide file contents",
+      })).toBeVisible();
+    };
+    await waitFor(() => expect(first().getByRole("button", { name: "Mark viewed" })).toBeEnabled());
+    await userEvent.click(screen.getByRole("button", { name: "Collapse all files" }));
+    expectCollapsed(true);
+    if (continuous) expect(screen.getByRole("button", {
+      name: "Expand diff for src/second.ts",
+    })).toHaveAttribute("aria-expanded", "false");
+    else {
+      await userEvent.click(screen.getByRole("button", { name: "Next changed file" }));
+      expectCollapsed(true);
+    }
+    await userEvent.click(screen.getByRole("button", { name: "Expand all files" }));
+    expectCollapsed(false);
+    if (!continuous) await userEvent.click(screen.getByRole("button", { name: "Previous changed file" }));
+    else expect(screen.getByRole("button", {
+      name: "Collapse diff for src/second.ts",
+    })).toHaveAttribute("aria-expanded", "true");
+    await userEvent.click(await first().findByRole("button", { name: "Comment on new line 2" }));
+    const draft = screen.getByLabelText("Inline comment");
+    await userEvent.type(draft, "Keep folded draft");
+    saveViewed.mockRejectedValueOnce(Error("Cannot save viewed state"));
+    await userEvent.click(first().getByRole("button", { name: "Mark viewed" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Cannot save viewed state");
+    expectCollapsed(false);
+    expect(first().getByRole("button", { name: "Mark viewed" })).toBeEnabled();
+    await userEvent.click(first().getByRole("button", { name: "Mark viewed" }));
+    await first().findByRole("button", { name: "Viewed locally" });
+    expectCollapsed(true);
+    saveViewed.mockRejectedValueOnce(Error("Cannot clear viewed state"));
+    await userEvent.click(first().getByRole("button", { name: "Viewed locally" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Cannot clear viewed state");
+    expect(screen.getByRole("alert")).toBeVisible();
+    expectCollapsed(true);
+    // An unchanged refresh must not reload the flags or reopen the file.
+    await userEvent.click(screen.getByRole("button", { name: "Refresh diff" }));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh diff" })).toBeEnabled());
+    expect(listViewed).toHaveBeenCalledTimes(1);
+    expectCollapsed(true);
+    expect(draft).not.toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Expand all files" }));
+    expectCollapsed(false);
+    expect(first().getByRole("button", { name: "Viewed locally" })).toBeEnabled();
+    expect(screen.getByLabelText("Inline comment")).toBe(draft);
+    expect(draft).toBeVisible();
+    expect(draft).toHaveValue("Keep folded draft");
+    await userEvent.click(first().getByRole("button", { name: "Viewed locally" }));
+    await first().findByRole("button", { name: "Mark viewed" });
+    expectCollapsed(false);
+    await userEvent.click(first().getByRole("button", { name: "Mark viewed" }));
+    await first().findByRole("button", { name: "Viewed locally" });
+    // Stored flags reopen as collapsed, scoped to this exact comparison.
+    view.unmount();
+    render(<ReviewPanel {...props} />);
+    await screen.findByRole("button", { name: "Viewed locally" });
+    expectCollapsed(true);
+  });
+
+  it.each(["base", "head", "version"] as const)("clears viewed and collapsed state when the remote %s changes", async (changed) => {
+    const client = configuredClient();
+    const snapshot = await client.getReviewDiff();
+    snapshot.selection.versionId = "version-1";
+    const load = vi.spyOn(client, "getReviewDiff").mockResolvedValue(snapshot);
+    const listViewed = vi.spyOn(client, "listReviewViewedFiles");
+    render(<ReviewPanel routeRequest={{ requestId: `viewed-${changed}`, connectionId: connection.id,
+      pageId: "main", url: `${mergeRequest.webUrl}/diffs` }}
+      webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0 }} />);
+    await screen.findByRole("button", { name: "Mark viewed" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Mark viewed" })).toBeEnabled());
+    await userEvent.click(screen.getByRole("button", { name: "Mark viewed" }));
+    await screen.findByRole("button", { name: "Viewed locally" });
+    expect(screen.getByRole("button", { name: "Expand diff for src/main.ts" })).toBeVisible();
+    const fresh = structuredClone(snapshot);
+    if (changed === "base") fresh.refs.baseSha = "c".repeat(40);
+    else if (changed === "head") fresh.refs.headSha = "c".repeat(40);
+    else fresh.selection.versionId = "version-2";
+    load.mockResolvedValue(fresh);
+    let finishList!: (paths: string[]) => void;
+    listViewed.mockReturnValueOnce(new Promise(resolve => { finishList = resolve; }));
+    await userEvent.click(screen.getByRole("button", { name: "Refresh diff" }));
+    await waitFor(() => expect(listViewed).toHaveBeenCalledTimes(2));
+    // Old flags disappear before the new comparison's asynchronous DB read finishes.
+    expect(screen.queryByRole("button", { name: "Viewed locally" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Collapse diff for src/main.ts" })).toBeVisible();
+    await act(async () => { finishList([]); });
+    expect(screen.getByRole("button", { name: "Mark viewed" })).toBeEnabled();
+    expect(listViewed.mock.calls[1][3]).not.toBe(listViewed.mock.calls[0][3]);
+  });
+
+  it("ignores a viewed save that finishes after a different remote comparison opens", async () => {
+    const client = configuredClient();
+    const snapshot = await client.getReviewDiff();
+    const load = vi.spyOn(client, "getReviewDiff").mockResolvedValue(snapshot);
+    let finishSave!: () => void;
+    vi.spyOn(client, "setReviewFileViewed").mockReturnValueOnce(new Promise(resolve => { finishSave = resolve; }));
+    render(<ReviewPanel routeRequest={{ requestId: "late-viewed-save", connectionId: connection.id,
+      pageId: "main", url: `${mergeRequest.webUrl}/diffs` }}
+      webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0 }} />);
+    await screen.findByRole("button", { name: "Mark viewed" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Mark viewed" })).toBeEnabled());
+    await userEvent.click(screen.getByRole("button", { name: "Mark viewed" }));
+    const fresh = structuredClone(snapshot);
+    fresh.refs.headSha = "c".repeat(40);
+    load.mockResolvedValue(fresh);
+    await userEvent.click(screen.getByRole("button", { name: "Refresh diff" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Mark viewed" })).toBeEnabled());
+    await act(async () => { finishSave(); });
+    expect(screen.queryByRole("button", { name: "Viewed locally" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Collapse diff for src/main.ts" })).toBeVisible();
   });
 
   it("navigates, filters, collapses, and switches the changed-file browser", async () => {
@@ -2946,7 +3258,7 @@ describe("ReviewPanel", () => {
     );
     await userEvent.click(screen.getByRole("tab", { name: "Overview" }));
     await userEvent.click(screen.getByRole("tab", { name: /^Changes/ }));
-    await waitFor(() => expect(load).toHaveBeenCalledTimes(3));
+    expect(load).toHaveBeenCalledTimes(2);
     expect(patches).toHaveBeenCalledTimes(calls);
   });
 

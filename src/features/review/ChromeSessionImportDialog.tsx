@@ -17,7 +17,9 @@ export function useChromeSessionImportSupported(enabled: boolean) {
 }
 
 export function ChromeSessionImportDialog({ connection, browserContext, onClose, onImported }: {
-  connection: Connection;
+  connection:
+    | Pick<Connection, "id" | "baseUrl">
+    | { baseUrl: string; save: () => Promise<Connection> };
   browserContext?: ChromeSessionBrowserContext;
   onClose: () => void;
   onImported: (connection: Connection) => Promise<void>;
@@ -77,7 +79,9 @@ export function ChromeSessionImportDialog({ connection, browserContext, onClose,
       if (working || !catalog?.supported || !profile) return;
       setBusy(true); setError("");
       try {
-        const result = await reviewClient.importChromeSession(connection.id, profile, browserContext);
+        const target = "id" in connection ? connection : await connection.save();
+        if (!alive.current) return;
+        const result = await reviewClient.importChromeSession(target.id, profile, browserContext);
         if (!alive.current) return;
         await onImported(result.connection);
         if (alive.current) onClose();

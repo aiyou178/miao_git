@@ -79,7 +79,7 @@ it("keeps OAuth selected by default and restores the typed client ID when switch
   expect(start).toHaveBeenCalledOnce();
 });
 
-it("submits the Chrome route with Enter and never saves an unselected OAuth client ID", async () => {
+it("opens Chrome profile selection with Enter and preserves the draft OAuth client ID on cancel", async () => {
   const client = new FakeReviewClient();
   client.chromeProfiles = { supported: true, profiles: [{ id: "Default", name: "Default" }] };
   const save = vi.spyOn(client, "saveReviewConnection");
@@ -92,8 +92,7 @@ it("submits the Chrome route with Enter and never saves an unselected OAuth clie
   await userEvent.click(screen.getByLabelText("Name"));
   await userEvent.keyboard("{Enter}");
   await screen.findByRole("dialog", { name: "Import Chrome login" });
-  expect(save).toHaveBeenCalledOnce();
-  expect(save.mock.calls[0][0].oauthClientId).toBeUndefined();
+  expect(save).not.toHaveBeenCalled();
   expect(start).not.toHaveBeenCalled();
   expect(importLogin).not.toHaveBeenCalled();
   await userEvent.click(screen.getByRole("button", { name: "Cancel" }));

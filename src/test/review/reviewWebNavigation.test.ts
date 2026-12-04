@@ -50,6 +50,37 @@ describe('embedded Review keyboard navigation', () => {
     expect(assign).not.toHaveBeenCalled();
   });
 
+  it('lets GitLab activate its initial MR tab without reloading the document', () => {
+    const page = document.implementation.createHTMLDocument('GitLab');
+    page.body.innerHTML = '<a data-action="diffs" data-toggle="tabvue" href="https://gitlab.example.test/team/app/-/merge_requests/1/diffs">Changes</a>';
+    const assign = vi.fn();
+    const browser = {
+      top: undefined as unknown,
+      location: { href: 'https://gitlab.example.test/team/app/-/merge_requests/1/diffs', origin: 'https://gitlab.example.test', assign },
+    };
+    browser.top = browser;
+    new Function('document', 'window', scriptTemplate.replace('__MIAOGIT_GITLAB_BASE_URL__', JSON.stringify(browser.location.origin)))(page, browser);
+    const siteHandler = vi.fn((event: Event) => { event.preventDefault(); });
+    const tab = page.querySelector<HTMLAnchorElement>('a')!;
+    tab.addEventListener('click', siteHandler);
+    // GitLab's MergeRequestTabs constructor calls the current tab's native click().
+    tab.click();
+    expect(siteHandler).toHaveBeenCalledOnce();
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it('leaves programmatic navigation to the website without native click interception', () => {
+    const { assign, open, click } = setup();
+    const anchor = document.createElement('a');
+    anchor.href = 'https://gitlab.example.test/team/app/-/commit/' + 'a'.repeat(40);
+    const event = new MouseEvent('click', { button: 0, cancelable: true });
+    Object.defineProperty(event, 'target', { value: anchor });
+    click(event);
+    expect(event.defaultPrevented).toBe(false);
+    expect(assign).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
+
   it.each(['files', 'changes'])('keeps GitHub PR %s links in the same authenticated website tab for native interception', (tab) => {
     const { assign, click } = setup({
       href: 'https://github.com/owner/repo/pull/42',

@@ -1,7 +1,7 @@
 (() => {
   if (window !== window.top || window.__miaogitGitLabDetectionInstalled) return;
   window.__miaogitGitLabDetectionInstalled = true;
-  let lastReport;
+  let lastReportedUrl;
   let scheduled = false;
   const safeUrl = (value, relativeTo) => {
     try {
@@ -14,22 +14,26 @@
   const report = () => {
     scheduled = false;
     if (!document.documentElement || !document.body) return;
+    // A verified document only needs another report after its URL changes.
+    // Vue rendering, highlighting and our own carrier frame mutate the DOM too.
+    if (window.location.href === lastReportedUrl) return;
     const page = safeUrl(window.location.href);
     if (!page || page.hash.startsWith('#__miaogit_gitlab_')) return;
     const gon = window.gon && typeof window.gon === 'object' ? window.gon : {};
     const applicationName = document.querySelector('meta[name="application-name"]')?.getAttribute('content') || '';
     const pageType = document.body.getAttribute('data-page') || '';
     const gitlabPage = /^(?:projects|groups|dashboard|sessions|profiles|admin|users|explore|search|root)(?::|$)/.test(pageType);
-    const assetUrls = Array.from(document.querySelectorAll('script[src],link[href]'))
-      .map((node) => safeUrl(node.getAttribute('src') || node.getAttribute('href'), page.href))
-      .filter((url) => url && url.origin === page.origin);
-    const gitlabAsset = assetUrls.find((url) => /\/assets\/(?:webpack\/|(?:application|application_utilities|gitlab|page_bundles|common|favicon)[-./])/.test(url.pathname));
     const configuredBase = typeof gon.gitlab_url === 'string' ? safeUrl(gon.gitlab_url, page.href) : null;
     if (typeof gon.gitlab_url === 'string' && !configuredBase) return;
     const identity = /^GitLab$/i.test(applicationName.trim()) || Boolean(configuredBase);
     // Neither a GitLab-looking hostname nor a generic framework CSRF tag is
     // evidence. Require product identity plus a GitLab page/asset contract.
-    if (!identity || (!gitlabPage && !gitlabAsset)) return;
+    if (!identity) return;
+    const assetUrls = Array.from(document.querySelectorAll('script[src],link[href]'))
+      .map((node) => safeUrl(node.getAttribute('src') || node.getAttribute('href'), page.href))
+      .filter((url) => url && url.origin === page.origin);
+    const gitlabAsset = assetUrls.find((url) => /\/assets\/(?:webpack\/|(?:application|application_utilities|gitlab|page_bundles|common|favicon)[-./])/.test(url.pathname));
+    if (!gitlabPage && !gitlabAsset) return;
     let base;
     if (configuredBase) {
       base = configuredBase;
@@ -47,8 +51,7 @@
     if (basePath && page.pathname !== basePath && !page.pathname.startsWith(`${basePath}/`)) return;
     base.pathname = basePath || '/';
     const payload = JSON.stringify({ url: page.href, baseUrl: base.href });
-    if (payload === lastReport) return;
-    lastReport = payload;
+    lastReportedUrl = page.href;
     const carrier = new URL(page.href);
     carrier.hash = `__miaogit_gitlab_detected=${encodeURIComponent(payload)}`;
     const frame = document.createElement('iframe');

@@ -234,16 +234,19 @@ describe("Chrome login import", () => {
     render(<ConnectionDialog onSaved={saved} onClose={() => {}} />);
     await userEvent.clear(screen.getByLabelText("Site URL"));
     await userEvent.type(screen.getByLabelText("Site URL"), connection.baseUrl);
+    await userEvent.type(screen.getByLabelText("OAuth client ID"), "unsubmitted-public-client");
     await userEvent.click(await screen.findByRole("radio", { name: "Import from Chrome" }));
     expect(screen.queryByLabelText("OAuth client ID")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Sign in with GitLab" })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Continue with Chrome" }));
+    await waitFor(() => expect(screen.getByLabelText("Chrome profile")).toHaveValue("Default"));
+    expect(save).not.toHaveBeenCalled();
+    expect(importLogin).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Import login" }));
+    expect(save).toHaveBeenCalledOnce();
     expect(save).toHaveBeenCalledWith(expect.objectContaining({ forge: "gitlab", baseUrl: connection.baseUrl, oauthClientId: undefined }));
     expect(save.mock.calls[0][0]).not.toHaveProperty("useWebSession");
     expect(save.mock.calls[0][0]).not.toHaveProperty("token");
-    await waitFor(() => expect(screen.getByLabelText("Chrome profile")).toHaveValue("Default"));
-    expect(importLogin).not.toHaveBeenCalled();
-    await userEvent.click(screen.getByRole("button", { name: "Import login" }));
     expect(importLogin).toHaveBeenCalledWith("gitlab-1", "Default", undefined);
     await waitFor(() => expect(saved).toHaveBeenCalledWith(expect.objectContaining({ id: "gitlab-1", authState: "ready" })));
     expect(start).not.toHaveBeenCalled();
@@ -268,17 +271,46 @@ describe("Chrome login import", () => {
     expect(start).not.toHaveBeenCalled();
   });
 
-  it("reuses the saved connection when an import is cancelled and reopened", async () => {
+  it("keeps the draft editable after cancelling Chrome profile selection", async () => {
     const client = new FakeReviewClient();
-    client.chromeProfiles = profiles;
+    client.chromeProfiles = accessRequiredProfiles;
+    const choose = vi.spyOn(client, "selectChromeSessionProfile").mockResolvedValue(null);
     const save = vi.spyOn(client, "saveReviewConnection");
-    render(<ConnectionDialog onSaved={async () => {}} onClose={() => {}} />);
-    await userEvent.click(await screen.findByRole("radio", { name: "Import from Chrome" }));
-    await userEvent.click(screen.getByRole("button", { name: "Continue with Chrome" }));
-    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    const importLogin = vi.spyOn(client, "importChromeSession");
+    const close = vi.fn();
+    const user = userEvent.setup();
+    render(<ConnectionDialog onSaved={async () => {}} onClose={close} />);
+    await user.clear(screen.getByLabelText("Site URL"));
+    await user.type(screen.getByLabelText("Site URL"), connection.baseUrl);
+    await user.click(await screen.findByRole("radio", { name: "Import from Chrome" }));
+    await user.click(screen.getByRole("button", { name: "Continue with Chrome" }));
+    await waitFor(() => expect(choose).toHaveBeenCalledOnce());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled());
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+    expect(close).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(importLogin).not.toHaveBeenCalled();
+    expect(client.gitlabConnections).toHaveLength(0);
+    expect(screen.getByRole("heading", { name: "Add connection" })).toBeVisible();
+    expect(screen.getByLabelText("Service")).toBeEnabled();
+    expect(screen.getByLabelText("Site URL")).toHaveValue(connection.baseUrl);
     expect(screen.getByRole("radio", { name: "Import from Chrome" })).toBeChecked();
-    await userEvent.click(screen.getByRole("button", { name: "Continue with Chrome" }));
-    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ id: "gitlab-1" }));
+
+    const updatedSite = "https://other-gitlab.example.test";
+    await user.clear(screen.getByLabelText("Site URL"));
+    await user.type(screen.getByLabelText("Site URL"), updatedSite);
+    await user.clear(screen.getByLabelText("Name"));
+    await user.type(screen.getByLabelText("Name"), "Updated GitLab");
+    client.chromeProfiles = profiles;
+    await user.click(screen.getByRole("button", { name: "Continue with Chrome" }));
+    expect(screen.getByText(updatedSite)).toBeVisible();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Import login" })).toBeEnabled());
+    await user.click(screen.getByRole("button", { name: "Import login" }));
+
+    expect(save).toHaveBeenCalledOnce();
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: updatedSite, displayName: "Updated GitLab" }));
+    expect(importLogin).toHaveBeenCalledWith("gitlab-1", "Default", undefined);
     expect(client.gitlabConnections).toHaveLength(1);
   });
 

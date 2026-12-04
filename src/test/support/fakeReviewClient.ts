@@ -10,6 +10,7 @@ import type {
   ReviewWebPanelEvent,
   ReviewCommit,
   ReviewDiffSelection,
+  ReviewDiffVersionSummary,
   DiffRefs,
   ReviewRequest,
   ReviewUser,
@@ -621,7 +622,7 @@ export class FakeReviewClient implements ReviewClient {
     }
     return structuredClone(this.gitlabContextCommits);
   }
-  async listReviewDiffVersions() {
+  async listReviewDiffVersions(): Promise<ReviewDiffVersionSummary[]> {
     return [];
   }
   async listReviewProjects() {
@@ -820,6 +821,9 @@ export class FakeReviewClient implements ReviewClient {
     _mergeRequestIid?: string,
     selection: ReviewDiffSelection = { mode: "target" },
   ): Promise<DiffSnapshot> {
+    return this.diffFixture(selection);
+  }
+  private diffFixture(selection: ReviewDiffSelection): DiffSnapshot {
     return {
       source: "local_git",
       completeness: "complete",
@@ -859,17 +863,15 @@ export class FakeReviewClient implements ReviewClient {
     return "@@ -1 +1 @@\n-old\n+new";
   }
   async getReviewDiffStatistics(
-    connectionId: string, projectId: string, iid: string, selection: ReviewDiffSelection,
+    _connectionId: string, _projectId: string, _iid: string, selection: ReviewDiffSelection,
     _refs: DiffRefs,
   ): Promise<DiffFile[]> {
-    return (await this.getReviewDiff(connectionId, projectId, iid, selection)).files;
+    return this.diffFixture(selection).files;
   }
   async getReviewCommitDiffStatistics(
-    connectionId: string, projectId: string, sha: string, ignoreWhitespace: boolean,
+    _connectionId: string, _projectId: string, sha: string, ignoreWhitespace: boolean,
   ): Promise<DiffFile[]> {
-    return (await this.getReviewDiff(connectionId, projectId, "", {
-      mode: "commit", commitSha: sha, ignoreWhitespace,
-    })).files;
+    return this.diffFixture({ mode: "commit", commitSha: sha, ignoreWhitespace }).files;
   }
   async getReviewDiffFileBlob(
     _connectionId: string,
@@ -943,10 +945,18 @@ export class FakeReviewClient implements ReviewClient {
   async listReviewOutbox() {
     return [];
   }
-  async listReviewViewedFiles() {
-    return [];
+  reviewViewedFiles = new Map<string, Set<string>>();
+  async listReviewViewedFiles(...scope: Parameters<ReviewClient["listReviewViewedFiles"]>) {
+    return [...(this.reviewViewedFiles.get(JSON.stringify(scope)) ?? [])];
   }
-  async setReviewFileViewed() {}
+  async setReviewFileViewed(...args: Parameters<ReviewClient["setReviewFileViewed"]>) {
+    const [connectionId, projectId, iid, versionId, path, viewed] = args;
+    const key = JSON.stringify([connectionId, projectId, iid, versionId]);
+    const paths = new Set(this.reviewViewedFiles.get(key));
+    if (viewed) paths.add(path);
+    else paths.delete(path);
+    this.reviewViewedFiles.set(key, paths);
+  }
   async applyReviewSuggestion(_connectionId: string, suggestionId: string) {
     return { id: suggestionId, applied: true };
   }

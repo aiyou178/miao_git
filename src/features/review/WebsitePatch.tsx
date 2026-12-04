@@ -4,7 +4,7 @@ import { Changes } from "./ReviewPanel";
 import type { ReviewDiffSelection, ReviewThread, WebsiteReview } from "./types";
 
 export function WebsitePatch({ review: initial, pageId, onExit, onWebsite, active = true }: {
-  review: WebsiteReview; pageId: string; onExit: () => void; onWebsite: (url: string) => void; active?: boolean;
+  review: WebsiteReview; pageId: string; onExit: () => void; onWebsite: (url: string, newTab?: boolean) => void; active?: boolean;
 }) {
   const [review, setReview] = useState(initial);
   const [diff, setDiff] = useState(initial.diff);

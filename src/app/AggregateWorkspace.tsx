@@ -18,7 +18,7 @@ const CommitDiff = lazy(() =>
 );
 export function AggregateWorkspace({ active, onOpenWebsite, onCatalogChange }: {
   active: boolean;
-  onOpenWebsite: (id: string, url: string) => void;
+  onOpenWebsite: (id: string, url: string, newTab?: boolean) => void;
   onCatalogChange: (connections: Connection[]) => void;
 }) {
   const [connection, setConnection] = useState<Connection | null>(null);
@@ -137,6 +137,7 @@ export function AggregateWorkspace({ active, onOpenWebsite, onCatalogChange }: {
                 setBusy(false);
                 if (!result.ok) setError(result.error ?? null);
               }}
+              onOpenWebUrl={onOpenWebsite}
               onExit={() => {
                 setRoute(null);
                 setCommit(false);

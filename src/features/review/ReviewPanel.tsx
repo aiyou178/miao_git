@@ -13,6 +13,8 @@ import { ConnectionDialog } from "./ConnectionDialog";
 import { ReviewListLayout, useReviewListVisibility } from "./ReviewListLayout";
 import { GitHubReviewActions } from "./ReviewActions";
 import { ReviewCommentTextarea } from "./ReviewCommentTextarea";
+import { ViewFileButton } from "./ViewFileButton";
+import { useDiffNavigation } from "./useDiffNavigation";
 import { useDiffPreparation, diffPreparationFileKey } from "./useDiffPreparation";
 import {
   useCallback,
@@ -36,6 +38,8 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Code2,
   Copy,
   Eye,
@@ -265,7 +269,7 @@ export function ReviewPanel({
   connectionRevision?: number;
   onRouteHandled?: (result: ReviewPanelRouteResult) => void;
   onLocalDiffUrlChange?: (connectionId: string, url: string) => void;
-  onOpenWebUrl?: (connectionId: string, url: string) => Promise<void> | void;
+  onOpenWebUrl?: (connectionId: string, url: string, newTab?: boolean) => Promise<void> | void;
   onWebLoginRequired?: (connection: Connection) => Promise<void> | void;
   webLayout?: {
     listVisible: boolean;
@@ -346,7 +350,10 @@ export function ReviewPanel({
   const [patch, setPatch] = useState("");
   const [patchCache, setPatchCache] = useState<Record<string, string>>({});
   const diffLoadGeneration = useRef(0);
+  const diffRemoteVersion = useRef<string | null>(null);
   const diffMetadataGeneration = useRef(0);
+  const overviewLoaded = useRef(false);
+  const overviewRequest = useRef<Promise<void> | null>(null);
   const diffRefreshRequest = useRef<number | null>(null);
   const [diffRefreshing, setDiffRefreshing] = useState(false);
   const [diffRefreshError, setDiffRefreshError] = useState<string | null>(null);
@@ -511,12 +518,13 @@ export function ReviewPanel({
   }, [connectionId, selectedKey, tab, isMergeRequestListVisible]);
 
   const openReviewUrl = useCallback(
-    async (targetConnectionId: string, url: string) => {
+    async (targetConnectionId: string, url: string, newTab?: boolean) => {
       const connection = connections.find(
         (item) => item.id === targetConnectionId,
       );
       if (connection && onOpenWebUrl) {
-        await onOpenWebUrl(targetConnectionId, url);
+        if (newTab) await onOpenWebUrl(targetConnectionId, url, true);
+        else await onOpenWebUrl(targetConnectionId, url);
         return;
       }
       await reviewClient.openReviewExternal(targetConnectionId, url);
@@ -752,6 +760,7 @@ export function ReviewPanel({
   }, [refreshConnections]);
 
   useEffect(() => {
+    if (webLayout && !webLayout.listVisible) return;
     const timeout = window.setTimeout(
       () => {
         void loadMergeRequests(connectionId);
@@ -767,11 +776,13 @@ export function ReviewPanel({
     sortDirection,
     visibleScopes,
     visibleStates,
+    webLayout?.listVisible,
   ]);
 
   useEffect(() => {
+    if (webLayout && !webLayout.listVisible) return;
     void refreshStatusCounts(connectionId);
-  }, [connectionId, refreshStatusCounts]);
+  }, [connectionId, refreshStatusCounts, webLayout?.listVisible]);
 
   useEffect(() => {
     let stopped = false;
@@ -878,6 +889,38 @@ export function ReviewPanel({
     isMergeRequestListVisible,
   ]);
 
+  const loadOverview = (request: ReviewRequest, generation: number): Promise<void> => {
+    if (overviewLoaded.current) return Promise.resolve();
+    if (overviewRequest.current) return overviewRequest.current;
+    const gitlab = request.forge !== "github";
+    const pending = Promise.all([
+      reviewClient.getReviewMergeRequest(request.connectionId, request.projectId, request.iid),
+      reviewClient.getReviewApprovalState(request.connectionId, request.projectId, request.iid),
+      gitlab ? reviewClient.getReviewMergeRequestRelationships(request.connectionId, request.projectId, request.iid).catch(() => null) : null,
+      gitlab ? reviewClient.getReviewMergeRequestTimeStats(request.connectionId, request.projectId, request.iid).catch(() => null) : null,
+      gitlab && request.sha ? reviewClient.getReviewDeploymentSummary(request.connectionId, request.projectId, request.sha).catch(() => null) : null,
+      gitlab ? reviewClient.listReviewMergeTrains(request.connectionId, request.projectId, request.iid).catch(() => null) : null,
+      gitlab ? reviewClient.getReviewTodoState(request.connectionId, request.projectId, request.iid).catch(() => null) : null,
+    ]).then(([next, nextApproval, nextRelationships, nextTimeStats, nextDeployment, nextTrains, nextTodo]) => {
+      if (generation !== diffMetadataGeneration.current) return;
+      overviewLoaded.current = true;
+      setDetail(next);
+      setMergeRequests(items => items.map(item => mrKey(item) === mrKey(next) ? next : item));
+      setApproval(nextApproval);
+      setRelationships(nextRelationships);
+      setTimeStats(nextTimeStats);
+      setDeploymentSummary(nextDeployment);
+      setMergeTrains(nextTrains);
+      setTodoState(nextTodo);
+    }).catch(reason => {
+      if (generation === diffMetadataGeneration.current) throw reason;
+    }).finally(() => {
+      if (overviewRequest.current === pending) overviewRequest.current = null;
+    });
+    overviewRequest.current = pending;
+    return pending;
+  };
+
   useEffect(() => {
     const routed =
       selected && pendingRoute.current?.mergeRequestKey === mrKey(selected)
@@ -885,6 +928,9 @@ export function ReviewPanel({
         : null;
     const generation = ++diffLoadGeneration.current;
     const metadataGeneration = ++diffMetadataGeneration.current;
+    overviewLoaded.current = false;
+    overviewRequest.current = null;
+    diffRemoteVersion.current = null;
     diffRefreshRequest.current = null;
     setDiffRefreshing(false);
     setDiffRefreshError(null);
@@ -938,17 +984,11 @@ export function ReviewPanel({
       void (async () => {
         try {
           const value = await reviewClient.getReviewDiff(
-            selected.connectionId,
-            selected.projectId,
-            selected.iid,
-            routed.selection,
+            selected.connectionId, selected.projectId, selected.iid, routed.selection,
           );
-          if (
-            stopped ||
-            generation !== diffLoadGeneration.current ||
-            latestRouteRequestId.current !== routed.request.requestId
-          )
-            return;
+          if (stopped || generation !== diffLoadGeneration.current ||
+            latestRouteRequestId.current !== routed.request.requestId) return;
+          diffRemoteVersion.current = JSON.stringify([selected.diffRefs ?? null, selected.diffRefs ?? null]);
           const first = value.files[0] ?? null;
           setDiffSelection(routed.selection);
           setDiff(value);
@@ -958,42 +998,17 @@ export function ReviewPanel({
           pendingRoute.current = null;
           routeHandled.current?.({ request: routed.request, ok: true });
         } catch (reason) {
-          if (
-            stopped ||
-            generation !== diffLoadGeneration.current ||
-            latestRouteRequestId.current !== routed.request.requestId
-          )
-            return;
+          if (stopped || generation !== diffLoadGeneration.current ||
+            latestRouteRequestId.current !== routed.request.requestId) return;
           pendingRoute.current = null;
-          routeHandled.current?.({
-            request: routed.request,
-            ok: false,
-            error: formatError(reason),
-          });
+          routeHandled.current?.({ request: routed.request, ok: false, error: formatError(reason) });
         }
       })();
     }
     void Promise.all([
-      reviewClient
-        .getReviewMergeRequest(
-          selected.connectionId,
-          selected.projectId,
-          selected.iid,
-        )
-        .catch((reason) => {
-          if (routed) return selected;
-          throw reason;
-        }),
-      reviewClient
-        .getReviewApprovalState(
-          selected.connectionId,
-          selected.projectId,
-          selected.iid,
-        )
-        .catch((reason) => {
-          if (routed) return null;
-          throw reason;
-        }),
+      nextTab === "overview" ? loadOverview(selected, metadataGeneration).catch(reason => {
+        if (!stopped && metadataGeneration === diffMetadataGeneration.current) setError(formatError(reason));
+      }) : Promise.resolve(),
       reviewClient
         .listReviewCommits(
           selected.connectionId,
@@ -1021,94 +1036,19 @@ export function ReviewPanel({
           selected.iid,
         )
         .catch(() => []),
-      selected.forge !== "github"
-        ? reviewClient
-            .getReviewMergeRequestRelationships(
-              selected.connectionId,
-              selected.projectId,
-              selected.iid,
-            )
-            .catch(() => null)
-        : Promise.resolve(null),
-      selected.forge !== "github"
-        ? reviewClient
-            .getReviewMergeRequestTimeStats(
-              selected.connectionId,
-              selected.projectId,
-              selected.iid,
-            )
-            .catch(() => null)
-        : Promise.resolve(null),
-      selected.forge !== "github" && selected.sha
-        ? reviewClient
-            .getReviewDeploymentSummary(
-              selected.connectionId,
-              selected.projectId,
-              selected.sha,
-            )
-            .catch(() => null)
-        : Promise.resolve(null),
-      selected.forge !== "github"
-        ? reviewClient
-            .listReviewMergeTrains(
-              selected.connectionId,
-              selected.projectId,
-              selected.iid,
-            )
-            .catch(() => null)
-        : Promise.resolve(null),
-      selected.forge !== "github"
-        ? reviewClient
-            .getReviewTodoState(
-              selected.connectionId,
-              selected.projectId,
-              selected.iid,
-            )
-            .catch(() => null)
-        : Promise.resolve(null),
     ])
-      .then(
-        async ([
-          next,
-          nextApproval,
-          nextCommits,
-          nextVersions,
-          nextDiscussions,
-          nextRelationships,
-          nextTimeStats,
-          nextDeploymentSummary,
-          nextMergeTrains,
-          nextTodoState,
-        ]) => {
-          if (
-            !stopped &&
-            metadataGeneration === diffMetadataGeneration.current
-          ) {
-            setDetail(next);
-            setMergeRequests((items) =>
-              items.map((item) => (mrKey(item) === mrKey(next) ? next : item)),
-            );
-            setApproval(nextApproval);
-            setCommits(nextCommits);
-            setVersions(nextVersions);
-            setDiscussions(nextDiscussions);
-            setRelationships(nextRelationships);
-            setTimeStats(nextTimeStats);
-            setDeploymentSummary(nextDeploymentSummary);
-            setMergeTrains(nextMergeTrains);
-            setTodoState(nextTodoState);
-            setUnread((value) => Math.max(0, value - Number(selected.unread)));
-          }
-        },
-      )
-      .catch((reason) => {
-        if (stopped || metadataGeneration !== diffMetadataGeneration.current)
-          return;
-        setError(formatError(reason));
+      .then(([, nextCommits, nextVersions, nextDiscussions]) => {
+        if (stopped || metadataGeneration !== diffMetadataGeneration.current) return;
+        setCommits(nextCommits);
+        setVersions(nextVersions);
+        setDiscussions(nextDiscussions);
+        setUnread(value => Math.max(0, value - Number(selected.unread)));
+      })
+      .catch(reason => {
+        if (!stopped && metadataGeneration === diffMetadataGeneration.current) setError(formatError(reason));
       })
       .finally(() => {
-        if (!stopped && generation === diffLoadGeneration.current)
-          setBusy(null);
+        if (!stopped && generation === diffLoadGeneration.current) setBusy(null);
       });
     return () => {
       stopped = true;
@@ -1159,7 +1099,7 @@ export function ReviewPanel({
   }, [detail, pipelines, tab]);
 
   useEffect(() => {
-    if (!detail) return;
+    if (!detail || tab !== "overview" || !active || webLayout?.active === false) return;
     const status = detail.detailedMergeStatus ?? "";
     if (
       ![
@@ -1189,16 +1129,25 @@ export function ReviewPanel({
         });
     }, 10_000);
     return () => window.clearInterval(interval);
-  }, [detail]);
+  }, [detail, tab, active, webLayout?.active]);
 
   const loadSelectedDiff = async (
     selection: ReviewDiffSelection,
     refreshLatest = false,
   ) => {
     if (!detail) return;
+    const sameRevision = diff && diff.selection.mode === selection.mode &&
+      diff.selection.commitSha === selection.commitSha && diff.selection.versionId === selection.versionId;
+    const remoteVersion = JSON.stringify([selected?.diffRefs ?? null, detail.diffRefs ?? null]);
+    const whitespaceChanged = sameRevision &&
+      Boolean(diff.selection.ignoreWhitespace) !== Boolean(selection.ignoreWhitespace);
+    if (!refreshLatest && sameRevision && !whitespaceChanged &&
+      diffRemoteVersion.current === remoteVersion) return;
     if (refreshLatest && diffRefreshRequest.current != null) return;
     const generation = ++diffLoadGeneration.current;
     if (refreshLatest) {
+      overviewLoaded.current = false;
+      overviewRequest.current = null;
       diffRefreshRequest.current = generation;
       setDiffRefreshing(true);
     }
@@ -1209,11 +1158,6 @@ export function ReviewPanel({
     if (refreshLatest) {
       const metadataGeneration = ++diffMetadataGeneration.current;
       void Promise.allSettled([
-        reviewClient.getReviewMergeRequest(
-          detail.connectionId,
-          detail.projectId,
-          detail.iid,
-        ),
         reviewClient.listReviewCommits(
           detail.connectionId,
           detail.projectId,
@@ -1229,16 +1173,8 @@ export function ReviewPanel({
           detail.projectId,
           detail.iid,
         ),
-      ]).then(([nextDetail, nextCommits, nextVersions, nextDiscussions]) => {
+      ]).then(([nextCommits, nextVersions, nextDiscussions]) => {
         if (metadataGeneration !== diffMetadataGeneration.current) return;
-        if (nextDetail.status === "fulfilled") {
-          setDetail(nextDetail.value);
-          setMergeRequests((items) =>
-            items.map((item) =>
-              mrKey(item) === mrKey(nextDetail.value) ? nextDetail.value : item,
-            ),
-          );
-        }
         if (nextCommits.status === "fulfilled") setCommits(nextCommits.value);
         if (nextVersions.status === "fulfilled")
           setVersions(nextVersions.value);
@@ -1247,15 +1183,16 @@ export function ReviewPanel({
       });
     }
     try {
-      const value = await reviewClient.getReviewDiff(
-        detail.connectionId,
-        detail.projectId,
-        detail.iid,
-        selection,
-      );
+      const localReformat = !refreshLatest && whitespaceChanged;
+      const value = localReformat
+        ? { ...diff, selection, statsPending: false, files: await reviewClient.getReviewDiffStatistics(
+            detail.connectionId, detail.projectId, detail.iid, selection, diff.refs,
+          ) }
+        : await reviewClient.getReviewDiff(detail.connectionId, detail.projectId, detail.iid, selection);
       if (generation !== diffLoadGeneration.current) return;
+      if (!localReformat) diffRemoteVersion.current = remoteVersion;
       if (diff && diffSnapshotKey(diff) === diffSnapshotKey(value)) {
-        if (diff.commentable !== value.commentable) setDiff(value);
+        if (diff.commentable !== value.commentable) setDiff(current => current ? { ...current, commentable: value.commentable } : value);
         return;
       }
       const first =
@@ -1329,6 +1266,8 @@ export function ReviewPanel({
     setTab(next);
     if (!detail) return;
     setError(null);
+    const generation = diffMetadataGeneration.current;
+    const current = () => generation === diffMetadataGeneration.current;
     try {
       if (next === "changes") {
         await loadSelectedDiff(diffSelection);
@@ -1341,31 +1280,26 @@ export function ReviewPanel({
           1,
           50,
         );
-        setPipelines(page.items);
+        if (current()) setPipelines(page.items);
       }
       if (next === "commits" && contextCommits === undefined) {
-        setContextCommits(
-          await reviewClient.listReviewContextCommits(
-            detail.connectionId,
-            detail.projectId,
-            detail.iid,
-          ),
+        const commits = await reviewClient.listReviewContextCommits(
+          detail.connectionId, detail.projectId, detail.iid,
         );
+        if (current()) setContextCommits(commits);
       }
-      if (next === "changes" || next === "discussions") {
+      if (next === "overview") await loadOverview(detail, generation);
+      if (next === "discussions") {
         setBusy("discussions");
-        setDiscussions(
-          await reviewClient.listReviewDiscussions(
-            detail.connectionId,
-            detail.projectId,
-            detail.iid,
-          ),
+        const discussions = await reviewClient.listReviewDiscussions(
+          detail.connectionId, detail.projectId, detail.iid,
         );
+        if (current()) setDiscussions(discussions);
       }
     } catch (reason) {
-      setError(formatError(reason));
+      if (current()) setError(formatError(reason));
     } finally {
-      setBusy(null);
+      if (current()) setBusy(null);
     }
   };
 
@@ -2847,6 +2781,7 @@ export function ReviewPanel({
                     }
                     onSelect={(file) => diff && void loadPatch(diff, file)}
                     onPublished={recordPublishedDiscussion}
+                    onOpenFile={url => openReviewUrl(detail.connectionId, url, true)}
                   />
                 ) : (
                   <Discussions
@@ -6220,7 +6155,7 @@ function Commits({
   );
 }
 
-export interface WebsiteDiffSession { historical:boolean; links: {old:string;new:string}|null; snapshot: import("./types").WebsiteSnapshot; open: (url: string) => void; drafts: Map<string, string>; requests: Map<string,{key:string;id:string}> }
+export interface WebsiteDiffSession { historical:boolean; links: {old:string;new:string}|null; snapshot: import("./types").WebsiteSnapshot; open: (url: string, newTab?: boolean) => void; drafts: Map<string, string>; requests: Map<string,{key:string;id:string}> }
 export function Changes({
   website,
   embedded = false,
@@ -6246,6 +6181,7 @@ export function Changes({
   onSelectionChange,
   onSelect,
   onPublished,
+  onOpenFile,
 }: {
   onExit?: () => void;
   website?: WebsiteDiffSession;
@@ -6271,6 +6207,7 @@ export function Changes({
   onSelectionChange: (selection: ReviewDiffSelection) => void;
   onSelect: (file: DiffFile) => void;
   onPublished: (discussion: ReviewThread) => void;
+  onOpenFile?: (url: string) => Promise<void> | void;
 }) {
   const preparation = useDiffPreparation({
     connectionId: detail.connectionId, projectId: detail.projectId,
@@ -6287,7 +6224,10 @@ export function Changes({
     if (element) continuousFiles.current.set(diffFileKey(file), element);
     else continuousFiles.current.delete(diffFileKey(file));
   }, []);
-  const pendingFileJump = useRef<string | null>(null);
+  const [fileJump, setFileJump] = useState<{ key: string; request: number } | null>(null);
+  useDiffNavigation(continuousRoot, fileJump?.request ?? null, () => {
+    if (fileJump) continuousFiles.current.get(fileJump.key)?.scrollIntoView({ block: "start" });
+  });
   const continuousScrollFrame = useRef<number | null>(null);
   const [activeContinuousPath, setActiveContinuousPath] = useState<
     string | null
@@ -6305,6 +6245,7 @@ export function Changes({
   const [findNavigation, setFindNavigation] = useState<{
     key: string;
     matchId: string;
+    request: number;
   } | null>(null);
   const [findRequest, setFindRequest] = useState(0);
   useEffect(() => {
@@ -6315,11 +6256,8 @@ export function Changes({
   const selectChangedFile = useCallback(
     (file: DiffFile) => {
       if (continuous) {
-        pendingFileJump.current = diffFileKey(file);
+        setFileJump(current => ({ key: diffFileKey(file), request: (current?.request ?? 0) + 1 }));
         setActiveContinuousPath(file.newPath);
-        continuousFiles.current
-          .get(diffFileKey(file))
-          ?.scrollIntoView({ block: "start" });
       } else onSelect(file);
     },
     [continuous, onSelect],
@@ -6373,31 +6311,70 @@ export function Changes({
     | "viewed"
     | "unviewed"
   >("all");
-  const [fileContentCollapsed, setFileContentCollapsed] = useState(false);
   const [renderedImage, setRenderedImage] = useState(true);
   const [binaryErrors, setBinaryErrors] = useState<ImageErrors>({});
   const [binaryRevision, setBinaryRevision] = useState(0);
   const [renderedMarkdown, setRenderedMarkdown] = useState(false);
   const [commentPosition, setCommentPosition] =
     useState<SplitDiffLineSelection | null>(null);
-  const [viewedPaths, setViewedPaths] = useState<Set<string>>(new Set());
-  const setContinuousFileViewed = useCallback((path: string, next: boolean) => {
-    setViewedPaths(current => {
-      const updated = new Set(current);
-      if (next) updated.add(path);
-      else updated.delete(path);
-      return updated;
+  const viewedVersionId = diff ? diffViewedVersionKey(diff) : "";
+  const viewedScopeKey = JSON.stringify([
+    detail.connectionId,
+    detail.projectId,
+    detail.iid,
+    viewedVersionId,
+  ]);
+  const [fileReview, setFileReview] = useState({
+    scope: "",
+    viewed: new Set<string>(),
+    collapsed: new Set<string>(),
+    ready: false,
+  });
+  const viewedPaths = useMemo(
+    () => fileReview.scope === viewedScopeKey ? fileReview.viewed : new Set<string>(),
+    [fileReview.scope, fileReview.viewed, viewedScopeKey],
+  );
+  const collapsedPaths = useMemo(
+    () => fileReview.scope === viewedScopeKey ? fileReview.collapsed : new Set<string>(),
+    [fileReview.scope, fileReview.collapsed, viewedScopeKey],
+  );
+  const viewedReady = fileReview.scope === viewedScopeKey && fileReview.ready;
+  const fileContentCollapsed = !!selectedFile && collapsedPaths.has(selectedFile.newPath);
+  const setFileCollapsed = useCallback((path: string, collapsed: boolean) => {
+    setFileReview(current => {
+      if (current.scope !== viewedScopeKey || current.collapsed.has(path) === collapsed)
+        return current;
+      const paths = new Set(current.collapsed);
+      if (collapsed) paths.add(path);
+      else paths.delete(path);
+      return { ...current, collapsed: paths };
     });
-  }, []);
+  }, [viewedScopeKey]);
+  const setFileViewed = useCallback(async (path: string, viewed: boolean) => {
+    await reviewClient.setReviewFileViewed(
+      detail.connectionId, detail.projectId, detail.iid, viewedVersionId, path, viewed,
+    );
+    setFileReview(current => {
+      if (current.scope !== viewedScopeKey) return current;
+      const viewedPaths = new Set(current.viewed);
+      const collapsedPaths = new Set(current.collapsed);
+      if (viewed) {
+        viewedPaths.add(path);
+        collapsedPaths.add(path);
+      } else {
+        viewedPaths.delete(path);
+        collapsedPaths.delete(path);
+      }
+      return { ...current, viewed: viewedPaths, collapsed: collapsedPaths };
+    });
+  }, [detail.connectionId, detail.projectId, detail.iid, viewedVersionId, viewedScopeKey]);
   const [viewedBusy, setViewedBusy] = useState(false);
+  const [viewedError, setViewedError] = useState<string | null>(null);
   const [binaryBlobs, setBinaryBlobs] = useState<{
     old?: ReviewDiffBlob;
     new?: ReviewDiffBlob;
   }>({});
   const [binaryError, setBinaryError] = useState<string | null>(null);
-  const viewedVersionId = diff
-    ? (diff.selection.versionId ?? diff.refs.headSha)
-    : "";
   const stats = useMemo(() => patchStats(patch), [patch]);
   const inlineThreads = useMemo<SplitDiffInlineThread[]>(
     () =>
@@ -6425,7 +6402,6 @@ export function Changes({
     () => setCommentPosition(null),
     [selectedFile?.newPath, diff?.refs.baseSha, diff?.refs.headSha],
   );
-  useEffect(() => setFileContentCollapsed(false), [selectedFile?.newPath]);
   useEffect(() => {
     if (expandRequestId) setExpanded(true);
   }, [expandRequestId, continuous]);
@@ -6499,35 +6475,26 @@ export function Changes({
   ]);
   useEffect(() => {
     let active = true;
-    if (!diff || !viewedVersionId) {
-      setViewedPaths(new Set());
-      return () => {
-        active = false;
-      };
-    }
+    setFileReview({
+      scope: viewedScopeKey, viewed: new Set(), collapsed: new Set(), ready: false,
+    });
+    setViewedError(null);
+    if (!viewedVersionId) return;
     void reviewClient
       .listReviewViewedFiles(
-        detail.connectionId,
-        detail.projectId,
-        detail.iid,
-        viewedVersionId,
+        detail.connectionId, detail.projectId, detail.iid, viewedVersionId,
       )
       .then((paths) => {
-        if (active) setViewedPaths(new Set(paths));
+        if (active) setFileReview(current => ({
+          ...current, viewed: new Set(paths),
+          collapsed: new Set([...current.collapsed, ...paths]), ready: true,
+        }));
       })
       .catch(() => {
-        if (active) setViewedPaths(new Set());
+        if (active) setFileReview(current => ({ ...current, ready: true }));
       });
-    return () => {
-      active = false;
-    };
-  }, [
-    detail.connectionId,
-    detail.iid,
-    detail.projectId,
-    diff,
-    viewedVersionId,
-  ]);
+    return () => { active = false; };
+  }, [detail.connectionId, detail.iid, detail.projectId, viewedScopeKey, viewedVersionId]);
   useEffect(() => {
     const media = window.matchMedia("(max-width: 899px)");
     const update = () => setNarrowViewport(media.matches);
@@ -6674,16 +6641,12 @@ export function Changes({
         try {
           patches[key] =
             file.patch ??
-            (await reviewClient.getReviewDiffFilePatch(
-              detail.connectionId,
-              detail.projectId,
-              detail.iid,
-              file.oldPath,
-              file.newPath,
-              DEFAULT_DIFF_CONTEXT_LINES,
-              diff.selection,
-              diff.refs,
-            ));
+            (website
+              ? await reviewClient.websiteResource(website.snapshot, "context", {
+                  path: file.newPath, lines: DEFAULT_DIFF_CONTEXT_LINES,
+                  ignore: !!diff.selection.ignoreWhitespace,
+                })
+              : await preparation.requestPatch(file));
         } catch {
           failures += 1;
         }
@@ -6709,7 +6672,7 @@ export function Changes({
     detail.connectionId,
     detail.iid,
     detail.projectId,
-    diff,
+    preparation.requestPatch,
     findDiffKey,
     findIndexKey,
     findOpen,
@@ -6750,30 +6713,46 @@ export function Changes({
     findNavigationKey,
     findPatches,
   ]);
-  const currentFindMatch =
-    findPosition >= 0 ? (findMatches[findPosition] ?? null) : null;
+  const matched = findPosition >= 0 ? (findMatches[findPosition] ?? null) : null;
+  const currentFindMatch = matched ? {
+    ...matched,
+    id: JSON.stringify([matched.id, findQuery, findNavigation?.request ?? 0, findRequest]),
+  } : null;
   const moveFind = useCallback(
     (offset: number) => {
       if (!findMatches.length) return;
       const position =
         (findPosition + offset + findMatches.length) % findMatches.length;
-      setFindNavigation({
+      setFindNavigation(current => ({
         key: findNavigationKey,
         matchId: findMatches[position].id,
-      });
+        request: (current?.request ?? 0) + 1,
+      }));
     },
     [findMatches, findNavigationKey, findPosition],
   );
+  const revealedFind = useRef<string | null>(null);
   useEffect(() => {
-    if (!findOpen || !currentFindMatch || !diff) return;
+    if (!findOpen || !currentFindMatch || !diff) {
+      revealedFind.current = null;
+      return;
+    }
+    const request = JSON.stringify([findDiffKey, currentFindMatch.id]);
+    if (revealedFind.current === request) return;
+    revealedFind.current = request;
     const file = diff.files.find(
       (candidate) =>
         diffFindFileKey(candidate.oldPath, candidate.newPath) ===
         currentFindMatch.fileKey,
     );
     if (!file) return;
+    if (!continuous) {
+      setFileCollapsed(file.newPath, false);
+      setRenderedMarkdown(false);
+      setRenderedImage(false);
+    }
     if (continuous) {
-      pendingFileJump.current = null;
+      setFileJump(null);
       setActiveContinuousPath(file.newPath);
     } else if (
       !selectedFile ||
@@ -6784,10 +6763,12 @@ export function Changes({
   }, [
     continuous,
     currentFindMatch?.id,
+    findDiffKey,
     diff,
     findOpen,
     onSelect,
     selectedFile,
+    setFileCollapsed,
   ]);
   const trackActiveContinuousFile = useCallback(() => {
     if (continuousScrollFrame.current != null) return;
@@ -6827,18 +6808,6 @@ export function Changes({
   const selectedFileIndex = diff
     ? diff.files.findIndex((file) => file === selectedFile)
     : -1;
-  useEffect(() => {
-    if (!continuous) return;
-    // Loading nearby placeholders can change preceding file heights. Keep a
-    // tree jump anchored until the user starts scrolling or interacting.
-    const observer = new ResizeObserver(() => {
-      const target = pendingFileJump.current;
-      if (target)
-        continuousFiles.current.get(target)?.scrollIntoView({ block: "start" });
-    });
-    continuousFiles.current.forEach((element) => observer.observe(element));
-    return () => observer.disconnect();
-  }, [continuous, filteredFiles]);
   const navigateFile = useCallback(
     (offset: number) => {
       if (continuous) {
@@ -7001,6 +6970,24 @@ export function Changes({
           >
             {fileBrowserVisible ? "Hide files" : "Show files"}
           </button>
+          <button
+            className="icon-button h-8 w-8"
+            aria-label="Expand all files"
+            title="Expand all files"
+            onClick={() => setFileReview(current => ({ ...current, collapsed: new Set() }))}
+          >
+            <ChevronsUpDown className="h-4 w-4" />
+          </button>
+          <button
+            className="icon-button h-8 w-8"
+            aria-label="Collapse all files"
+            title="Collapse all files"
+            onClick={() => setFileReview(current => ({
+              ...current, collapsed: new Set(diff.files.map(file => file.newPath)),
+            }))}
+          >
+            <ChevronsDownUp className="h-4 w-4" />
+          </button>
           <label className="secondary-button h-8 cursor-pointer gap-1.5 text-xs">
             <input
               type="checkbox"
@@ -7065,6 +7052,11 @@ export function Changes({
             )}
           </button>
         </div>
+        {viewedError && (
+          <div role="alert" className="border-b px-3 py-2 text-sm text-destructive">
+            {viewedError}
+          </div>
+        )}
         {refreshError && (
           <div
             className="border-b px-3 py-2 text-sm text-destructive"
@@ -7075,7 +7067,7 @@ export function Changes({
         )}
         {findOpen && (
           <div
-            className="absolute right-4 top-14 z-40 flex h-10 items-center gap-1 rounded-lg border border-[color:var(--diff-border)] bg-[color:var(--diff-surface)] px-2 shadow-2xl"
+            className="flex min-h-10 shrink-0 items-center justify-end gap-1 border-b border-[color:var(--diff-border)] bg-[color:var(--diff-surface)] px-2"
             role="search"
             aria-label="Find in diff"
           >
@@ -7306,16 +7298,16 @@ export function Changes({
               className="scrollbar-thin min-h-0 min-w-0 overflow-auto bg-[color:var(--diff-background)] text-[color:var(--diff-code)]"
               aria-label="Continuous file diffs"
               onWheel={() => {
-                pendingFileJump.current = null;
+                setFileJump(null);
               }}
               onTouchStart={() => {
-                pendingFileJump.current = null;
+                setFileJump(null);
               }}
               onPointerDownCapture={() => {
-                pendingFileJump.current = null;
+                setFileJump(null);
               }}
               onKeyDown={() => {
-                pendingFileJump.current = null;
+                setFileJump(null);
               }}
               onScroll={trackActiveContinuousFile}
             >
@@ -7346,7 +7338,11 @@ export function Changes({
                   viewMode={viewMode}
                   onPublished={onPublished}
                   viewed={viewedPaths.has(file.newPath)}
-                  onViewed={setContinuousFileViewed}
+                  viewedReady={viewedReady}
+                  onViewed={setFileViewed}
+                  collapsed={collapsedPaths.has(file.newPath)}
+                  onCollapsed={setFileCollapsed}
+                  onOpenFile={website ? url => website.open(url, true) : onOpenFile}
                 />
               ))}
               {!filteredFiles.length && (
@@ -7382,6 +7378,10 @@ export function Changes({
                     −{selectedFile.deletions ?? stats.deletions}
                   </span>
                 )}
+                {selectedFile && onOpenFile && (
+                  <ViewFileButton file={selectedFile} connectionId={detail.connectionId}
+                    projectId={detail.projectId} refs={diff.refs} onOpen={onOpenFile} />
+                )}
                 {selectedFile && diff.files.length > 1 && (
                   <div className="flex items-center gap-1">
                     <button
@@ -7408,7 +7408,7 @@ export function Changes({
                 {selectedFile && (
                   <button
                     className="flex h-7 items-center rounded-md border border-[color:var(--diff-border)] px-2 text-[11px] text-[color:var(--diff-muted)] hover:bg-[color:var(--diff-hover)] hover:text-[color:var(--diff-code)]"
-                    onClick={() => setFileContentCollapsed((value) => !value)}
+                    onClick={() => setFileCollapsed(selectedFile.newPath, !fileContentCollapsed)}
                   >
                     {fileContentCollapsed
                       ? "Show file contents"
@@ -7422,34 +7422,18 @@ export function Changes({
                         ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                         : "border-[color:var(--diff-border)] text-[color:var(--diff-muted)]"
                     }`}
-                    disabled={viewedBusy}
+                    disabled={viewedBusy || !viewedReady}
+                    aria-pressed={viewedPaths.has(selectedFile.newPath)}
                     title="Viewed state is stored on this device only"
                     onClick={async () => {
                       const path = selectedFile.newPath;
                       const next = !viewedPaths.has(path);
                       setViewedBusy(true);
-                      setViewedPaths((current) => {
-                        const updated = new Set(current);
-                        if (next) updated.add(path);
-                        else updated.delete(path);
-                        return updated;
-                      });
+                      setViewedError(null);
                       try {
-                        await reviewClient.setReviewFileViewed(
-                          detail.connectionId,
-                          detail.projectId,
-                          detail.iid,
-                          viewedVersionId,
-                          path,
-                          next,
-                        );
-                      } catch {
-                        setViewedPaths((current) => {
-                          const updated = new Set(current);
-                          if (next) updated.delete(path);
-                          else updated.add(path);
-                          return updated;
-                        });
+                        await setFileViewed(path, next);
+                      } catch (reason) {
+                        setViewedError(formatError(reason));
                       } finally {
                         setViewedBusy(false);
                       }
@@ -7496,32 +7480,74 @@ export function Changes({
                   </div>
                 )}
               <div className="min-h-0 flex-1">
-                {fileContentCollapsed && selectedFile ? (
+                {fileContentCollapsed && selectedFile && (
                   <div className="grid h-full place-items-center text-sm text-[color:var(--diff-muted)]">
                     File contents collapsed.
                   </div>
-                ) : busy === "patch" && !patch ? (
-                  <Loading label="Loading exact local file…" />
-                ) : !selectedFile ? (
-                  <div className="grid h-full place-items-center text-sm text-[color:var(--diff-muted)]">
-                    No changed files.
-                  </div>
-                ) : isUnchangedRename(selectedFile) && !(renderedImage && isImageDiffFile(selectedFile)) ? (
-                  <RenameNotice file={selectedFile} />
-                ) : selectedFile.binary || (renderedImage && isImageDiffFile(selectedFile)) ? (
-                  <BinaryDiffPreview key={diffSnapshotKey(diff)+selectedFile.newPath+binaryRevision} blobs={binaryBlobs} error={binaryError} errors={binaryErrors} sides={imageDiffSides(selectedFile)} onRetry={()=>setBinaryRevision(v=>v+1)} />
-                ) : selectedFile.tooLarge ? (
-                  <div className="p-6 text-sm">
-                    This file exceeds the display limit and the exact local
-                    object was unavailable.
-                  </div>
-                ) : renderedMarkdown && isMarkdownDiffFile(selectedFile) ? (
-                  <div className="scrollbar-thin h-full overflow-auto">
-                    <MergeRequestMarkdownDiff
-                      detail={detail}
-                      diff={diff}
-                      file={selectedFile}
-                      commentable={diff.commentable}
+                )}
+                <div hidden={fileContentCollapsed} className="h-full">
+                  {busy === "patch" && !patch ? (
+                    <Loading label="Loading exact local file…" />
+                  ) : !selectedFile ? (
+                    <div className="grid h-full place-items-center text-sm text-[color:var(--diff-muted)]">
+                      No changed files.
+                    </div>
+                  ) : isUnchangedRename(selectedFile) && !(renderedImage && isImageDiffFile(selectedFile)) ? (
+                    <RenameNotice file={selectedFile} />
+                  ) : selectedFile.binary || (renderedImage && isImageDiffFile(selectedFile)) ? (
+                    <BinaryDiffPreview key={diffSnapshotKey(diff)+selectedFile.newPath+binaryRevision} blobs={binaryBlobs} error={binaryError} errors={binaryErrors} sides={imageDiffSides(selectedFile)} onRetry={()=>setBinaryRevision(v=>v+1)} />
+                  ) : selectedFile.tooLarge ? (
+                    <div className="p-6 text-sm">
+                      This file exceeds the display limit and the exact local
+                      object was unavailable.
+                    </div>
+                  ) : renderedMarkdown && isMarkdownDiffFile(selectedFile) ? (
+                    <div className="scrollbar-thin h-full overflow-auto">
+                      <MergeRequestMarkdownDiff
+                        detail={detail}
+                        diff={diff}
+                        file={selectedFile}
+                        commentable={diff.commentable}
+                        selection={commentPosition}
+                        onSelectLine={
+                          diff.commentable
+                            ? (point, extend) =>
+                                setCommentPosition((current) =>
+                                  extend && current?.start.side === point.side
+                                    ? { start: current.start, end: point }
+                                    : { start: point, end: point },
+                                )
+                            : undefined
+                        }
+                        inlineThreads={diff.commentable ? inlineThreads : []}
+                        inlineEditor={
+                          diff.commentable && commentPosition != null ? (
+                            <InlineCommentComposer
+                              detail={detail}
+                              diff={diff}
+                              file={selectedFile}
+                              selection={commentPosition}
+                              onPublished={onPublished}
+                              onCancel={() => setCommentPosition(null)}
+                            />
+                          ) : undefined
+                        }
+                      />
+                    </div>
+                  ) : viewMode === "side-by-side" ? (
+                    <ReviewSplitDiff
+                      path={selectedFile.newPath}
+                      patch={patch}
+                      findQuery={findOpen ? findQuery : ""}
+                      findMatch={
+                        currentFindMatch?.fileKey ===
+                        diffFindFileKey(
+                          selectedFile.oldPath,
+                          selectedFile.newPath,
+                        )
+                          ? currentFindMatch
+                          : null
+                      }
                       selection={commentPosition}
                       onSelectLine={
                         diff.commentable
@@ -7533,6 +7559,9 @@ export function Changes({
                               )
                           : undefined
                       }
+                      canExpandContext={canExpandContext}
+                      contextBusy={busy === "patch-context"}
+                      onExpandContext={onExpandContext}
                       inlineThreads={diff.commentable ? inlineThreads : []}
                       inlineEditor={
                         diff.commentable && commentPosition != null ? (
@@ -7547,64 +7576,22 @@ export function Changes({
                         ) : undefined
                       }
                     />
-                  </div>
-                ) : viewMode === "side-by-side" ? (
-                  <ReviewSplitDiff
-                    path={selectedFile.newPath}
-                    patch={patch}
-                    findQuery={findOpen ? findQuery : ""}
-                    findMatch={
-                      currentFindMatch?.fileKey ===
-                      diffFindFileKey(
-                        selectedFile.oldPath,
-                        selectedFile.newPath,
-                      )
-                        ? currentFindMatch
-                        : null
-                    }
-                    selection={commentPosition}
-                    onSelectLine={
-                      diff.commentable
-                        ? (point, extend) =>
-                            setCommentPosition((current) =>
-                              extend && current?.start.side === point.side
-                                ? { start: current.start, end: point }
-                                : { start: point, end: point },
-                            )
-                        : undefined
-                    }
-                    canExpandContext={canExpandContext}
-                    contextBusy={busy === "patch-context"}
-                    onExpandContext={onExpandContext}
-                    inlineThreads={diff.commentable ? inlineThreads : []}
-                    inlineEditor={
-                      diff.commentable && commentPosition != null ? (
-                        <InlineCommentComposer
-                          detail={detail}
-                          diff={diff}
-                          file={selectedFile}
-                          selection={commentPosition}
-                          onPublished={onPublished}
-                          onCancel={() => setCommentPosition(null)}
-                        />
-                      ) : undefined
-                    }
-                  />
-                ) : (
-                  <UnifiedDiff
-                    patch={patch}
-                    findQuery={findOpen ? findQuery : ""}
-                    findMatch={
-                      currentFindMatch?.fileKey ===
-                      diffFindFileKey(
-                        selectedFile.oldPath,
-                        selectedFile.newPath,
-                      )
-                        ? currentFindMatch
-                        : null
-                    }
-                  />
-                )}
+                  ) : (
+                    <UnifiedDiff
+                      patch={patch}
+                      findQuery={findOpen ? findQuery : ""}
+                      findMatch={
+                        currentFindMatch?.fileKey ===
+                        diffFindFileKey(
+                          selectedFile.oldPath,
+                          selectedFile.newPath,
+                        )
+                          ? currentFindMatch
+                          : null
+                      }
+                    />
+                  )}
+                </div>
               </div>
               {selectedFile &&
                 !selectedFile.binary &&
@@ -7643,6 +7630,10 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   onPublished,
   viewed,
   onViewed,
+  viewedReady,
+  collapsed,
+  onCollapsed,
+  onOpenFile,
 }: {
   website?: WebsiteDiffSession;
   detail: ReviewRequest;
@@ -7659,11 +7650,14 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   viewMode: "side-by-side" | "unified";
   onPublished: (discussion: ReviewThread) => void;
   viewed: boolean;
-  onViewed: (path: string, viewed: boolean) => void;
+  onViewed: (path: string, viewed: boolean) => Promise<void>;
+  viewedReady: boolean;
+  collapsed: boolean;
+  onCollapsed: (path: string, collapsed: boolean) => void;
+  onOpenFile?: (url: string) => Promise<void> | void;
 }) {
   const host = useRef<HTMLElement | null>(null);
   const [visible, setVisible] = useState(initial);
-  const [collapsed, setCollapsed] = useState(false);
   const [patch, setPatch] = useState<string | null>(
     file.patch ?? indexedPatch ?? null,
   );
@@ -7671,6 +7665,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
   const [viewedBusy, setViewedBusy] = useState(false);
+  const [viewedError, setViewedError] = useState<string | null>(null);
   const [renderedImage, setRenderedImage] = useState(true);
   const [imageErrors, setImageErrors] = useState<ImageErrors>({});
   const [renderedMarkdown, setRenderedMarkdown] = useState(false);
@@ -7683,8 +7678,10 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   useEffect(() => {
     if (!findMatch) return;
     setVisible(true);
-    setCollapsed(false);
-  }, [findMatch?.id]);
+    setRenderedMarkdown(false);
+    setRenderedImage(false);
+    onCollapsed(file.newPath, false);
+  }, [findMatch?.id, file.newPath, onCollapsed]);
   useEffect(() => {
     if (
       indexedPatch != null &&
@@ -7836,7 +7833,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
           aria-label={`${collapsed ? "Expand" : "Collapse"} diff for ${file.newPath}`}
           title={`${collapsed ? "Expand" : "Collapse"} diff for ${file.newPath}`}
           aria-expanded={!collapsed}
-          onClick={() => setCollapsed((value) => !value)}
+          onClick={() => onCollapsed(file.newPath, !collapsed)}
         >
           <span aria-hidden="true">{collapsed ? "▸" : "▾"}</span>
         </button>
@@ -7857,23 +7854,20 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
             </span>
           </>
         )}
+        {onOpenFile && <ViewFileButton file={file} connectionId={detail.connectionId}
+          projectId={detail.projectId} refs={diff.refs} links={website?.links} onOpen={onOpenFile} />}
         <button
           className="rounded border border-[color:var(--diff-border)] px-2 py-1 text-xs"
-          disabled={viewedBusy}
+          disabled={viewedBusy || !viewedReady}
+          aria-pressed={viewed}
+          title="Viewed state is stored on this device only"
           onClick={async () => {
             setViewedBusy(true);
+            setViewedError(null);
             try {
-              await reviewClient.setReviewFileViewed(
-                detail.connectionId,
-                detail.projectId,
-                detail.iid,
-                diff.selection.versionId ?? diff.refs.headSha,
-                file.newPath,
-                !viewed,
-              );
-              onViewed(file.newPath, !viewed);
+              await onViewed(file.newPath, !viewed);
             } catch (reason) {
-              setError(formatError(reason));
+              setViewedError(formatError(reason));
             } finally {
               setViewedBusy(false);
             }
@@ -7881,138 +7875,137 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
         >
           {viewed ? "Viewed locally" : "Mark viewed"}
         </button>
-        {isImageDiffFile(file) && !file.binary && <ImagePreviewToggle active={renderedImage} onToggle={()=>{setRenderedImage(v=>!v);setVisible(true);setCollapsed(false);}} />}
+        {isImageDiffFile(file) && !file.binary && <ImagePreviewToggle active={renderedImage} onToggle={()=>{setRenderedImage(v=>!v);setVisible(true);onCollapsed(file.newPath, false);}} />}
         {isMarkdownDiffFile(file) && !isUnchangedRename(file) && (
           <RenderedMarkdownToggle
             active={renderedMarkdown}
             onToggle={() => {
               setRenderedMarkdown((value) => !value);
-              setCollapsed(false);
+              onCollapsed(file.newPath, false);
               setVisible(true);
             }}
           />
         )}
       </header>
-      {!collapsed && (
-        <>
-          {error && (
-            <div
-              role="alert"
-              className="flex gap-2 p-3 text-sm text-[color:var(--diff-removed)]"
+      {viewedError && <div role="alert" className="p-3 text-sm text-[color:var(--diff-removed)]">{viewedError}</div>}
+      <div hidden={collapsed}>
+        {error && (
+          <div
+            role="alert"
+            className="flex gap-2 p-3 text-sm text-[color:var(--diff-removed)]"
+          >
+            <span>{error}</span>
+            <button
+              className="underline"
+              onClick={() => setRevision((value) => value + 1)}
             >
-              <span>{error}</span>
-              <button
-                className="underline"
-                onClick={() => setRevision((value) => value + 1)}
-              >
-                Retry
-              </button>
-            </div>
-          )}
-          {isUnchangedRename(file) && !(renderedImage && isImageDiffFile(file)) ? (
-            <RenameNotice file={file} />
-          ) : !visible ? (
-            <div className="h-48 p-4 text-xs text-[color:var(--diff-muted)]">
-              Scroll to load this file…
-            </div>
-          ) : file.tooLarge ? (
-            <p className="p-6 text-sm">This file exceeds the display limit.</p>
-          ) : file.binary || (renderedImage && isImageDiffFile(file)) ? (
-            <div className="h-80">
-              <BinaryDiffPreview key={revision} blobs={blobs} error={error} errors={imageErrors} sides={imageDiffSides(file)} onRetry={()=>setRevision(v=>v+1)} />
-            </div>
-          ) : website && renderedMarkdown && isMarkdownDiffFile(file) ? (
-            <MarkdownRenderedDiff cacheKey={JSON.stringify([website.snapshot,file.newPath])} oldPath={file.oldPath} newPath={file.newPath}
-              loadDiff={() => reviewClient.websiteResource(website.snapshot, "markdown", {path:file.newPath})}
-              loadImage={async (path,side) => (await reviewClient.websiteResource(website.snapshot, "image", {path,side})).dataUrl}
-              repoLinkBase={website.links} onOpenLink={website.open} commentable={!website.historical} selection={position} onSelectLine={website.historical ? undefined : selectWebLine} inlineThreads={diff.commentable ? threads : []} inlineEditor={webEditor} />
-          ) : renderedMarkdown && isMarkdownDiffFile(file) ? (
-            <MergeRequestMarkdownDiff
-              detail={detail}
-              diff={diff}
-              file={file}
-              commentable={diff.commentable}
-              selection={position}
-              onSelectLine={
-                diff.commentable
-                  ? (point, extend) =>
-                      setPosition((current) =>
-                        extend && current?.start.side === point.side
-                          ? { start: current.start, end: point }
-                          : { start: point, end: point },
-                      )
-                  : undefined
-              }
-              inlineThreads={diff.commentable ? threads : []}
-              inlineEditor={
-                diff.commentable && position ? (
-                  <InlineCommentComposer
-                    detail={detail}
-                    diff={diff}
-                    file={file}
-                    selection={position}
-                    onPublished={onPublished}
-                    onCancel={() => setPosition(null)}
-                  />
-                ) : undefined
-              }
-            />
-          ) : patch == null ? (
-            <div className="h-32 p-4 text-sm">
-              {busy ? "Loading exact local file…" : "File patch unavailable."}
-            </div>
-          ) : viewMode === "unified" ? (
-            <UnifiedDiff
-              patch={patch}
-              findQuery={findQuery}
-              findMatch={findMatch}
-              onSelectLine={website && !website.historical ? selectWebLine : undefined}
-              inlineEditor={webEditor}
-              inlineThreads={website && diff.commentable ? threads : []}
-              selection={position}
-            />
-          ) : (
-            <ReviewSplitDiff
-              path={file.newPath}
-              patch={patch}
-              scrollRoot={root}
-              selection={position}
-              findQuery={findQuery}
-              findMatch={findMatch}
-              onSelectLine={
-                diff.commentable
-                  ? (point, extend) =>
-                      setPosition((current) =>
-                        extend && current?.start.side === point.side
-                          ? { start: current.start, end: point }
-                          : { start: point, end: point },
-                      )
-                  : website && !website.historical ? selectWebLine : undefined
-              }
-              inlineThreads={diff.commentable ? threads : []}
-              canExpandContext={context < MAX_DIFF_CONTEXT_LINES}
-              contextBusy={busy}
-              onExpandContext={() =>
-                setContext((value) =>
-                  Math.min(MAX_DIFF_CONTEXT_LINES, value + DIFF_CONTEXT_STEP),
-                )
-              }
-              inlineEditor={
-                website ? webEditor : diff.commentable && position ? (
-                  <InlineCommentComposer
-                    detail={detail}
-                    diff={diff}
-                    file={file}
-                    selection={position}
-                    onPublished={onPublished}
-                    onCancel={() => setPosition(null)}
-                  />
-                ) : webEditor
-              }
-            />
-          )}
-        </>
-      )}
+              Retry
+            </button>
+          </div>
+        )}
+        {isUnchangedRename(file) && !(renderedImage && isImageDiffFile(file)) ? (
+          <RenameNotice file={file} />
+        ) : !visible ? (
+          <div className="h-48 p-4 text-xs text-[color:var(--diff-muted)]">
+            Scroll to load this file…
+          </div>
+        ) : file.tooLarge ? (
+          <p className="p-6 text-sm">This file exceeds the display limit.</p>
+        ) : file.binary || (renderedImage && isImageDiffFile(file)) ? (
+          <div className="h-80">
+            <BinaryDiffPreview key={revision} blobs={blobs} error={error} errors={imageErrors} sides={imageDiffSides(file)} onRetry={()=>setRevision(v=>v+1)} />
+          </div>
+        ) : website && renderedMarkdown && isMarkdownDiffFile(file) ? (
+          <MarkdownRenderedDiff cacheKey={JSON.stringify([website.snapshot,file.newPath])} oldPath={file.oldPath} newPath={file.newPath}
+            loadDiff={() => reviewClient.websiteResource(website.snapshot, "markdown", {path:file.newPath})}
+            loadImage={async (path,side) => (await reviewClient.websiteResource(website.snapshot, "image", {path,side})).dataUrl}
+            repoLinkBase={website.links} onOpenLink={website.open} commentable={!website.historical} selection={position} onSelectLine={website.historical ? undefined : selectWebLine} inlineThreads={diff.commentable ? threads : []} inlineEditor={webEditor} />
+        ) : renderedMarkdown && isMarkdownDiffFile(file) ? (
+          <MergeRequestMarkdownDiff
+            detail={detail}
+            diff={diff}
+            file={file}
+            commentable={diff.commentable}
+            selection={position}
+            onSelectLine={
+              diff.commentable
+                ? (point, extend) =>
+                    setPosition((current) =>
+                      extend && current?.start.side === point.side
+                        ? { start: current.start, end: point }
+                        : { start: point, end: point },
+                    )
+                : undefined
+            }
+            inlineThreads={diff.commentable ? threads : []}
+            inlineEditor={
+              diff.commentable && position ? (
+                <InlineCommentComposer
+                  detail={detail}
+                  diff={diff}
+                  file={file}
+                  selection={position}
+                  onPublished={onPublished}
+                  onCancel={() => setPosition(null)}
+                />
+              ) : undefined
+            }
+          />
+        ) : patch == null ? (
+          <div className="h-32 p-4 text-sm">
+            {busy ? "Loading exact local file…" : "File patch unavailable."}
+          </div>
+        ) : viewMode === "unified" ? (
+          <UnifiedDiff
+            patch={patch}
+            findQuery={findQuery}
+            findMatch={findMatch}
+            onSelectLine={website && !website.historical ? selectWebLine : undefined}
+            inlineEditor={webEditor}
+            inlineThreads={website && diff.commentable ? threads : []}
+            selection={position}
+          />
+        ) : (
+          <ReviewSplitDiff
+            path={file.newPath}
+            patch={patch}
+            scrollRoot={root}
+            selection={position}
+            findQuery={findQuery}
+            findMatch={findMatch}
+            onSelectLine={
+              diff.commentable
+                ? (point, extend) =>
+                    setPosition((current) =>
+                      extend && current?.start.side === point.side
+                        ? { start: current.start, end: point }
+                        : { start: point, end: point },
+                    )
+                : website && !website.historical ? selectWebLine : undefined
+            }
+            inlineThreads={diff.commentable ? threads : []}
+            canExpandContext={context < MAX_DIFF_CONTEXT_LINES}
+            contextBusy={busy}
+            onExpandContext={() =>
+              setContext((value) =>
+                Math.min(MAX_DIFF_CONTEXT_LINES, value + DIFF_CONTEXT_STEP),
+              )
+            }
+            inlineEditor={
+              website ? webEditor : diff.commentable && position ? (
+                <InlineCommentComposer
+                  detail={detail}
+                  diff={diff}
+                  file={file}
+                  selection={position}
+                  onPublished={onPublished}
+                  onCancel={() => setPosition(null)}
+                />
+              ) : webEditor
+            }
+          />
+        )}
+      </div>
     </section>
   );
 });
@@ -8643,12 +8636,11 @@ export function UnifiedDiff({
 }) {
   const rows = useMemo(() => parseUnifiedDiff(patch), [patch]);
   const root = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!findMatch) return;
+  useDiffNavigation(root, findMatch?.id ?? null, () => {
     root.current
       ?.querySelector<HTMLElement>("[data-diff-find-current='true']")
       ?.scrollIntoView({ block: "center", inline: "nearest" });
-  }, [findMatch?.id]);
+  });
   const activeStart = (side: "old" | "new", line: number | null) =>
     findMatch?.side === side && findMatch.line === line
       ? findMatch.start
@@ -8659,6 +8651,7 @@ export function UnifiedDiff({
       data-diff-viewport
       className="scrollbar-thin h-full overflow-auto font-mono text-xs"
     >
+      <div>
       {rows.flatMap((row) => {
         if (row.kind === "hunk")
           return [
@@ -8731,6 +8724,7 @@ export function UnifiedDiff({
           />,
         ];
       })}
+      </div>
     </div>
   );
 }
@@ -10632,6 +10626,16 @@ function diffPatchCacheKey(
     diffFileKey(value),
     diffSnapshotKey(diff),
     contextLines,
+  ]);
+}
+function diffViewedVersionKey(diff: DiffSnapshot) {
+  return JSON.stringify([
+    diff.refs.baseSha,
+    diff.refs.startSha,
+    diff.refs.headSha,
+    diff.selection.mode,
+    diff.selection.commitSha ?? null,
+    diff.selection.versionId ?? null,
   ]);
 }
 function diffSnapshotKey(diff: DiffSnapshot) {

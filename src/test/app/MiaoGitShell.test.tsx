@@ -25,7 +25,7 @@ const connection: Connection = {
 vi.mock("../../features/review/ReviewPanel", async importOriginal => ({
   ...await importOriginal<typeof import("../../features/review/ReviewPanel")>(),
   ReviewPanel: ({
-    active = true, onConnectionChange, routeRequest,
+    active = true, onConnectionChange, routeRequest, onOpenWebUrl,
   }: {
     active?: boolean;
     onConnectionChange?: (
@@ -33,14 +33,16 @@ vi.mock("../../features/review/ReviewPanel", async importOriginal => ({
       all: Connection[],
     ) => void;
     routeRequest?: { pageId: string };
+    onOpenWebUrl?: (connectionId: string, url: string, newTab?: boolean) => void;
   }) => {
     const [draft, setDraft] = useState("");
     useEffect(
       () => onConnectionChange?.(connection, [connection]),
       [onConnectionChange],
     );
-    if (routeRequest) return <section aria-label={`Native diff for ${routeRequest.pageId}`}><input aria-label="Native draft" value={draft} onChange={event => setDraft(event.target.value)} /></section>;
-    return <div data-active={active}>Native reviews</div>;
+    const viewFile = <button onClick={() => onOpenWebUrl?.("site", `https://gitlab.example.test/team/repo/-/blob/${"b".repeat(40)}/src/main.ts`, true)}>View native file</button>;
+    if (routeRequest) return <section aria-label={`Native diff for ${routeRequest.pageId}`}><input aria-label="Native draft" value={draft} onChange={event => setDraft(event.target.value)} />{viewFile}</section>;
+    return <div data-active={active}>Native reviews{viewFile}</div>;
   },
 }));
 
@@ -248,6 +250,38 @@ describe("MiaoGit shell", () => {
       rect.mockRestore();
       localStorage.removeItem("miaogit.web-pages");
     }
+  });
+
+  it.each(["website", "aggregate"])("opens View file in a new website tab and retains the %s review", async (workspace) => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const show = vi.spyOn(client, "showReviewWebPanel");
+    const navigate = vi.spyOn(client, "navigateReviewWebPanel");
+    const external = vi.spyOn(client, "openReviewExternal");
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    storedPages();
+    try {
+      render(<MiaoGitShell />);
+      await waitFor(() => expect(show).toHaveBeenCalled());
+      if (workspace === "website") {
+        act(() => client.gitlabLocalDiffListeners.forEach(report => report({ requestId: "view-file-main", connectionId: "site", pageId: "main", url: connection.baseUrl + "/team/repo/-/merge_requests/4/diffs" })));
+        await userEvent.type(await screen.findByRole("textbox", { name: "Native draft" }), "Keep this draft");
+      } else await userEvent.click(screen.getByRole("button", { name: "Aggregated reviews" }));
+      await userEvent.click(await screen.findByRole("button", { name: "View native file" }));
+      await waitFor(() => expect(restoreTabs("site").pages).toHaveLength(4));
+      const newPage = restoreTabs("site").activePageId;
+      expect(newPage).not.toBe("main");
+      await waitFor(() => expect(navigate).toHaveBeenCalledWith("site", newPage,
+        `https://gitlab.example.test/team/repo/-/blob/${"b".repeat(40)}/src/main.ts`, false));
+      expect(external).not.toHaveBeenCalled();
+      if (workspace === "website") {
+        act(() => client.webTabShortcutListeners.forEach(report => report(1)));
+        expect(await screen.findByRole("textbox", { name: "Native draft" })).toHaveValue("Keep this draft");
+      } else {
+        await userEvent.click(screen.getByRole("button", { name: "Aggregated reviews" }));
+        expect(await screen.findByText("Native reviews")).toBeVisible();
+      }
+    } finally { rect.mockRestore(); localStorage.clear(); }
   });
 
   it("retains the native diff and its draft while switching website tabs with the panel open or collapsed", async () => {

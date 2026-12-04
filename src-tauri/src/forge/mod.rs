@@ -387,6 +387,7 @@ impl ForgeService {
             )?;
         }
         self.db.review_cache_put(&request)?;
+        self.db.review_mark_request_read(id, repo, n)?;
         Ok(DiffSnapshot {
             source: "local_git".into(),
             completeness: "complete".into(),

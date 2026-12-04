@@ -3,6 +3,7 @@ import { Loader2, X } from 'lucide-react';
 
 import { reviewClient } from "./client";
 import type { ReviewCommitDiff, ReviewDiffBlob, DiffFile, ReviewLocalDiffRequest } from './types';
+import { ViewFileButton } from "./ViewFileButton";
 import { ReviewFileTree } from './ReviewFileTree';
 import { UnifiedDiff, type ReviewPanelRouteResult } from './ReviewPanel';
 import { ImageDiffPreview as BinaryDiffPreview, ImagePreviewToggle, imageDiffSides, isImageDiffFile, type ImageErrors } from "./ImageDiffPreview";
@@ -14,10 +15,11 @@ import {
   type RenderedMarkdownSide,
 } from './MarkdownDiff';
 
-export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit, active = true }: {
+export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit, onOpenWebUrl, active = true }: {
   request: ReviewLocalDiffRequest;
   onRouteHandled: (result: ReviewPanelRouteResult) => void;
   onExit: () => void;
+  onOpenWebUrl?: (connectionId: string, url: string, newTab?: boolean) => Promise<void> | void;
   active?: boolean;
 }) {
   const handled = useRef(onRouteHandled);
@@ -47,8 +49,18 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit, active 
     value.commit.id, value.diff.selection.ignoreWhitespace, file.oldPath, file.newPath, lines,
   ]);
 
-  const [repoLinks,setRepoLinks]=useState<{old:string;new:string}|null>(null);
-  useEffect(()=>{if(!data)return;let stopped=false;void reviewClient.getFileLinks(request.connectionId,data.projectId,data.diff.refs).then(v=>{if(!stopped)setRepoLinks(v);}).catch(()=>undefined);return()=>{stopped=true;};},[request.connectionId,data]);
+  const [repoLinks, setRepoLinks] = useState<{old:string;new:string} | null>(null);
+  const [repoLinksRequest, setRepoLinksRequest] = useState<Promise<{old:string;new:string}>>();
+  useEffect(() => {
+    if (!data) return;
+    let stopped = false;
+    const pending = reviewClient.getFileLinks(request.connectionId, data.projectId, data.diff.refs);
+    setRepoLinksRequest(pending);
+    void pending.then(value => { if (!stopped) setRepoLinks(value); }).catch(() => {
+      if (!stopped) setRepoLinksRequest(undefined);
+    });
+    return () => { stopped = true; };
+  }, [request.connectionId, data]);
   useEffect(() => {
     let stopped = false;
     setData(null);
@@ -156,6 +168,8 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit, active 
       <main className="flex min-w-0 flex-1 flex-col bg-[color:var(--diff-background)] text-[color:var(--diff-code)]">
         {selected && <header className="flex min-w-0 items-center gap-2 border-b border-[color:var(--diff-border)] px-3 py-2">
           <span className="min-w-0 flex-1 cursor-text select-text truncate font-mono text-xs" title={diffFileLabel(selected)}>{diffFileLabel(selected)}</span><FileChangeBadge file={selected} />
+          <ViewFileButton file={selected} connectionId={request.connectionId} projectId={data.projectId} refs={data.diff.refs} links={repoLinks ?? repoLinksRequest}
+            onOpen={url => onOpenWebUrl ? onOpenWebUrl(request.connectionId, url, true) : reviewClient.openReviewExternal(request.connectionId, url)} />
           {!selected.binary && !selected.tooLarge && !isUnchangedRename(selected) && <button className="secondary-button h-7 text-xs" disabled={busy || context >= 10_000} onClick={() => setContext((value) => Math.min(10_000, value + 20))}>More context</button>}
           {isImageDiffFile(selected) && !selected.binary && <ImagePreviewToggle active={renderedImage} onToggle={()=>setRenderedImage(v=>!v)} /> }
           {isMarkdownDiffFile(selected) && !isUnchangedRename(selected) && <RenderedMarkdownToggle active={renderedMarkdown} onToggle={() => setRenderedMarkdown((value) => !value)} />}
