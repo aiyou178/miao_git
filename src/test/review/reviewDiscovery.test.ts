@@ -67,6 +67,36 @@ describe('automatic GitLab instance discovery', () => {
     expect(state.timers).toHaveBeenCalledWith(expect.any(Function), 1000);
   });
 
+  it('does not rescan an identified page during repeated DOM rendering, but still detects SPA navigation', () => {
+    const state = setup();
+    const scan = vi.spyOn(state.page, 'querySelectorAll');
+    state.flush();
+    expect(scan).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 500; i++) {
+      state.mutations[0]();
+      state.flush();
+    }
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(state.frames).toHaveLength(1);
+    state.browser.history.pushState(null, '', '/team/app/-/merge_requests/3');
+    state.flush();
+    expect(scan).toHaveBeenCalledTimes(2);
+    expect(state.frames).toHaveLength(2);
+    expect(report(state.frames[1]).url).toBe(state.browser.location.href);
+  });
+
+  it('does not scan the asset tree on unrelated websites', () => {
+    const state = setup({ html: '<script src="/app.js"></script>', url: 'https://github.com/owner/repo' });
+    const scan = vi.spyOn(state.page, 'querySelectorAll');
+    state.flush();
+    for (let i = 0; i < 50; i++) {
+      state.mutations[0]();
+      state.flush();
+    }
+    expect(scan).not.toHaveBeenCalled();
+    expect(state.frames).toHaveLength(0);
+  });
+
   it('does not infer GitLab from its hostname or generic Rails metadata alone', () => {
     for (const html of ['', '<meta name="csrf-token" content="synthetic">', '<script src="/assets/application.abc.js"></script>']) {
       const state = setup({ url: 'https://gitlab.example.test/', html });

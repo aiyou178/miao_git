@@ -1,3 +1,4 @@
+import { useDiffNavigation } from "./useDiffNavigation";
 import {
   useEffect,
   useLayoutEffect,
@@ -460,7 +461,7 @@ export function ReviewSplitDiff({
     );
   }, [findMatch, findQuery, rows]);
 
-  useLayoutEffect(() => {
+  useDiffNavigation(viewport, findMatch?.id ?? null, () => {
     const element = viewport.current;
     if (!element || findRowIndex < 0) return;
     const rowTop = layout.rowTops[findRowIndex] ?? 0;
@@ -496,7 +497,7 @@ export function ReviewSplitDiff({
       rowTop - element.clientHeight / 2 + ROW_HEIGHT,
     );
     setScrollTop(element.scrollTop);
-  }, [codeColumnWidth, findMatch?.id, findRowIndex, layout.rowTops, rows, scrollRoot]);
+  });
 
   useLayoutEffect(() => {
     const element = viewport.current;
@@ -938,7 +939,6 @@ function CodeCell({
       className={className}
       data-diff-side={side}
       data-diff-line={line ?? undefined}
-      title={text || undefined}
     >
       {renderedContent}
     </span>

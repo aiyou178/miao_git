@@ -11,7 +11,7 @@ import { ShellHeader } from "./ShellHeader";
 const WebsitePatch = lazy(() => import("../features/review/WebsitePatch").then(m => ({ default: m.WebsitePatch })));
 const ReviewPanel = lazy(() => import("../features/review/ReviewPanel").then(m => ({ default: m.ReviewPanel })));
 const CommitPanel = lazy(() => import("../features/review/ReviewCommitDiffPanel").then(m => ({ default: m.ReviewCommitDiffPanel })));
-export interface WebsiteTarget { id: string; owner: string; url: string }
+export interface WebsiteTarget { id: string; owner: string; url: string; newTab?: boolean }
 
 type PatchView = { url: string; review: WebsiteReview };
 function matchingPatch(view: PatchView | undefined, url: string | undefined) {
@@ -182,7 +182,8 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   }, []);
   useEffect(() => {
     if (!active || modalOpen || !target || target.owner !== ownerId) return;
-    navigate(target.url);
+    if (target.newTab) newTab(target.url);
+    else navigate(target.url);
     onTargetHandled(target.id);
   }, [active, modalOpen, navigate, onTargetHandled, ownerId, target]);
 
@@ -368,7 +369,10 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
   }, [active, modalOpen, navigate, ownerId]);
-  const openLink = (_id: string, destination: string) => navigate(destination);
+  const openLink = (_id: string, destination: string, inNewTab = false) => {
+    if (inNewTab) newTab(destination);
+    else navigate(destination);
+  };
   const closeTab = (id: string) => {
     if (!ownerId || tabs.pages.length <= 1) return;
     const remaining = tabs.pages.filter(item => item.id !== id);
@@ -474,10 +478,10 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
           return <div key={item.id} hidden={!itemActive} className="relative h-full min-h-0">
             <Suspense fallback={<Loader2 className="animate-spin" />}>
               {itemRoute && itemSite ? itemRoute.commit
-                ? <CommitPanel key={itemRoute.requestId} active={itemActive} request={itemRoute} onExit={() => exit(item.id)} onRouteHandled={result} />
+                ? <CommitPanel key={itemRoute.requestId} active={itemActive} request={itemRoute} onOpenWebUrl={openLink} onExit={() => exit(item.id)} onRouteHandled={result} />
                 : <ReviewPanel key={itemRoute.requestId} preferredConnection={connections.find(connection => connection.id === itemRoute.connectionId) ?? itemSite} routeRequest={itemRoute}
                     webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0, active: itemActive }} onOpenWebUrl={openLink} onRouteHandled={result} onExitLocalDiff={() => exit(item.id)} />
-                : itemPatch && <WebsitePatch key={itemPatch.review.diff.selection.versionId} active={itemActive} review={itemPatch.review} pageId={item.id} onExit={() => exit(item.id)} onWebsite={target => navigate(target, true, false, item.id)} />}
+                : itemPatch && <WebsitePatch key={itemPatch.review.diff.selection.versionId} active={itemActive} review={itemPatch.review} pageId={item.id} onExit={() => exit(item.id)} onWebsite={(target, inNewTab) => inNewTab ? newTab(target) : navigate(target, true, false, item.id)} />}
             </Suspense>
           </div>;
         })}

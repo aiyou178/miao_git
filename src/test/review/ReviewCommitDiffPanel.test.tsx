@@ -38,6 +38,21 @@ describe("repository commit diffs", () => {
     await act(async () => { finish("@@ -1 +1 @@\n-before\n+ready"); });
     expect(await screen.findByText("ready")).toBeVisible();
   });
+  it("opens a commit's changed file in a new website tab", async () => {
+    const client = new FakeReviewClient();
+    const data = await client.getReviewCommitDiff("site", request.url);
+    const urls = await client.getFileLinks("site", data.projectId, data.diff.refs);
+    let finish!: (value: typeof urls) => void;
+    const links = vi.spyOn(client, "getFileLinks").mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const open = vi.fn();
+    render(<ReviewCommitDiffPanel request={request} onOpenWebUrl={open} onRouteHandled={vi.fn()} onExit={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "View file src/main.ts" }));
+    expect(links).toHaveBeenCalledTimes(1);
+    expect(open).not.toHaveBeenCalled();
+    await act(async () => finish(urls));
+    await waitFor(() => expect(open).toHaveBeenCalledWith("site", expect.stringContaining(`/blob/${data.diff.refs.headSha}/src/main.ts`), true));
+    expect(links).toHaveBeenCalledExactlyOnceWith("site", data.projectId, data.diff.refs);
+  });
   it("loads without a merge request, supports whitespace, context and unified rendering", async () => {
     const client = new FakeReviewClient();
     const resolveMr = vi.spyOn(client, "resolveReviewMergeRequest");

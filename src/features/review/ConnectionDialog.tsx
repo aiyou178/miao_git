@@ -20,7 +20,7 @@ export function ConnectionDialog({
   const [status, setStatus] = useState<OAuthStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [chromeConnection, setChromeConnection] = useState<Connection | null>(null);
+  const [chromeImportOpen, setChromeImportOpen] = useState(false);
   const chromeImportSupported = useChromeSessionImportSupported(forge === "gitlab");
   const importingChrome = chromeImportSupported && signInMethod === "chrome";
   const persisted = useRef(existing);
@@ -90,7 +90,15 @@ export function ConnectionDialog({
     persisted.current = connection;
     return connection;
   };
-  if (chromeConnection) return <ChromeSessionImportDialog connection={chromeConnection} onClose={() => setChromeConnection(null)} onImported={value => saved.current(value)} />;
+  if (chromeImportOpen) {
+    return (
+      <ChromeSessionImportDialog
+        connection={{ baseUrl: base, save: saveConnection }}
+        onClose={() => setChromeImportOpen(false)}
+        onImported={(value) => saved.current(value)}
+      />
+    );
+  }
   return (
     <div
       className="modal-backdrop"
@@ -103,15 +111,14 @@ export function ConnectionDialog({
         onSubmit={async (event) => {
           event.preventDefault();
           if (busy) return;
-          setBusy(true);
           setError(null);
+          if (importingChrome) {
+            setChromeImportOpen(true);
+            return;
+          }
+          setBusy(true);
           try {
             const connection = await saveConnection();
-            if (importingChrome) {
-              setChromeConnection(connection);
-              setBusy(false);
-              return;
-            }
             const next = await reviewClient.startOAuth(connection.id);
             active.current = next.id;
             setStatus(next);

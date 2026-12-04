@@ -39,6 +39,41 @@ describe("GitHub website comments",()=>{
     fireEvent.keyDown(window, { key: "f", metaKey: true });
     expect(screen.getByRole("search", { name: "Find in diff" })).toBeVisible();
   });
+  it("opens the snapshot's changed file in a new website tab without native authorization", async () => {
+    const source = structuredClone(review);
+    source.links = { old: `https://github.com/owner/repo/blob/${source.diff.refs.baseSha}/`,
+      new: `https://github.com/owner/repo/blob/${source.diff.refs.headSha}/` };
+    const { client, website } = setup(source);
+    const links = vi.spyOn(client, "getFileLinks");
+    fireEvent.click(await screen.findByRole("button", { name: "View file guide.md" }));
+    await waitFor(() => expect(website).toHaveBeenCalledWith(`${source.links!.new}guide.md`, true));
+    expect(links).not.toHaveBeenCalled();
+  });
+  it("folds viewed website files and invalidates flags when the snapshot changes", async () => {
+    const { resource } = setup();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Mark viewed" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Mark viewed" }));
+    await screen.findByRole("button", { name: "Viewed locally" });
+    expect(screen.getByRole("button", { name: "Expand diff for guide.md" })).toBeVisible();
+    resource.mockResolvedValue(structuredClone(review) as never);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh diff" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh diff" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Viewed locally" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Expand diff for guide.md" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Expand all files" }));
+    expect(screen.getByRole("button", { name: "Collapse diff for guide.md" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Collapse all files" }));
+    expect(screen.getByRole("button", { name: "Expand diff for guide.md" })).toBeVisible();
+    const fresh = structuredClone(review);
+    fresh.diff.refs.headSha = "c".repeat(40);
+    fresh.diff.selection.versionId = "web:new";
+    fresh.history.unshift("web:new");
+    resource.mockResolvedValue(fresh as never);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh diff" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Mark viewed" })).toBeEnabled());
+    expect(screen.queryByRole("button", { name: "Viewed locally" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Collapse diff for guide.md" })).toBeVisible();
+  });
   it("writes a multiline comment using the website snapshot and displays the saved thread",async()=>{
     const {resource,nativeComment}=setup();
     resource.mockResolvedValue({id:"website:thread",individualNote:false,notes:[{id:"website:note",body:"Needs an example",author:{username:"reviewer"},position:{old_path:"guide.md",new_path:"guide.md",new_line:2}}]} as never);

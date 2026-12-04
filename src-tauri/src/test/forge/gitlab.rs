@@ -434,7 +434,7 @@ async fn selected_commit_comments_and_drafts_keep_parent_refs() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..6 {
+            for _ in 0..4 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
                 loop {
@@ -472,10 +472,9 @@ async fn selected_commit_comments_and_drafts_keep_parent_refs() {
                     json!([{"id":1,"base_commit_sha":"c".repeat(40),"start_commit_sha":"c".repeat(40),"head_commit_sha":"d".repeat(40)}])
                 } else if request.contains("/commits?") {
                     json!([{"id":"b".repeat(40),"short_id":"bbbbbbbb","parent_ids":["a".repeat(40)],"title":"Selected commit","author_name":"test","author_email":"test@example.test","authored_date":"","committer_name":"test","committer_email":"test@example.test","committed_date":""}])
-                } else if request.contains("/participants?") || request.contains("/reviewers ") {
-                    json!([])
+
                 } else {
-                    assert!(request.starts_with("GET /api/v4/projects/52/merge_requests/1?"));
+                    assert!(request.starts_with("GET /api/v4/projects/52/merge_requests/1 HTTP/"));
                     json!({"id":1,"iid":1,"target_project_id":52,"title":"MR","state":"opened","source_branch":"feature","target_branch":"main","author":{},"web_url":"http://example.test/mr/1","created_at":"2026-09-14T00:00:00Z","updated_at":"2026-09-14T00:00:00Z","diff_refs":{"base_sha":"c".repeat(40),"start_sha":"c".repeat(40),"head_sha":"d".repeat(40)}})
                 }.to_string();
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();

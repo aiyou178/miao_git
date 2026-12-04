@@ -26,7 +26,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -107,6 +107,8 @@ pub struct GitLabPollResult {
     pub updated_merge_requests: Vec<ReviewRequest>,
 }
 
+type VersionRequest = tokio::sync::OnceCell<Vec<ReviewDiffVersionSummary>>;
+
 #[derive(Clone)]
 pub struct GitLabService {
     oauth: Arc<crate::forge::oauth::OAuthManager>,
@@ -116,6 +118,7 @@ pub struct GitLabService {
     cache_root: PathBuf,
     web_sessions_root: PathBuf,
     diff_cache: DiffCache,
+    version_requests: Arc<Mutex<HashMap<String, Weak<VersionRequest>>>>,
     app: Option<AppHandle>,
     web_panel_navigation_bypass: Arc<Mutex<HashMap<String, WebPanelNavigationBypass>>>,
     web_panel_diff_navigation_requests: Arc<Mutex<HashMap<String, WebPanelDiffNavigationRequest>>>,
@@ -316,6 +319,7 @@ impl GitLabService {
             cache_root,
             web_sessions_root,
             diff_cache: DiffCache::default(),
+            version_requests: Arc::default(),
             app: None,
             web_panel_navigation_bypass: Arc::new(Mutex::new(HashMap::new())),
             web_panel_diff_navigation_requests: Arc::new(Mutex::new(HashMap::new())),
@@ -1892,6 +1896,39 @@ impl GitLabService {
         iid: i64,
     ) -> AppResult<Vec<ReviewDiffVersionSummary>> {
         let connection = self.get_connection(connection_id)?;
+        let key = json!([
+            connection.id,
+            connection.base_url,
+            connection.remote_user_id,
+            project_id,
+            iid
+        ])
+        .to_string();
+        let pending = {
+            let mut requests = self.version_requests.lock();
+            requests.retain(|_, request| request.strong_count() > 0);
+            let pending = requests
+                .get(&key)
+                .and_then(Weak::upgrade)
+                .unwrap_or_default();
+            requests.insert(key, Arc::downgrade(&pending));
+            pending
+        };
+        // Share concurrent callers only. Once they finish, an explicit refresh
+        // still reads the remote list rather than a time-based cached response.
+        pending
+            .get_or_try_init(|| self.fetch_diff_versions(&connection, project_id, iid))
+            .await
+            .cloned()
+    }
+
+    async fn fetch_diff_versions(
+        &self,
+        connection: &Connection,
+        project_id: i64,
+        iid: i64,
+    ) -> AppResult<Vec<ReviewDiffVersionSummary>> {
+        let connection_id = &connection.id;
         let mut page = 1_u32;
         let mut values = Vec::new();
         loop {
@@ -1913,18 +1950,24 @@ impl GitLabService {
             }
             page = next_page;
         }
-        let current_head = self
-            .get_merge_request(connection_id, project_id, iid)
-            .await?
-            .diff_refs
-            .map(|refs| refs.head_sha);
-        Ok(values
+        let current_id = values.first().map(|value| value.id);
+        let versions = values
             .into_iter()
             .map(|value| {
-                let current = current_head.as_deref() == Some(value.head_commit_sha.as_str());
+                let current = Some(value.id) == current_id;
                 value.into_dto(current)
             })
-            .collect())
+            .collect::<Vec<_>>();
+        for version in &versions {
+            self.db.review_snapshot_put(
+                connection_id,
+                &project_id.to_string(),
+                &iid.to_string(),
+                &version.id,
+                version,
+            )?;
+        }
+        Ok(versions)
     }
 
     pub async fn project_page(
@@ -2535,9 +2578,12 @@ impl GitLabService {
         selection: Option<ReviewDiffSelection>,
     ) -> AppResult<(ReviewRequest, DiffRefs, bool)> {
         let connection = self.get_connection(id)?;
-        let mr = self.diff_merge_request(&connection, project, iid).await?;
+        let (mr, latest) = tokio::try_join!(
+            self.diff_merge_request(&connection, project, iid),
+            self.latest_diff_refs(&connection, project, iid),
+        )?;
         let (_, refs, commentable) = self
-            .resolve_diff_selection(&connection, &mr, project, iid, selection)
+            .resolve_diff_selection(&connection, &mr, latest, project, iid, selection)
             .await?;
         Ok((mr, refs, commentable))
     }
@@ -2573,11 +2619,12 @@ impl GitLabService {
     ) -> AppResult<DiffSnapshot> {
         let started = Instant::now();
         let connection = self.get_connection(connection_id)?;
-        let mr = self
-            .diff_merge_request(&connection, project_id, iid)
-            .await?;
+        let (mr, latest) = tokio::try_join!(
+            self.diff_merge_request(&connection, project_id, iid),
+            self.latest_diff_refs(&connection, project_id, iid),
+        )?;
         let (selection, exact_refs, commentable) = self
-            .resolve_diff_selection(&connection, &mr, project_id, iid, selection)
+            .resolve_diff_selection(&connection, &mr, latest, project_id, iid, selection)
             .await?;
         let remote_ms = started.elapsed().as_millis();
         let git_started = Instant::now();
@@ -2613,6 +2660,7 @@ impl GitLabService {
                 "files":files.len(), "statsPending":stats_pending,
             }),
         );
+        self.db.gitlab_mark_read(connection_id, project_id, iid)?;
         Ok(DiffSnapshot {
             source: "local_git".into(),
             completeness: "complete".into(),
@@ -3005,9 +3053,12 @@ impl GitLabService {
                 selection.is_some_and(|selection| selection.ignore_whitespace),
             ));
         }
-        let mr = self.diff_merge_request(connection, project_id, iid).await?;
+        let (mr, latest) = tokio::try_join!(
+            self.diff_merge_request(connection, project_id, iid),
+            self.latest_diff_refs(connection, project_id, iid),
+        )?;
         let (selection, refs, _) = self
-            .resolve_diff_selection(connection, &mr, project_id, iid, selection)
+            .resolve_diff_selection(connection, &mr, latest, project_id, iid, selection)
             .await?;
         self.prepare_git_cache(connection, &mr, &refs).await?;
         Ok((refs, selection.ignore_whitespace))
@@ -3035,18 +3086,12 @@ impl GitLabService {
         Ok(true)
     }
 
-    async fn resolve_diff_selection(
+    async fn latest_diff_refs(
         &self,
         connection: &Connection,
-        mr: &ReviewRequest,
         project_id: i64,
         iid: i64,
-        selection: Option<ReviewDiffSelection>,
-    ) -> AppResult<(ReviewDiffSelection, DiffRefs, bool)> {
-        let current = mr
-            .diff_refs
-            .clone()
-            .ok_or_else(|| AppError::Runtime("GitLab did not return exact diff refs".into()))?;
+    ) -> AppResult<DiffRefs> {
         let response = self
             .request(
                 connection,
@@ -3061,11 +3106,26 @@ impl GitLabService {
             .into_iter()
             .next()
             .ok_or_else(|| AppError::NotFound("GitLab merge request version".into()))?;
-        let latest = DiffRefs {
+        Ok(DiffRefs {
             base_sha: version.base_commit_sha,
             start_sha: version.start_commit_sha,
             head_sha: version.head_commit_sha,
-        };
+        })
+    }
+
+    async fn resolve_diff_selection(
+        &self,
+        connection: &Connection,
+        mr: &ReviewRequest,
+        latest: DiffRefs,
+        project_id: i64,
+        iid: i64,
+        selection: Option<ReviewDiffSelection>,
+    ) -> AppResult<(ReviewDiffSelection, DiffRefs, bool)> {
+        let current = mr
+            .diff_refs
+            .clone()
+            .ok_or_else(|| AppError::Runtime("GitLab did not return exact diff refs".into()))?;
         if latest != current {
             return Err(AppError::Runtime(
                 "Merge request changed while preparing its diff; refresh and retry".into(),
@@ -3088,15 +3148,20 @@ impl GitLabService {
                 AppError::InvalidInput("Version diff requires a selected version".into())
             })?;
             let version_id = parse_id(version_id, "GitLab diff version id")?;
-            let response = self
-                .request(
-                    connection,
-                    Method::GET,
-                    &format!("projects/{project_id}/merge_requests/{iid}/versions/{version_id}"),
-                    None,
-                )
-                .await?;
-            let version = response.json::<RemoteVersionSummary>().await?;
+            let find = |versions: Vec<ReviewDiffVersionSummary>| {
+                versions
+                    .into_iter()
+                    .find(|version| version.id == version_id.to_string())
+            };
+            let version = match find(self.db.review_snapshots(
+                &connection.id,
+                &project_id.to_string(),
+                &iid.to_string(),
+            )?) {
+                Some(version) => version,
+                None => find(self.diff_versions(&connection.id, project_id, iid).await?)
+                    .ok_or_else(|| AppError::NotFound("GitLab merge request version".into()))?,
+            };
             let refs = DiffRefs {
                 base_sha: version.base_commit_sha,
                 start_sha: version.start_commit_sha,
@@ -3226,15 +3291,17 @@ impl GitLabService {
         let body = normalized_comment_body(&input.body)?;
         let connection = self.get_connection(&input.connection_id)?;
         let mr = self
-            .get_merge_request(&input.connection_id, project_id, iid)
+            .diff_merge_request(&connection, project_id, iid)
             .await?;
         // Explicit commit comments use server-resolved parent/commit refs, not
         // client-supplied SHAs or the latest MR's line coordinates.
         let comment_refs = if let Some(commit_sha) = input.commit_sha.as_ref() {
+            let latest = self.latest_diff_refs(&connection, project_id, iid).await?;
             let (_, refs, _) = self
                 .resolve_diff_selection(
                     &connection,
                     &mr,
+                    latest,
                     project_id,
                     iid,
                     Some(ReviewDiffSelection {
