@@ -132,7 +132,9 @@
     match = ranges[index] || null;
     status.textContent = match ? `${index + 1}/${ranges.length}` : '未找到匹配项';
     status.style.color = match ? '#57606a' : '#cf222e';
-    window.getSelection()?.removeAllRanges();
+    // WebKit shares one Selection between the document and the focused editor.
+    // Clearing it while the input event is still inserting text also drops
+    // the Find caret, and every later keystroke is discarded. Leave it alone.
     input.focus({ preventScroll: true });
     clearHighlight();
     revealMatch();
