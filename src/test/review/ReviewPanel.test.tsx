@@ -1985,6 +1985,38 @@ describe("ReviewPanel", () => {
     expectCollapsed(true);
   });
 
+  it.each(["viewed", "collapse", "collapse all", "unviewed filter"])("keeps the file header in place when folding a long file with %s", async (action) => {
+    const client = configuredClient();
+    const snapshot = await client.getReviewDiff();
+    snapshot.files[0].patch = "@@ -1,2000 +1,2000 @@\n" +
+      Array.from({ length: 2000 }, (_, index) => ` line ${index + 1}`).join("\n");
+    snapshot.files.push({ ...snapshot.files[0], oldPath: "src/next.ts", newPath: "src/next.ts", patch: "@@ -1 +1 @@\n next" });
+    vi.spyOn(client, "getReviewDiff").mockResolvedValue(snapshot);
+    render(<ReviewPanel routeRequest={{ requestId: "fold-position", connectionId: connection.id,
+      pageId: "main", url: `${mergeRequest.webUrl}/diffs` }}
+      webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0 }} />);
+    const first = await screen.findByRole("region", { name: "Diff for src/main.ts" });
+    await waitFor(() => expect(within(first).getByRole("button", { name: "Mark viewed" })).toBeEnabled());
+    if (action === "unviewed filter") fireEvent.change(screen.getByLabelText("Filter files by change"), { target: { value: "unviewed" } });
+    const root = screen.getByLabelText("Continuous file diffs");
+    const next = screen.getByRole("region", { name: "Diff for src/next.ts" });
+    const header = first.querySelector("header")!;
+    root.getBoundingClientRect = () => new DOMRect(0, 100, 900, 500);
+    first.getBoundingClientRect = () => new DOMRect(0, 124 - root.scrollTop, 900, first.dataset.collapsed === "true" ? 42 : 40_000);
+    header.getBoundingClientRect = () => new DOMRect(0, 100 + (first.dataset.collapsed === "true"
+      ? 24 - root.scrollTop : Math.max(0, 24 - root.scrollTop)), 900, 42);
+    next.querySelector("header")!.getBoundingClientRect = () => new DOMRect(0, 124 - root.scrollTop, 900, 42);
+    root.scrollTop = 12_000;
+
+    if (action === "collapse") await userEvent.click(within(first).getByRole("button", { name: "Collapse diff for src/main.ts" }));
+    else if (action === "collapse all") await userEvent.click(screen.getByRole("button", { name: "Collapse all files" }));
+    else await userEvent.click(within(first).getByRole("button", { name: "Mark viewed" }));
+    await waitFor(() => expect(root.scrollTop).toBe(24));
+    if (action === "unviewed filter") expect(first).not.toBeInTheDocument();
+    else expect(first).toHaveAttribute("data-collapsed", "true");
+    expect(next).toHaveAttribute("data-collapsed", action === "collapse all" ? "true" : "false");
+  });
+
   it.each(["base", "head", "version"] as const)("clears viewed and collapsed state when the remote %s changes", async (changed) => {
     const client = configuredClient();
     const snapshot = await client.getReviewDiff();

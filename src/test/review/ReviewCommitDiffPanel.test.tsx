@@ -53,6 +53,40 @@ describe("repository commit diffs", () => {
     await waitFor(() => expect(open).toHaveBeenCalledWith("site", expect.stringContaining(`/blob/${data.diff.refs.headSha}/src/main.ts`), true));
     expect(links).toHaveBeenCalledExactlyOnceWith("site", data.projectId, data.diff.refs);
   });
+  it.each(["success", "failure"])("does not reuse another commit's file links while new links load (%s)", async (outcome) => {
+    const client = new FakeReviewClient();
+    const getLinks = client.getFileLinks.bind(client);
+    const next = { ...request, requestId: "next-commit", url: request.url.replace("b".repeat(40), "c".repeat(40)) };
+    const data = await client.getReviewCommitDiff("site", next.url);
+    const nextLinks = await getLinks("site", data.projectId, data.diff.refs);
+    let finish!: (value: typeof nextLinks) => void;
+    let fail!: (reason: Error) => void;
+    const links = vi.spyOn(client, "getFileLinks")
+      .mockImplementationOnce(getLinks)
+      .mockImplementationOnce(() => new Promise((resolve, reject) => { finish = resolve; fail = reject; }));
+    const open = vi.fn();
+    const handled = vi.fn();
+    const exit = vi.fn();
+    const view = render(<ReviewCommitDiffPanel request={request} onOpenWebUrl={open} onRouteHandled={handled} onExit={exit} />);
+    fireEvent.click(await screen.findByRole("button", { name: "View file src/main.ts" }));
+    await waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+    open.mockClear();
+
+    view.rerender(<ReviewCommitDiffPanel request={next} onOpenWebUrl={open} onRouteHandled={handled} onExit={exit} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "View file src/main.ts" })).toHaveAttribute("title", `View file at ${"c".repeat(8)}`));
+    fireEvent.click(screen.getByRole("button", { name: "View file src/main.ts" }));
+    expect(open).not.toHaveBeenCalled();
+    if (outcome === "success") {
+      await act(async () => finish(nextLinks));
+      await waitFor(() => expect(open).toHaveBeenCalledWith("site", nextLinks.new + "src/main.ts", true));
+    } else {
+      await act(async () => fail(new Error("File links unavailable")));
+      expect(await screen.findByRole("alert")).toHaveTextContent("File links unavailable");
+      expect(open).not.toHaveBeenCalled();
+    }
+    expect(links).toHaveBeenCalledTimes(2);
+  });
+
   it("loads without a merge request, supports whitespace, context and unified rendering", async () => {
     const client = new FakeReviewClient();
     const resolveMr = vi.spyOn(client, "resolveReviewMergeRequest");

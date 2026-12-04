@@ -1,0 +1,32 @@
+/* Unmodified GitLab fonts, licensed under OFL-1.1; see NOTICE.md. */
+@font-face {
+  font-family: "GitLab Sans";
+  font-weight: 100 900;
+  font-display: swap;
+  font-style: normal;
+  src: url("../assets/fonts/GitLabSans.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "GitLab Sans";
+  font-weight: 100 900;
+  font-display: swap;
+  font-style: italic;
+  src: url("../assets/fonts/GitLabSans-Italic.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "GitLab Mono";
+  font-weight: 100 900;
+  font-display: swap;
+  font-style: normal;
+  src: url("../assets/fonts/GitLabMono.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "GitLab Mono";
+  font-weight: 100 900;
+  font-display: swap;
+  font-style: italic;
+  src: url("../assets/fonts/GitLabMono-Italic.woff2") format("woff2");
+}

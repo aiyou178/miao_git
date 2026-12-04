@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
   ChevronsDown,
   ChevronsUp,
@@ -16,6 +16,7 @@ interface DirectoryNode {
   path: string;
   directories: Map<string, DirectoryNode>;
   files: FileNode[];
+  children: TreeNode[];
   fileCount: number;
 }
 
@@ -28,16 +29,18 @@ interface FileNode {
 
 type TreeNode = DirectoryNode | FileNode;
 
+const fileNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
 export function orderedDiffFiles(files: DiffFile[], mode: "tree" | "list"): DiffFile[] {
   if (mode === "list") return [...files].sort((left, right) =>
-    fileTreePath(left).localeCompare(fileTreePath(right), undefined, { numeric: true, sensitivity: "base" }),
+    fileNameCollator.compare(fileTreePath(left), fileTreePath(right)),
   );
   const flatten = (directory: DirectoryNode): DiffFile[] =>
-    orderedChildren(directory).flatMap((node) => node.kind === "file" ? [node.file] : flatten(node));
+    directory.children.flatMap((node) => node.kind === "file" ? [node.file] : flatten(node));
   return flatten(buildFileTree(files));
 }
 
-export function ReviewFileTree({
+export const ReviewFileTree = memo(function ReviewFileTree({
   files,
   totalFiles = files,
   statsPending = false,
@@ -72,6 +75,7 @@ export function ReviewFileTree({
     [files, normalizedQuery],
   );
   const tree = useMemo(() => buildFileTree(visibleFiles), [visibleFiles]);
+  const flatFiles = useMemo(() => mode === "list" ? orderedDiffFiles(visibleFiles, "list") : [], [visibleFiles, mode]);
   const expandablePaths = useMemo(() => collectExpandablePaths(tree), [tree]);
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(
     () => new Set(expandablePaths),
@@ -82,6 +86,20 @@ export function ReviewFileTree({
 
   // Selection follows diff navigation; folder expansion remains user-controlled.
   useEffect(() => setCollapsedSearchPaths(new Set()), [normalizedQuery]);
+  const searching = normalizedQuery.length > 0;
+  const isExpanded = useCallback((path: string) =>
+    searching ? !collapsedSearchPaths.has(path) : expandedPaths.has(path),
+    [searching, collapsedSearchPaths, expandedPaths],
+  );
+  const toggle = useCallback((path: string) => {
+    const update = searching ? setCollapsedSearchPaths : setExpandedPaths;
+    update((current) => {
+      const next = new Set(current);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }, [searching]);
 
   if (!visibleFiles.length)
     return (
@@ -93,7 +111,7 @@ export function ReviewFileTree({
   if (mode === "list") {
     return (
       <div role="tree" aria-label="Changed files" className="py-1">
-        {orderedDiffFiles(visibleFiles, "list")
+        {flatFiles
           .map((file) => (
             <FlatFileRow
               key={fileTreePath(file)}
@@ -106,22 +124,8 @@ export function ReviewFileTree({
     );
   }
 
-  const isExpanded = (path: string) =>
-    normalizedQuery.length > 0
-      ? !collapsedSearchPaths.has(path)
-      : expandedPaths.has(path);
   const allExpanded =
     expandablePaths.length > 0 && expandablePaths.every(isExpanded);
-  const toggle = (path: string) => {
-    const update =
-      normalizedQuery.length > 0 ? setCollapsedSearchPaths : setExpandedPaths;
-    update((current) => {
-      const next = new Set(current);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
-    });
-  };
   const toggleAll = () => {
     if (normalizedQuery.length > 0) {
       setCollapsedSearchPaths(
@@ -164,12 +168,12 @@ export function ReviewFileTree({
         </div>
       )}
       <div role="tree" aria-label="Changed files">
-        {orderedChildren(tree).map((node) => (
+        {tree.children.map((node) => (
           <TreeRow
             key={`${node.kind}:${node.path}`}
             node={node}
             depth={0}
-            selectedFile={selectedFile}
+            selectedFile={selectedFileInNode(node, selectedFile)}
             isExpanded={isExpanded}
             onToggle={toggle}
             onSelect={onSelect}
@@ -178,9 +182,9 @@ export function ReviewFileTree({
       </div>
     </div>
   );
-}
+});
 
-function FlatFileRow({
+const FlatFileRow = memo(function FlatFileRow({
   file,
   selected,
   onSelect,
@@ -197,13 +201,13 @@ function FlatFileRow({
       role="treeitem"
       aria-selected={selected}
       title={diffFileLabel(file)}
-      className={`group flex h-8 w-full items-center gap-2 px-2 text-left text-xs hover:bg-accent/70 ${selected ? "bg-primary/10 text-foreground shadow-[inset_3px_0_hsl(var(--primary))]" : "text-muted-foreground"}`}
+      className={`group flex h-8 w-full items-center gap-2 px-2 text-left text-[13px] hover:bg-accent/70 ${selected ? "bg-primary/10 text-foreground shadow-[inset_3px_0_hsl(var(--primary))]" : "text-muted-foreground"}`}
       onClick={() => onSelect(file)}
     >
       <Circle
         className={`h-4 w-4 flex-shrink-0 stroke-[2.5] ${selected ? "text-primary" : "text-muted-foreground/70 group-hover:text-muted-foreground"}`}
       />
-      <span className="min-w-0 flex-1 truncate font-mono font-semibold">
+      <span className="min-w-0 flex-1 truncate font-semibold">
         {diffFileLabel(file)}
       </span>
       <FileChangeBadge file={file} />
@@ -219,9 +223,9 @@ function FlatFileRow({
       )}
     </button>
   );
-}
+});
 
-function TreeRow({
+const TreeRow = memo(function TreeRow({
   node,
   depth,
   selectedFile,
@@ -246,7 +250,7 @@ function TreeRow({
         role="treeitem"
         aria-selected={selected}
         title={diffFileLabel(node.file)}
-        className={`group flex h-8 w-full items-center gap-2 pr-2 text-left text-xs hover:bg-accent/70 ${selected ? "bg-primary/10 text-foreground shadow-[inset_3px_0_hsl(var(--primary))]" : "text-muted-foreground"}`}
+        className={`group flex h-8 w-full items-center gap-2 pr-2 text-left text-[13px] hover:bg-accent/70 ${selected ? "bg-primary/10 text-foreground shadow-[inset_3px_0_hsl(var(--primary))]" : "text-muted-foreground"}`}
         style={{ paddingLeft }}
         onClick={() => onSelect(node.file)}
       >
@@ -281,7 +285,7 @@ function TreeRow({
     <div role="treeitem" aria-expanded={expanded} aria-label={compacted.label}>
       <button
         type="button"
-        className="flex h-8 w-full items-center gap-2 pr-2 text-left text-xs text-foreground hover:bg-accent/70"
+        className="flex h-8 w-full items-center gap-2 pr-2 text-left text-[13px] text-foreground hover:bg-accent/70"
         style={{ paddingLeft }}
         title={compacted.node.path}
         aria-label={`${expanded ? "Collapse" : "Expand"} ${compacted.node.path}`}
@@ -303,12 +307,12 @@ function TreeRow({
             className="pointer-events-none absolute bottom-2 top-0 w-px bg-border"
             style={{ left: paddingLeft + 7 }}
           />
-          {orderedChildren(compacted.node).map((child) => (
+          {compacted.node.children.map((child) => (
             <TreeRow
               key={`${child.kind}:${child.path}`}
               node={child}
               depth={depth + 1}
-              selectedFile={selectedFile}
+              selectedFile={selectedFileInNode(child, selectedFile)}
               isExpanded={isExpanded}
               onToggle={onToggle}
               onSelect={onSelect}
@@ -318,6 +322,13 @@ function TreeRow({
       )}
     </div>
   );
+});
+
+function selectedFileInNode(node: TreeNode, file: DiffFile | null) {
+  if (!file) return null;
+  return (node.kind === "file"
+    ? node.file === file
+    : fileTreePath(file).startsWith(`${node.path}/`)) ? file : null;
 }
 
 function buildFileTree(files: DiffFile[]): DirectoryNode {
@@ -327,6 +338,7 @@ function buildFileTree(files: DiffFile[]): DirectoryNode {
     path: "",
     directories: new Map(),
     files: [],
+    children: [],
     fileCount: 0,
   };
   for (const file of files) {
@@ -345,6 +357,7 @@ function buildFileTree(files: DiffFile[]): DirectoryNode {
           path: childPath,
           directories: new Map(),
           files: [],
+          children: [],
           fileCount: 0,
         };
         directory.directories.set(part, child);
@@ -354,19 +367,17 @@ function buildFileTree(files: DiffFile[]): DirectoryNode {
     }
     directory.files.push({ kind: "file", name, path, file });
   }
+  const sortChildren = (directory: DirectoryNode) => {
+    directory.children = [
+      ...directory.directories.values(),
+      ...directory.files,
+    ].sort((left, right) => left.kind === right.kind
+      ? fileNameCollator.compare(left.name, right.name)
+      : left.kind === "directory" ? -1 : 1);
+    directory.directories.forEach(sortChildren);
+  };
+  sortChildren(root);
   return root;
-}
-
-function orderedChildren(directory: DirectoryNode): TreeNode[] {
-  const byName = (left: TreeNode, right: TreeNode) =>
-    left.name.localeCompare(right.name, undefined, {
-      numeric: true,
-      sensitivity: "base",
-    });
-  return [
-    ...Array.from(directory.directories.values()).sort(byName),
-    ...directory.files.sort(byName),
-  ];
 }
 
 function compactDirectory(directory: DirectoryNode) {

@@ -189,6 +189,35 @@ describe("MiaoGit shell", () => {
     }
   });
 
+  it.each(["button", "middle click"])("closes compact tabs directly with %s and preserves the remaining page", async (method) => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const show = vi.spyOn(client, "showReviewWebPanel");
+    const close = vi.spyOn(client, "closeReviewWebPanel");
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    storedPages();
+    try {
+      render(<MiaoGitShell />);
+      await waitFor(() => expect(show).toHaveBeenCalled());
+      const rail = screen.getByRole("navigation", { name: "Workspaces" });
+      await userEvent.click(within(rail).getByRole("tab", { name: "Work" }));
+      fireEvent.change(screen.getByLabelText("Website address"), { target: { value: "https://draft.example.test" } });
+      if (method === "button") await userEvent.click(within(rail).getByRole("button", { name: "Close tab 2" }));
+      else fireEvent(within(rail).getByRole("tab", { name: "GitHub" }), new MouseEvent("auxclick", { button: 1, bubbles: true }));
+      expect(within(rail).getByRole("tab", { name: "Work" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByLabelText("Website address")).toHaveValue("https://draft.example.test");
+      expect(within(rail).queryByRole("tab", { name: "GitHub" })).not.toBeInTheDocument();
+      await userEvent.click(within(rail).getByRole("button", { name: "Close tab 2" }));
+      expect(within(rail).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
+      expect(within(rail).queryByRole("button", { name: /Close tab/ })).not.toBeInTheDocument();
+      await waitFor(() => expect(close).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(restoreTabs("site").pages).toHaveLength(1));
+    } finally {
+      rect.mockRestore();
+      localStorage.clear();
+    }
+  });
+
   it("automatically retries a website blocked by storage maintenance", async () => {
     const client = new FakeReviewClient();
     client.gitlabConnections = [connection];
@@ -284,6 +313,45 @@ describe("MiaoGit shell", () => {
     } finally { rect.mockRestore(); localStorage.clear(); }
   });
 
+  it.each(["/diffs", "/diffs?diff_id=44"])("restores a native GitLab comparison after restart without another click (%s)", async (suffix) => {
+    const client = new FakeReviewClient();
+    const site = { ...connection, baseUrl: "https://gitlab.aiyou178.com", apiBaseUrl: "https://gitlab.aiyou178.com/api/v4/", normalizedOrigin: "https://gitlab.aiyou178.com" };
+    client.gitlabConnections = [site];
+    const url = `${site.baseUrl}/mdt/datamap_v2/-/merge_requests/251${suffix}`;
+    const showPanel = client.showReviewWebPanel.bind(client);
+    const show = vi.spyOn(client, "showReviewWebPanel");
+    const navigate = vi.spyOn(client, "navigateReviewWebPanel");
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    try {
+      const first = render(<MiaoGitShell />);
+      await waitFor(() => expect(show).toHaveBeenCalled());
+      act(() => {
+        client.gitlabLocalDiffListeners.forEach(report => report({
+          requestId: "before-restart", connectionId: site.id, pageId: "main", url,
+          versionId: suffix.includes("diff_id") ? "44" : undefined,
+        }));
+        client.gitlabWebPanelListeners.forEach(report => report({
+          connectionId: site.id, pageId: "main", kind: "location", url: site.baseUrl,
+        }));
+      });
+      await screen.findByRole("textbox", { name: "Native draft" });
+      await waitFor(() => expect(restoreTabs(site.id).pages[0].initialUrl).toBe(url));
+      first.unmount();
+      show.mockImplementation(async (...args) => {
+        await showPanel(...args);
+        if (args[3] === url) client.gitlabLocalDiffListeners.forEach(report => report({
+          requestId: "after-restart", connectionId: site.id, pageId: args[1], url,
+          committedNavigation: true, versionId: suffix.includes("diff_id") ? "44" : undefined,
+        }));
+      });
+      render(<MiaoGitShell />);
+      expect(await screen.findByRole("textbox", { name: "Native draft" })).toBeVisible();
+      expect(show).toHaveBeenLastCalledWith(site.id, "main", { x: 48, y: 56, width: 1024, height: 740 }, url);
+      expect(screen.getByRole("textbox", { name: "Website address" })).toHaveValue(url);
+      expect(navigate).not.toHaveBeenCalled();
+    } finally { rect.mockRestore(); localStorage.clear(); }
+  });
+
   it("retains the native diff and its draft while switching website tabs with the panel open or collapsed", async () => {
     const client = new FakeReviewClient();
     client.gitlabConnections = [connection];
@@ -355,7 +423,7 @@ describe("MiaoGit shell", () => {
       expect(input).toHaveValue("Read text");
       expect(input.selectionStart).toBe(4);
       expect(reload).not.toHaveBeenCalled();
-      expect(restoreTabs(connection.id).pages[0].initialUrl).toBeUndefined();
+      expect(restoreTabs(connection.id).pages[0].initialUrl).toBe(route.url);
     } finally {
       rect.mockRestore();
       localStorage.removeItem("miaogit.web-pages");

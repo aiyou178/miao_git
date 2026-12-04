@@ -26,20 +26,20 @@ export function useDiffNavigation(
     if (request == null || !element) return;
     pending.current = true;
     const root = element.closest<HTMLElement>("[data-diff-scroll-root]") ?? element;
-    const cancel = () => { pending.current = false; };
     const observer = new ResizeObserver(schedule);
     observer.observe(root);
     observer.observe(element);
     Array.from(root.children).forEach(child => observer.observe(child));
     const events = ["wheel", "touchstart", "pointerdown", "keydown"];
-    events.forEach(event => root.addEventListener(event, cancel, { passive: true }));
-    schedule();
-    return () => {
+    const cancel = () => {
       pending.current = false;
       observer.disconnect();
       events.forEach(event => root.removeEventListener(event, cancel));
       if (frame.current != null) window.cancelAnimationFrame(frame.current);
       frame.current = null;
     };
+    events.forEach(event => root.addEventListener(event, cancel, { passive: true }));
+    schedule();
+    return cancel;
   }, [viewport, request, schedule]);
 }

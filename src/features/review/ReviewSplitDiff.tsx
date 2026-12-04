@@ -1,5 +1,6 @@
 import { useDiffNavigation } from "./useDiffNavigation";
 import {
+  memo,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -45,14 +46,15 @@ hljs.registerLanguage("typescript", typescript);
 hljs.registerLanguage("xml", xml);
 hljs.registerLanguage("yaml", yaml);
 
-const ROW_HEIGHT = 24;
+// GitLab default: 14px × 90% code text with a 1.6 line height.
+const ROW_HEIGHT = 20.16;
 const INLINE_EDITOR_HEIGHT = 252;
 const INLINE_THREAD_HEIGHT = 164;
 const OVERSCAN = 36;
 const GUTTER_WIDTH = 44;
 const HORIZONTAL_SCROLLBAR_HEIGHT = 12;
-const MONOSPACE_CHARACTER_WIDTH = 6.65;
-const CODE_HORIZONTAL_PADDING = 16;
+const MONOSPACE_CHARACTER_WIDTH = 7.56;
+const CODE_HORIZONTAL_PADDING = 37.8;
 
 type LineKind = "context" | "removed" | "added" | "empty";
 
@@ -74,6 +76,8 @@ export interface SplitDiffInlineThread {
   side: "old" | "new";
   content: ReactNode;
 }
+
+const EMPTY_INLINE_THREADS: SplitDiffInlineThread[] = [];
 
 export interface SplitDiffLinePoint {
   side: "old" | "new";
@@ -183,7 +187,7 @@ export function ReviewSplitDiff({
   contextBusy = false,
   onExpandContext,
   inlineEditor,
-  inlineThreads = [],
+  inlineThreads = EMPTY_INLINE_THREADS,
   scrollRoot,
   findQuery = "",
   findMatch,
@@ -256,13 +260,17 @@ export function ReviewSplitDiff({
   const canvasWidth = width;
   const codeColumnWidth = Math.max(80, (canvasWidth - GUTTER_WIDTH * 2) / 2);
   const columns = `${GUTTER_WIDTH}px ${codeColumnWidth}px ${GUTTER_WIDTH}px ${codeColumnWidth}px`;
+  const codeWidths = useMemo(() => ({
+    old: maxCodeWidth(rows.map((row) => row.oldText)),
+    new: maxCodeWidth(rows.map((row) => row.newText)),
+  }), [rows]);
   const oldContentWidth = Math.max(
     codeColumnWidth,
-    maxCodeWidth(rows.map((row) => row.oldText)),
+    codeWidths.old,
   );
   const newContentWidth = Math.max(
     codeColumnWidth,
-    maxCodeWidth(rows.map((row) => row.newText)),
+    codeWidths.new,
   );
   const hasHorizontalOverflow =
     oldContentWidth > codeColumnWidth || newContentWidth > codeColumnWidth;
@@ -669,7 +677,7 @@ function lowerBound(values: number[], target: number) {
   return low;
 }
 
-function SplitRow({
+const SplitRow = memo(function SplitRow({
   row,
   language,
   top,
@@ -701,7 +709,7 @@ function SplitRow({
   if (row.kind === "hunk") {
     return (
       <div
-        className="gitlab-diff-hunk absolute left-0 right-0 flex items-center gap-1 px-2 font-mono text-[11px]"
+        className="gitlab-diff-hunk absolute left-0 right-0 flex items-center gap-1 px-2 font-mono text-xs"
         style={{ top, height: ROW_HEIGHT }}
       >
         {canExpandContext && onExpandContext && (
@@ -812,7 +820,7 @@ function SplitRow({
       />
     </div>
   );
-}
+});
 
 function rowInSelection(
   row: SplitDiffRow,
@@ -845,7 +853,7 @@ function LineNumber({
   if (!onClick) return <span className={className}>{value ?? ""}</span>;
   return (
     <button
-      className={`${className} hover:text-white`}
+      className={className}
       aria-label={`Comment on ${side} line ${value}`}
       onClick={(event) => onClick(event.shiftKey)}
     >
@@ -929,7 +937,7 @@ function CodeCell({
   const renderedContent = (
     <span
       className="gitlab-diff-code-content"
-      style={{ transform: `translateX(-${scrollLeft}px)` }}
+      style={scrollLeft ? { transform: `translateX(-${scrollLeft}px)` } : undefined}
     >
       {content}
     </span>

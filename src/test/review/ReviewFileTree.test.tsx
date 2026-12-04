@@ -129,6 +129,20 @@ describe("ReviewFileTree", () => {
     expect(screen.getByTitle("src/lib/deep.ts")).toHaveAttribute("aria-selected", "true");
   });
 
+  it.each(["tree", "list"] as const)("moves selection between branches in %s mode without losing file updates", (mode) => {
+    const onSelect = vi.fn();
+    const view = render(<ReviewFileTree files={files} selectedFile={files[1]} query="" mode={mode} onSelect={onSelect} />);
+    expect(screen.getByTitle("src/main.ts")).toHaveAttribute("aria-selected", "true");
+    view.rerender(<ReviewFileTree files={files} selectedFile={files[3]} query="" mode={mode} onSelect={onSelect} />);
+    expect(screen.getByTitle("src/main.ts")).toHaveAttribute("aria-selected", "false");
+    expect(screen.getByTitle("test/main.test.ts")).toHaveAttribute("aria-selected", "true");
+
+    const refreshed = files.map(file => ({ ...file, additions: 42 }));
+    view.rerender(<ReviewFileTree files={refreshed} selectedFile={refreshed[3]} query="" mode={mode} onSelect={onSelect} />);
+    expect(screen.getByTitle("test/main.test.ts")).toHaveAttribute("aria-selected", "true");
+    expect(within(screen.getByTitle("test/main.test.ts")).getByText("+42")).toBeVisible();
+  });
+
   it("keeps collapse-all state when navigating to another file", async () => {
     const onSelect = vi.fn();
     const { rerender } = render(<ReviewFileTree files={files} selectedFile={files[0]} query="" onSelect={onSelect} />);

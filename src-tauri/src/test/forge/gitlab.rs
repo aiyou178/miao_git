@@ -2154,7 +2154,7 @@ fn restores_saved_http_urls_from_any_website_without_expanding_gitlab_identity()
     let saved = "https://gitlab.example.test/root/team/miaogit/-/merge_requests/11";
 
     assert_eq!(
-        validated_web_panel_url(&connection, Some(saved))
+        validated_web_panel_url(&connection, Some(saved), None)
             .unwrap()
             .as_str(),
         saved,
@@ -2163,13 +2163,14 @@ fn restores_saved_http_urls_from_any_website_without_expanding_gitlab_identity()
         validated_web_panel_url(
             &connection,
             Some("https://gitlab.example.test/other/team/miaogit"),
+            None,
         )
         .unwrap()
         .as_str(),
         "https://gitlab.example.test/other/team/miaogit",
     );
     assert_eq!(
-        validated_web_panel_url(&connection, Some("https://evil.example/root"))
+        validated_web_panel_url(&connection, Some("https://evil.example/root"), None)
             .unwrap()
             .as_str(),
         "https://evil.example/root",
@@ -2182,7 +2183,7 @@ fn restores_saved_http_urls_from_any_website_without_expanding_gitlab_identity()
         "not a url",
     ] {
         assert_eq!(
-            validated_web_panel_url(&connection, Some(invalid))
+            validated_web_panel_url(&connection, Some(invalid), None)
                 .unwrap()
                 .as_str(),
             connection.base_url,
@@ -2399,4 +2400,40 @@ fn oauth_authentication_preserves_native_api_and_git_capabilities_without_cookie
         .unwrap(),
         "oauth2:fixture-oauth"
     );
+}
+
+#[test]
+fn restores_the_native_diff_destination_before_the_previous_website_location() {
+    let connection =
+        crate::test_support::connection("site", ForgeKind::Gitlab, "https://gitlab.aiyou178.com")
+            .connection;
+    let website = "https://gitlab.aiyou178.com/mdt/datamap_v2/-/merge_requests/251";
+    for suffix in [
+        "/diffs",
+        "/diffs?diff_id=44",
+        "/diffs?commit_id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] {
+        let native = format!("{website}{suffix}");
+        let url = validated_web_panel_url(&connection, Some(website), Some(&native)).unwrap();
+        let request = local_diff_request("site", "main", &connection, &url).unwrap();
+        assert_eq!(request.url, native);
+        assert_eq!(
+            request.version_id.as_deref(),
+            suffix.contains("diff_id").then_some("44")
+        );
+        assert!(!request.commit);
+        assert!(website::supported_selection(&url, false, request.commit));
+        let bypass = Mutex::new(HashMap::new());
+        assert!(!take_web_panel_navigation_bypass(&bypass, "panel", &url));
+        bypass.lock().insert(
+            "panel".into(),
+            WebPanelNavigationBypass {
+                route_key: local_diff_route_key(&connection, &url).unwrap(),
+            },
+        );
+        assert!(
+            take_web_panel_navigation_bypass(&bypass, "panel", &url),
+            "an explicit View on website still bypasses native review"
+        );
+    }
 }

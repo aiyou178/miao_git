@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { DiffFile } from "../../features/review/types";
-import { diffFindMatches, diffFindStartPosition } from "../../features/review/ReviewPanel";
+import { buildDiffFindIndex, diffFindMatches, diffFindStartPosition } from "../../features/review/ReviewPanel";
 import { diffFindFileKey, findTextMatchStarts, readDiffFindContext } from "../../features/review/reviewDiffFind";
 
 describe("diff find helpers", () => {
@@ -93,9 +93,20 @@ describe("diff find helpers", () => {
     const patches = {
       [diffFindFileKey("b.ts", "b.ts")]: "@@ -0,0 +1 @@\n+Needle",
     };
-    expect(diffFindMatches(files, patches, "needle", "side-by-side")).toHaveLength(3);
-    expect(diffFindMatches(files, patches, "needle", "unified")).toEqual([
+    const index = buildDiffFindIndex(files, patches);
+    expect(diffFindMatches(index, "needle", "side-by-side")).toHaveLength(3);
+    expect(diffFindMatches(index, "needle", "unified")).toEqual([
       expect.objectContaining({ newPath: "a.ts", side: "new", line: 1 }),
+      expect.objectContaining({ newPath: "b.ts", side: "new", line: 1 }),
+    ]);
+    expect(diffFindMatches(index, "need", "unified").map(match => match.length)).toEqual([4, 4]);
+    const updated = buildDiffFindIndex(files, {
+      [diffFindFileKey("b.ts", "b.ts")]: "@@ -0,0 +1 @@\n+replacement",
+    });
+    expect(diffFindMatches(updated, "needle", "unified")).toEqual([
+      expect.objectContaining({ newPath: "a.ts", side: "new", line: 1 }),
+    ]);
+    expect(diffFindMatches(updated, "replacement", "unified")).toEqual([
       expect.objectContaining({ newPath: "b.ts", side: "new", line: 1 }),
     ]);
   });
@@ -116,24 +127,25 @@ describe("diff find helpers", () => {
       file("b.txt", "@@ -10,2 +20,2 @@\n needle before\n needle and needle"),
       file("c.txt", "@@ -1 +1 @@\n needle after"),
     ];
-    const matches = diffFindMatches(files, {}, "needle", "side-by-side");
+    const index = buildDiffFindIndex(files, {});
+    const matches = diffFindMatches(index, "needle", "side-by-side");
     const anchor = {
       fileKey: diffFindFileKey("b.txt", "b.txt"),
       side: "new" as const,
       line: 21,
       start: 11,
     };
-    const position = diffFindStartPosition(files, {}, matches, anchor);
+    const position = diffFindStartPosition(index, matches, anchor);
     expect(matches[position]).toMatchObject({ newPath: "b.txt", side: "new", line: 21, start: 11 });
-    expect(matches[diffFindStartPosition(files, {}, matches, { ...anchor, start: 50 })])
+    expect(matches[diffFindStartPosition(index, matches, { ...anchor, start: 50 })])
       .toMatchObject({ newPath: "c.txt", line: 1 });
-    expect(diffFindStartPosition(files, {}, matches, {
+    expect(diffFindStartPosition(index, matches, {
       ...anchor, fileKey: diffFindFileKey("c.txt", "c.txt"), line: 100,
     })).toBe(0);
-    expect(diffFindStartPosition(files, {}, [], anchor)).toBe(-1);
+    expect(diffFindStartPosition(index, [], anchor)).toBe(-1);
 
-    const laterOnly = diffFindMatches(files, {}, "after", "unified");
-    expect(diffFindStartPosition(files, {}, laterOnly, anchor)).toBe(0);
+    const laterOnly = diffFindMatches(index, "after", "unified");
+    expect(diffFindStartPosition(index, laterOnly, anchor)).toBe(0);
     expect(laterOnly[0]).toMatchObject({ newPath: "c.txt", side: "new" });
   });
 });

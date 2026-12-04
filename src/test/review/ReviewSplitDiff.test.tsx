@@ -83,19 +83,19 @@ describe("ReviewSplitDiff", () => {
       let precedingHeight = 1000;
       Object.defineProperty(root, "clientHeight", { configurable: true, value: 480 });
       root.getBoundingClientRect = () => new DOMRect(0, 0, 980, 480);
-      viewport.getBoundingClientRect = () => new DOMRect(0, precedingHeight - root.scrollTop, 980, 48000);
-      await waitFor(() => expect(root.scrollTop).toBe(24784));
+      viewport.getBoundingClientRect = () => new DOMRect(0, precedingHeight - root.scrollTop, 980, 40320);
+      await waitFor(() => expect(root.scrollTop).toBeCloseTo(20940.16, 2));
       fireEvent.scroll(root);
       expect(document.querySelector("[data-diff-find-current='true']")).toHaveTextContent("line 1000");
       const preceding = screen.getByTestId("preceding-file");
       precedingHeight = 3000;
       act(() => observers.filter(value => value.targets.includes(preceding)).forEach(value => value.update()));
-      await waitFor(() => expect(root.scrollTop).toBe(26784));
+      await waitFor(() => expect(root.scrollTop).toBeCloseTo(22940.16, 2));
       fireEvent.wheel(root);
       precedingHeight = 6000;
       act(() => observers.filter(value => value.targets.includes(preceding)).forEach(value => value.update()));
       await new Promise(resolve => setTimeout(resolve, 30));
-      expect(root.scrollTop).toBe(26784);
+      expect(root.scrollTop).toBeCloseTo(22940.16, 2);
     } finally { globalThis.ResizeObserver = OriginalObserver; }
   });
 
@@ -147,7 +147,7 @@ describe("ReviewSplitDiff", () => {
       const root = screen.getByTestId('shared-scroll');
       const viewport = screen.getByTestId('gitlab-split-diff-viewport');
       root.getBoundingClientRect = () => ({ top: 0 } as DOMRect);
-      viewport.getBoundingClientRect = () => ({ top: -24000 } as DOMRect);
+      viewport.getBoundingClientRect = () => ({ top: -20160 } as DOMRect);
       fireEvent.scroll(root);
       expect(screen.getByRole('button', { name: 'Comment on new line 1000' })).toBeInTheDocument();
       fireEvent.scroll(viewport);
@@ -171,7 +171,7 @@ describe("ReviewSplitDiff", () => {
     expect(viewport).not.toHaveClass('overflow-y-auto');
     expect(screen.queryByRole('button', { name: 'Comment on new line 1000' })).not.toBeInTheDocument();
     root.getBoundingClientRect = () => ({ top: 0, bottom: 480 } as DOMRect);
-    viewport.getBoundingClientRect = () => ({ top: -24000 } as DOMRect);
+    viewport.getBoundingClientRect = () => ({ top: -20160 } as DOMRect);
     fireEvent.scroll(root);
     expect(screen.getByRole('button', { name: 'Comment on new line 1000' })).toBeInTheDocument();
     viewport.getBoundingClientRect = () => ({ top: 0 } as DOMRect);
@@ -322,7 +322,7 @@ describe("ReviewSplitDiff", () => {
     );
 
     const editor = screen.getByText("Inline editor").parentElement;
-    expect(editor).toHaveStyle({ top: "48px", height: "252px" });
+    expect(editor).toHaveStyle({ top: "40.32px", height: "252px" });
   });
 
   it("keeps the draft, caret and focus when scrolling past the comment anchor", async () => {
@@ -334,7 +334,7 @@ describe("ReviewSplitDiff", () => {
     await userEvent.type(input, "Keep this draft");
     input.setSelectionRange(5, 9);
     const viewport = screen.getByTestId("gitlab-split-diff-viewport");
-    fireEvent.scroll(viewport, { target: { scrollTop: 24000 } });
+    fireEvent.scroll(viewport, { target: { scrollTop: 20160 } });
     expect(screen.getByRole("textbox", { name: "Inline comment" })).toBe(input);
     expect(input).toHaveFocus();
     expect(input).toHaveValue("Keep this draft");
@@ -432,7 +432,7 @@ describe("ReviewSplitDiff", () => {
     );
 
     const thread = screen.getByText("Existing discussion").parentElement;
-    expect(thread).toHaveStyle({ top: "48px", height: "164px" });
+    expect(thread).toHaveStyle({ top: "40.32px", height: "164px" });
   });
 
   it("scrolls long old and new code panes independently", () => {
@@ -448,6 +448,7 @@ describe("ReviewSplitDiff", () => {
     const viewport = screen.getByTestId("gitlab-split-diff-viewport");
     const canvas = screen.getByTestId("gitlab-split-diff-canvas");
     const diffRow = canvas.querySelector<HTMLElement>(".gitlab-diff-row");
+    expect(document.querySelector(".gitlab-diff-code-content")).not.toHaveAttribute("style");
     const oldScroller = screen.getByLabelText("Scroll old code horizontally");
     const newScroller = screen.getByLabelText("Scroll new code horizontally");
     const oldContent = canvas.querySelector<HTMLElement>(
@@ -469,7 +470,7 @@ describe("ReviewSplitDiff", () => {
     fireEvent.wheel(oldContent!, { deltaX: 160, deltaY: 0 });
     expect(oldScroller.scrollLeft).toBe(160);
     expect(oldContent).toHaveStyle({ transform: "translateX(-160px)" });
-    expect(newContent).toHaveStyle({ transform: "translateX(-0px)" });
+    expect(newContent).not.toHaveAttribute("style");
 
     fireEvent.wheel(newContent!, {
       deltaX: 0,
@@ -479,6 +480,26 @@ describe("ReviewSplitDiff", () => {
     expect(newScroller.scrollLeft).toBe(220);
     expect(oldContent).toHaveStyle({ transform: "translateX(-160px)" });
     expect(newContent).toHaveStyle({ transform: "translateX(-220px)" });
+  });
+
+  it("updates horizontal overflow when an offscreen line changes in the same file", () => {
+    const shortPatch = "@@ -1 +1 @@\n-old\n+new";
+    const view = render(<ReviewSplitDiff path="example.txt" patch={shortPatch} />);
+    expect(screen.queryByLabelText("Scroll new code horizontally")).not.toBeInTheDocument();
+
+    const longLine = "long content ".repeat(100);
+    const longPatch = "@@ -1,100 +1,100 @@\n" +
+      Array.from({ length: 99 }, (_, index) => ` line ${index + 1}`).join("\n") +
+      `\n-old\n+${longLine}`;
+    view.rerender(<ReviewSplitDiff path="example.txt" patch={longPatch} />);
+    const oldContent = screen.getByLabelText("Scroll old code horizontally").firstElementChild as HTMLElement;
+    const newContent = screen.getByLabelText("Scroll new code horizontally").firstElementChild as HTMLElement;
+    expect(Number.parseFloat(newContent.style.width)).toBeGreaterThan(Number.parseFloat(oldContent.style.width));
+    expect(screen.queryByText(longLine)).not.toBeInTheDocument();
+
+    view.rerender(<ReviewSplitDiff path="example.txt" patch={shortPatch} />);
+    expect(screen.queryByLabelText("Scroll new code horizontally")).not.toBeInTheDocument();
+    expect(screen.getByTestId("gitlab-split-diff-viewport")).toHaveTextContent("new");
   });
 
   it("starts each selected file at its first line and left edge", () => {

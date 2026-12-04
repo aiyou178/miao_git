@@ -75,8 +75,11 @@ export function readDiffFindContext(root: HTMLElement | null): {
 
 export function findTextMatchStarts(text: string, query: string): number[] {
   if (!query) return [];
-  const normalizedText = text.toLocaleLowerCase();
-  const normalizedQuery = query.toLocaleLowerCase();
+  return findNormalizedTextMatchStarts(text.toLocaleLowerCase(), query.toLocaleLowerCase());
+}
+
+export function findNormalizedTextMatchStarts(normalizedText: string, normalizedQuery: string): number[] {
+  if (!normalizedQuery) return [];
   const starts: number[] = [];
   let offset = 0;
   while (offset <= normalizedText.length - normalizedQuery.length) {
