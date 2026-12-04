@@ -290,6 +290,7 @@ export class FakeReviewClient implements ReviewClient {
         pageId: string;
         url: string;
         allowDiffNavigation: boolean;
+        returnFromDiff?: boolean;
       }
   > = [];
   gitlabConnections: Connection[] = [];
@@ -398,6 +399,7 @@ export class FakeReviewClient implements ReviewClient {
     pageId: string,
     url: string,
     allowDiffNavigation = false,
+    returnFromDiff?: boolean,
   ) {
     this.gitlabWebPanelCalls.push({
       operation: "navigate",
@@ -405,6 +407,7 @@ export class FakeReviewClient implements ReviewClient {
       pageId,
       url,
       allowDiffNavigation,
+      ...(returnFromDiff && { returnFromDiff }),
     });
   }
   async closeReviewWebPanel(connectionId: string, pageId: string) {

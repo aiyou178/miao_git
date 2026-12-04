@@ -28,6 +28,7 @@ function page(before?: (window: Window) => void) {
     window, storage: window.localStorage, writes: () => writes,
     advance: (ms: number) => { time += ms; },
     pause: (value: boolean) => window.eval(`window.__miaogitStorageBudget.pause(${value})`),
+    canRotate: (): boolean => window.eval("window.__miaogitStorageBudget.canRotate()"),
     prepare: (): { ready: boolean } => window.eval("window.__miaogitStorageBudget.prepareRotation()"),
     cancel: () => window.eval("window.__miaogitStorageBudget.cancelRotation()"),
   };
@@ -90,6 +91,35 @@ it("deduplicates normal writes and enforces atomic quota failures for methods an
   test.storage.setItem("draft", "resumed");
   expect(test.storage.getItem("draft")).toBe("resumed");
   expect(Object.keys(test.storage)).toContain("named");
+});
+
+it("leaves requests and page initialization running during write pressure and readiness probes", async () => {
+  const request = vi.fn().mockResolvedValue(new Response("loaded"));
+  const test = page(window => {
+    window.fetch = request;
+    window.localStorage.setItem(cacheKey, "[]");
+  });
+  test.pause(true);
+  test.storage.setItem(cacheKey, JSON.stringify([entry("https://gitlab.example.test/changes", test.window.Date.now())]));
+  expect(test.storage.getItem(cacheKey)).toBe("[]");
+  expect(test.writes()).toBe(0);
+  expect(test.canRotate()).toBe(true);
+  await test.window.fetch("/graphql", { method: "POST" });
+  expect(request).toHaveBeenCalledOnce();
+  expect(test.canRotate()).toBe(true);
+});
+
+it("ignores the app's inert navigation reports but defers for uninspectable website frames", () => {
+  const test = page();
+  const frame = test.window.document.createElement("iframe");
+  frame.hidden = true;
+  frame.setAttribute("sandbox", "");
+  frame.setAttribute("referrerpolicy", "no-referrer");
+  frame.src = "/changes#__miaogit_gitlab_location=fixture";
+  test.window.document.body.append(frame);
+  expect(test.canRotate()).toBe(true);
+  frame.src = "https://other.example.test/#__miaogit_gitlab_location=fixture";
+  expect(test.canRotate()).toBe(false);
 });
 
 it("limits high-frequency writes without turning synchronous calls into deferred writes", () => {

@@ -17,17 +17,11 @@ thread_local! {
     static PAGES: RefCell<HashMap<String, Page>> = RefCell::new(HashMap::new());
 }
 
-pub(super) fn navigation(label: &str, url: &url::Url) -> bool {
+pub(super) fn navigation(label: &str, url: &url::Url, allowed_website: bool) -> bool {
     PAGES.with_borrow(|pages| {
-        pages.get(label).is_some_and(|p| {
-            url.as_str() == "about:blank"
-                || unsafe {
-                    p.item
-                        .URL()
-                        .absoluteString()
-                        .is_some_and(|s| s.to_string() == url.as_str())
-                }
-        })
+        pages
+            .get(label)
+            .is_some_and(|p| p.allows_navigation(url.as_str() == "about:blank", allowed_website))
     })
 }
 
@@ -202,56 +196,75 @@ pub(super) fn restore(app: &AppHandle, labels: &[String]) {
     }
 }
 
-async fn finish(app: &AppHandle, labels: &[String]) {
+async fn finish(app: &AppHandle, budget: &Arc<StorageBudget>, labels: &[String]) {
     restore(app, labels);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    loop {
-        let mut done = true;
-        for label in labels {
-            let Some(view) = app.get_webview(label) else {
-                continue;
-            };
-            let label = label.clone();
-            let (tx, rx) = oneshot::channel();
-            let _ = view.with_webview(move |p| unsafe {
-                let n = &*p.inner().cast::<WKWebView>();
-                let script = PAGES.with_borrow_mut(|pages| {
-                    let Some(page) = pages.get(&label) else {
-                        return Some(String::new());
-                    };
-                    if n.isLoading() || n.URL().as_deref() != Some(&*page.item.URL()) {
-                        return None;
+    let _ = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let mut done = true;
+            for label in labels {
+                let Some(view) = app.get_webview(label) else {
+                    continue;
+                };
+                let label = label.clone();
+                let budget = budget.clone();
+                let (tx, rx) = oneshot::channel();
+                let _ = view.with_webview(move |p| unsafe {
+                    let n = &*p.inner().cast::<WKWebView>();
+                    let script = PAGES.with_borrow_mut(|pages| {
+                        let Some(page) = pages.get(&label) else {
+                            return Some(String::new());
+                        };
+                        if n.isLoading()
+                            || n.URL().is_none_or(|url| {
+                                url.absoluteString()
+                                    .is_none_or(|value| value.to_string() == "about:blank")
+                            })
+                        {
+                            return None;
+                        }
+                        let scroll = if n.URL().as_deref() == Some(&*page.item.URL()) {
+                            format!("scrollTo({}, {}); ", page.x, page.y)
+                        } else {
+                            String::new()
+                        };
+                        pages.remove(&label);
+                        Some(format!(
+                            "{scroll}window.__miaogitStorageBudget?.cancelRotation();"
+                        ))
+                    });
+                    if let Some(script) = script.as_ref().filter(|s| !s.is_empty()) {
+                        budget.state.lock().cycling_pages.remove(&label);
+                        n.evaluateJavaScript_completionHandler(&NSString::from_str(script), None);
                     }
-                    let script = format!(
-                        "scrollTo({}, {}); window.__miaogitStorageBudget?.cancelRotation();",
-                        page.x, page.y
-                    );
-                    pages.remove(&label);
-                    Some(script)
+                    let _ = tx.send(script.is_some());
                 });
-                if let Some(script) = script.as_ref().filter(|s| !s.is_empty()) {
-                    n.evaluateJavaScript_completionHandler(&NSString::from_str(script), None);
-                }
-                let _ = tx.send(script.is_some());
-            });
-            done &= tokio::time::timeout(Duration::from_secs(1), rx)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                == Some(true);
+                done &= rx.await == Ok(true);
+            }
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if done || tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    })
+    .await;
     for label in labels {
-        // This also unfreezes prepared pages when another page deferred the cycle.
         if let Some(view) = app.get_webview(label) {
             let _ = view.eval("window.__miaogitStorageBudget?.cancelRotation();");
         }
+        super::sync_website_pause(app, label, true);
     }
-    let _ = app.run_on_main_thread(|| PAGES.with_borrow_mut(HashMap::clear));
+    let labels = labels.to_vec();
+    let budget = budget.clone();
+    let (tx, rx) = oneshot::channel();
+    let _ = app.run_on_main_thread(move || {
+        let mut state = budget.state.lock();
+        for label in labels {
+            state.cycling_pages.remove(&label);
+        }
+        PAGES.with_borrow_mut(HashMap::clear);
+        let _ = tx.send(());
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(1), rx).await;
 }
 
 pub(super) async fn run(
@@ -260,27 +273,41 @@ pub(super) async fn run(
     budget: Arc<StorageBudget>,
     db: Database,
 ) -> &'static str {
+    let mut cycling = Vec::new();
     let work = async {
-        let mut prepared = !labels.is_empty();
-        for label in labels {
-            if !prepare(app, label).await {
-                prepared = false;
+        let eligible = futures_util::future::join_all(labels.iter().map(|label| async {
+            evaluate(
+                app,
+                label,
+                "String(window.__miaogitStorageBudget?.canRotate() === true)",
+            )
+            .await
+            .as_deref()
+                == Some("true")
+        }))
+        .await;
+        let mut blanked = true;
+        for (label, eligible) in labels.iter().zip(eligible) {
+            if budget.stopping.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
-        }
-        if !prepared || budget.stopping.load(std::sync::atomic::Ordering::Acquire) {
-            return "deferred";
-        }
-        let mut blanked = true;
-        for label in labels {
-            blanked &= blank(app, label).await;
-        }
-        if blanked {
-            for label in labels {
-                if !evict_memory_cache(app, label).await {
-                    break;
+            if eligible && prepare(app, label).await {
+                budget.state.lock().cycling_pages.insert(label.clone());
+                cycling.push(label.clone());
+                blanked &= blank(app, label).await;
+            } else if eligible {
+                // The page became busy between probing and capturing history.
+                if let Some(view) = app.get_webview(label) {
+                    let _ = view.eval("window.__miaogitStorageBudget?.cancelRotation();");
                 }
             }
+        }
+        if cycling.is_empty() {
+            return "deferred";
+        }
+        if blanked {
+            // All pages in this cycle share a data store.
+            evict_memory_cache(app, &cycling[0]).await;
             for _ in 0..15 {
                 let maintenance = budget.clone();
                 let db = db.clone();
@@ -298,6 +325,7 @@ pub(super) async fn run(
     let outcome = tokio::time::timeout(Duration::from_secs(20), work)
         .await
         .unwrap_or("timed_out");
-    finish(app, labels).await;
+    // Include candidates whose evaluation timed out after the script ran.
+    finish(app, &budget, labels).await;
     outcome
 }
