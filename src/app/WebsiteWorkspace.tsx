@@ -231,7 +231,13 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
         let site = current.current.connections.find(c => c.id === request.connectionId);
         if (!site) site = (await reviewClient.listReviewConnections().catch(() => [])).find(c => c.id === request.connectionId);
         if (!applies() || !site) return;
+        // Claim the page before React commits so late website locations cannot
+        // replace the native destination saved for restart.
+        current.current = { ...current.current, route: request,
+          routes: { ...current.current.routes, [request.pageId]: request } };
         setDraft(null); setError(""); setRouteSites(values => ({ ...values, [request.pageId]: site }));
+        setTabs(session => ({ ...session, pages: session.pages.map(item => item.id === request.pageId
+          ? { ...item, initialUrl: request.url } : item) }));
         setRoutes(values => values[request.pageId] ? values : { ...values, [request.pageId]: request });
       })),
       listen(reviewClient.onReviewWebPageOpenRequest(request => {
@@ -377,7 +383,8 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     if (!ownerId || tabs.pages.length <= 1) return;
     const remaining = tabs.pages.filter(item => item.id !== id);
     setTabs({ pages: remaining, activePageId: page === id ? remaining[Math.max(0, tabs.pages.findIndex(item => item.id === id) - 1)].id : page });
-    setRoutes(values => ({ ...values, [id]: undefined })); setDraft(null);
+    setRoutes(values => ({ ...values, [id]: undefined }));
+    if (page === id) setDraft(null);
     setPatchViews(values => ({ ...values, [id]: undefined }));
     setRouteSites(values => ({ ...values, [id]: undefined }));
     pending.current.delete(id);
@@ -390,13 +397,20 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
       <div role="tablist" aria-label="Web pages" aria-orientation="vertical" className="scrollbar-thin flex min-h-0 flex-1 flex-col items-center gap-1 overflow-auto px-1">
         {tabs.pages.map((item, index) => {
           const label = tabLabel(item, index);
-          return <button key={item.id} role="tab" aria-label={label} aria-selected={page === item.id}
+          return <div key={item.id} className="relative h-10 w-10 shrink-0">
+            <button role="tab" aria-label={label} aria-selected={page === item.id}
             title={`${label}${index < 9 ? ` (⌘${index + 1})` : ""}`}
-            className={`relative flex h-9 w-10 shrink-0 flex-col items-center justify-center rounded border text-[10px] leading-3 ${page === item.id ? "border-primary/50 bg-accent text-foreground" : "border-transparent text-muted-foreground hover:bg-accent"}`}
-            onClick={() => select(item.id)}>
-            <span className="text-[9px] tabular-nums opacity-70">{index + 1}</span>
+            className={`flex h-full w-full flex-col items-center justify-center rounded border text-[10px] leading-3 ${page === item.id ? "border-primary/50 bg-accent text-foreground" : "border-transparent text-muted-foreground hover:bg-accent"}`}
+            onClick={() => select(item.id)}
+            onAuxClick={event => { if (event.button === 1) { event.preventDefault(); closeTab(item.id); } }}>
+            <span className="self-start pl-1.5 text-[9px] tabular-nums opacity-70">{index + 1}</span>
             <span className="max-w-full truncate px-0.5">{label.slice(0, 3)}</span>
-          </button>;
+            </button>
+            {tabs.pages.length > 1 && <button
+              className="absolute right-0 top-0 flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+              aria-label={`Close tab ${index + 1}`} title={`Close ${label}`}
+              onClick={() => closeTab(item.id)}><X className="h-3 w-3" /></button>}
+          </div>;
         })}
       </div>
       <button className="icon-button mx-auto mt-1 h-7 w-7 shrink-0" aria-label="New tab" title="New tab" disabled={tabs.pages.length >= 32} onClick={() => newTab()}><Plus className="h-3 w-3" /></button>
@@ -458,7 +472,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
                 }
               }}
             /> : <>
-              <button className={`min-w-0 flex-1 truncate rounded px-2 py-1.5 text-left text-sm ${page === item.id ? "bg-accent" : ""}`} role="tab" aria-selected={page === item.id} title={item.initialUrl ?? owner.baseUrl} onClick={() => select(item.id)} onDoubleClick={() => renameTab(item.id)}>{label}</button>
+              <button className={`min-w-0 flex-1 truncate rounded px-2 py-1.5 text-left text-sm ${page === item.id ? "bg-accent" : ""}`} role="tab" aria-selected={page === item.id} title={item.initialUrl ?? owner.baseUrl} onClick={() => select(item.id)} onAuxClick={event => { if (event.button === 1) { event.preventDefault(); closeTab(item.id); } }} onDoubleClick={() => renameTab(item.id)}>{label}</button>
               <button className="icon-button h-6 w-6 shrink-0" aria-label={`Rename ${label}`} title={`Rename ${label}`} onClick={() => renameTab(item.id)}><Pencil className="h-3 w-3" /></button>
             </>}
             {tabs.pages.length > 1 && <button className="icon-button h-6 w-6 shrink-0" aria-label={`Close tab ${index + 1}`} onClick={() => closeTab(item.id)}><X className="h-3 w-3" /></button>}

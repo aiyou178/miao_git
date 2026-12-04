@@ -667,12 +667,13 @@ impl GitLabService {
         self.web_panel_active_pages
             .lock()
             .insert(id.to_owned(), page_id.to_owned());
+        let mut initial_diff_url = None;
         let webview = if let Some(webview) = app.get_webview(&label) {
             webview
         } else {
             let restored_url = self.db.gitlab_web_panel_url(id, page_id)?;
             let initial_url =
-                validated_web_panel_url(&connection, restored_url.as_deref().or(initial_url))?;
+                validated_web_panel_url(&connection, restored_url.as_deref(), initial_url)?;
             let initial_url = if valid_web_panel_url_for_app(app, &initial_url) {
                 initial_url
             } else {
@@ -687,10 +688,8 @@ impl GitLabService {
             let initial_site = self
                 .panel_site_for_url(&connection, &initial_url)
                 .unwrap_or_else(|| connection.clone());
-            if let Some(route_key) = local_diff_route_key(&initial_site, &initial_url) {
-                self.web_panel_navigation_bypass
-                    .lock()
-                    .insert(label.clone(), WebPanelNavigationBypass { route_key });
+            if local_diff_route_key(&initial_site, &initial_url).is_some() {
+                initial_diff_url = Some(initial_url.clone());
             }
             let navigation_app = app.clone();
             let navigation_connection = connection.clone();
@@ -1037,6 +1036,9 @@ impl GitLabService {
         webview
             .set_focus()
             .map_err(|error| AppError::Runtime(error.to_string()))?;
+        if let Some(url) = initial_diff_url {
+            self.intercept_panel_diff(app, &connection, page_id, &url, true);
+        }
         if let Ok(url) = webview_current_url(&webview) {
             emit_web_panel_location(app, &connection, id, page_id, &url);
             if let Some(site) = self.panel_site_for_url(&connection, &url) {
@@ -7549,9 +7551,13 @@ fn gitlab_web_page_shortcut(target: &Url) -> Option<u8> {
         .then_some(shortcut_number)
 }
 
-fn validated_web_panel_url(connection: &Connection, saved_url: Option<&str>) -> AppResult<Url> {
+fn validated_web_panel_url(
+    connection: &Connection,
+    saved_url: Option<&str>,
+    requested_url: Option<&str>,
+) -> AppResult<Url> {
     let fallback = Url::parse(&connection.base_url)?;
-    let Some(saved_url) = saved_url else {
+    let Some(saved_url) = requested_url.or(saved_url) else {
         return Ok(fallback);
     };
     let Ok(saved_url) = Url::parse(saved_url) else {

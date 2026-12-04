@@ -14,12 +14,14 @@ import { ReviewListLayout, useReviewListVisibility } from "./ReviewListLayout";
 import { GitHubReviewActions } from "./ReviewActions";
 import { ReviewCommentTextarea } from "./ReviewCommentTextarea";
 import { ViewFileButton } from "./ViewFileButton";
+import { ReviewViewedButton } from "./ReviewViewedButton";
 import { useDiffNavigation } from "./useDiffNavigation";
 import { useDiffPreparation, diffPreparationFileKey } from "./useDiffPreparation";
 import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -132,6 +134,7 @@ import {
 } from "./reviewFileChange";
 import {
   diffFindFileKey,
+  findNormalizedTextMatchStarts,
   findTextMatchStarts,
   readDiffFindContext,
   type ReviewDiffFindAnchor,
@@ -143,6 +146,7 @@ import {
   type SplitDiffInlineThread,
   type SplitDiffLinePoint,
   type SplitDiffLineSelection,
+  type SplitDiffRow,
 } from "./ReviewSplitDiff";
 
 type DetailTab =
@@ -6330,6 +6334,39 @@ export function Changes({
     collapsed: new Set<string>(),
     ready: false,
   });
+  const filePosition = useRef<{
+    scope: string;
+    element: HTMLElement;
+    fallback: Element | null;
+    offset: number;
+  } | null>(null);
+  const keepFilePosition = useCallback((path?: string) => {
+    const root = continuousRoot.current;
+    if (!root) return;
+    const bounds = root.getBoundingClientRect();
+    const element = Array.from(root.children).find(child => path != null
+      ? (child as HTMLElement).dataset.diffPath === path
+      : child.getBoundingClientRect().bottom > bounds.top);
+    const header = element?.querySelector<HTMLElement>("header");
+    if (!(element instanceof HTMLElement) || !header) return;
+    const title = header.getBoundingClientRect();
+    if (title.bottom <= bounds.top || title.top >= bounds.bottom) return;
+    filePosition.current = {
+      scope: viewedScopeKey, element,
+      fallback: element.nextElementSibling ?? element.previousElementSibling,
+      offset: title.top - bounds.top,
+    };
+  }, [viewedScopeKey]);
+  useLayoutEffect(() => {
+    const anchor = filePosition.current;
+    filePosition.current = null;
+    const root = continuousRoot.current;
+    if (!root || !anchor || anchor.scope !== viewedScopeKey) return;
+    const element = anchor.element.isConnected ? anchor.element : anchor.fallback;
+    const header = element?.isConnected ? element.querySelector<HTMLElement>("header") : null;
+    if (header && element) root.scrollTop += element.getBoundingClientRect().top + element.clientTop -
+      root.getBoundingClientRect().top - anchor.offset;
+  });
   const viewedPaths = useMemo(
     () => fileReview.scope === viewedScopeKey ? fileReview.viewed : new Set<string>(),
     [fileReview.scope, fileReview.viewed, viewedScopeKey],
@@ -6341,6 +6378,7 @@ export function Changes({
   const viewedReady = fileReview.scope === viewedScopeKey && fileReview.ready;
   const fileContentCollapsed = !!selectedFile && collapsedPaths.has(selectedFile.newPath);
   const setFileCollapsed = useCallback((path: string, collapsed: boolean) => {
+    if (collapsed) keepFilePosition(path);
     setFileReview(current => {
       if (current.scope !== viewedScopeKey || current.collapsed.has(path) === collapsed)
         return current;
@@ -6349,11 +6387,12 @@ export function Changes({
       else paths.delete(path);
       return { ...current, collapsed: paths };
     });
-  }, [viewedScopeKey]);
+  }, [viewedScopeKey, keepFilePosition]);
   const setFileViewed = useCallback(async (path: string, viewed: boolean) => {
     await reviewClient.setReviewFileViewed(
       detail.connectionId, detail.projectId, detail.iid, viewedVersionId, path, viewed,
     );
+    keepFilePosition(path);
     setFileReview(current => {
       if (current.scope !== viewedScopeKey) return current;
       const viewedPaths = new Set(current.viewed);
@@ -6367,7 +6406,7 @@ export function Changes({
       }
       return { ...current, viewed: viewedPaths, collapsed: collapsedPaths };
     });
-  }, [detail.connectionId, detail.projectId, detail.iid, viewedVersionId, viewedScopeKey]);
+  }, [detail.connectionId, detail.projectId, detail.iid, viewedVersionId, viewedScopeKey, keepFilePosition]);
   const [viewedBusy, setViewedBusy] = useState(false);
   const [viewedError, setViewedError] = useState<string | null>(null);
   const [binaryBlobs, setBinaryBlobs] = useState<{
@@ -6607,16 +6646,19 @@ export function Changes({
     busy,
     onRefresh,
   ]);
+  const orderedFiles = useMemo(
+    () => orderedDiffFiles(diff?.files ?? [], fileTreeMode),
+    [diff?.files, fileTreeMode],
+  );
   const filteredFiles = useMemo(
     () =>
-      orderedDiffFiles(diff?.files ?? [], fileTreeMode).filter((file) => {
-        if (fileFilter === "all") return true;
+      fileFilter === "all" ? orderedFiles : orderedFiles.filter((file) => {
         if (fileFilter === "binary") return file.binary;
         if (fileFilter === "viewed") return viewedPaths.has(file.newPath);
         if (fileFilter === "unviewed") return !viewedPaths.has(file.newPath);
         return file.changeKind === fileFilter;
       }),
-    [diff?.files, fileFilter, viewedPaths, fileTreeMode],
+    [orderedFiles, fileFilter, viewedPaths],
   );
   const findDiffKey = useMemo(
     () => (diff ? JSON.stringify([diff.refs, diff.selection]) : ""),
@@ -6677,19 +6719,17 @@ export function Changes({
     findIndexKey,
     findOpen,
   ]);
-  const findMatches = useMemo(
+  const findHasQuery = findQuery.length > 0;
+  const findIndex = useMemo(
     () =>
-      findIndexKey === findDiffKey
-        ? diffFindMatches(filteredFiles, findPatches, findQuery, viewMode)
+      findOpen && findHasQuery && findIndexKey === findDiffKey
+        ? buildDiffFindIndex(filteredFiles, findPatches)
         : [],
-    [
-      filteredFiles,
-      findDiffKey,
-      findIndexKey,
-      findPatches,
-      findQuery,
-      viewMode,
-    ],
+    [filteredFiles, findDiffKey, findIndexKey, findPatches, findOpen, findHasQuery],
+  );
+  const findMatches = useMemo(
+    () => diffFindMatches(findIndex, findQuery, viewMode),
+    [findIndex, findQuery, viewMode],
   );
   const findNavigationKey = JSON.stringify([findDiffKey, findQuery, viewMode]);
   const findPosition = useMemo(() => {
@@ -6700,24 +6740,25 @@ export function Changes({
     return navigated >= 0
       ? navigated
       : diffFindStartPosition(
-          filteredFiles,
-          findPatches,
+          findIndex,
           findMatches,
           findAnchor,
         );
   }, [
-    filteredFiles,
+    findIndex,
     findAnchor,
     findMatches,
     findNavigation,
     findNavigationKey,
-    findPatches,
   ]);
   const matched = findPosition >= 0 ? (findMatches[findPosition] ?? null) : null;
-  const currentFindMatch = matched ? {
+  const currentFindMatch = useMemo(() => matched ? {
     ...matched,
     id: JSON.stringify([matched.id, findQuery, findNavigation?.request ?? 0, findRequest]),
-  } : null;
+  } : null, [matched, findQuery, findNavigation?.request, findRequest]);
+  const openDiffFile = useMemo(() => website
+    ? (url: string) => website.open(url, true)
+    : onOpenFile, [website, onOpenFile]);
   const moveFind = useCallback(
     (offset: number) => {
       if (!findMatches.length) return;
@@ -6982,9 +7023,13 @@ export function Changes({
             className="icon-button h-8 w-8"
             aria-label="Collapse all files"
             title="Collapse all files"
-            onClick={() => setFileReview(current => ({
-              ...current, collapsed: new Set(diff.files.map(file => file.newPath)),
-            }))}
+            onClick={() => {
+              keepFilePosition();
+              setFileJump(null);
+              setFileReview(current => ({
+                ...current, collapsed: new Set(diff.files.map(file => file.newPath)),
+              }));
+            }}
           >
             <ChevronsDownUp className="h-4 w-4" />
           </button>
@@ -7295,7 +7340,7 @@ export function Changes({
               ref={continuousRoot}
               data-diff-scroll-root
               style={{ overflowAnchor: "none" }}
-              className="scrollbar-thin min-h-0 min-w-0 overflow-auto bg-[color:var(--diff-background)] text-[color:var(--diff-code)]"
+              className="gitlab-diff-files scrollbar-thin min-h-0 min-w-0 overflow-auto bg-[color:var(--diff-background)] text-[color:var(--diff-code)]"
               aria-label="Continuous file diffs"
               onWheel={() => {
                 setFileJump(null);
@@ -7342,7 +7387,7 @@ export function Changes({
                   onViewed={setFileViewed}
                   collapsed={collapsedPaths.has(file.newPath)}
                   onCollapsed={setFileCollapsed}
-                  onOpenFile={website ? url => website.open(url, true) : onOpenFile}
+                  onOpenFile={openDiffFile}
                 />
               ))}
               {!filteredFiles.length && (
@@ -7355,12 +7400,12 @@ export function Changes({
             <section
               data-diff-old-path={selectedFile?.oldPath}
               data-diff-new-path={selectedFile?.newPath}
-              className="flex min-h-0 min-w-0 flex-col bg-[color:var(--diff-background)] text-[color:var(--diff-code)]"
+              className="gitlab-diff-file gitlab-diff-single flex min-h-0 min-w-0 flex-col bg-[color:var(--diff-background)] text-[color:var(--diff-code)]"
             >
-              <div className="flex h-11 flex-shrink-0 items-center gap-3 border-b border-[color:var(--diff-border)] bg-[color:var(--diff-surface)] px-3">
+              <div className="gitlab-diff-file-header flex flex-shrink-0 items-center gap-3 px-3">
                 <FileCode2 className="h-4 w-4 text-[color:var(--diff-muted)]" />
                 <span
-                  className="min-w-0 flex-1 cursor-text select-text truncate font-mono text-xs"
+                  className="gitlab-diff-file-title min-w-0 flex-1 cursor-text select-text truncate"
                   title={selectedFile ? diffFileLabel(selectedFile) : undefined}
                 >
                   {selectedFile
@@ -7416,16 +7461,10 @@ export function Changes({
                   </button>
                 )}
                 {selectedFile && (
-                  <button
-                    className={`flex h-7 items-center gap-1.5 rounded-md border px-2 text-[11px] ${
-                      viewedPaths.has(selectedFile.newPath)
-                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                        : "border-[color:var(--diff-border)] text-[color:var(--diff-muted)]"
-                    }`}
+                  <ReviewViewedButton
+                    viewed={viewedPaths.has(selectedFile.newPath)}
                     disabled={viewedBusy || !viewedReady}
-                    aria-pressed={viewedPaths.has(selectedFile.newPath)}
-                    title="Viewed state is stored on this device only"
-                    onClick={async () => {
+                    onToggle={async () => {
                       const path = selectedFile.newPath;
                       const next = !viewedPaths.has(path);
                       setViewedBusy(true);
@@ -7438,12 +7477,7 @@ export function Changes({
                         setViewedBusy(false);
                       }
                     }}
-                  >
-                    <Eye className="h-3.5 w-3.5" />
-                    {viewedPaths.has(selectedFile.newPath)
-                      ? "Viewed locally"
-                      : "Mark viewed"}
-                  </button>
+                  />
                 )}
                 {selectedFile && isImageDiffFile(selectedFile) && !selectedFile.binary && <ImagePreviewToggle active={renderedImage} onToggle={() => setRenderedImage(v=>!v)} />}
                 {selectedFile &&
@@ -7824,21 +7858,26 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
       data-diff-path={file.newPath}
       data-diff-old-path={file.oldPath}
       data-diff-new-path={file.newPath}
-      className="border-b border-[color:var(--diff-border)]"
+      data-collapsed={collapsed}
+      className="gitlab-diff-file"
       aria-label={`Diff for ${file.newPath}`}
     >
-      <header className="sticky top-0 z-20 flex min-h-11 items-center gap-2 border-b border-[color:var(--diff-border)] bg-[color:var(--diff-surface)] px-3 py-2">
+      <header className="gitlab-diff-file-header sticky top-0 z-20 flex items-center gap-2 px-3 py-1.5">
         <button
-          className="flex h-6 w-5 shrink-0 select-none items-center justify-center rounded text-xs hover:bg-[color:var(--diff-hover)]"
+          className="flex h-7 w-7 shrink-0 select-none items-center justify-center rounded text-[color:var(--diff-strong)] hover:bg-[color:var(--diff-hover)]"
           aria-label={`${collapsed ? "Expand" : "Collapse"} diff for ${file.newPath}`}
           title={`${collapsed ? "Expand" : "Collapse"} diff for ${file.newPath}`}
           aria-expanded={!collapsed}
           onClick={() => onCollapsed(file.newPath, !collapsed)}
         >
-          <span aria-hidden="true">{collapsed ? "▸" : "▾"}</span>
+          {collapsed ? (
+            <ChevronRight className="h-4 w-4" aria-hidden="true" />
+          ) : (
+            <ChevronDown className="h-4 w-4" aria-hidden="true" />
+          )}
         </button>
         <span
-          className="min-w-0 flex-1 cursor-text select-text truncate font-mono text-xs"
+          className="gitlab-diff-file-title min-w-0 flex-1 cursor-text select-text truncate"
           title={diffFileLabel(file)}
         >
           {diffFileLabel(file)}
@@ -7856,12 +7895,10 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
         )}
         {onOpenFile && <ViewFileButton file={file} connectionId={detail.connectionId}
           projectId={detail.projectId} refs={diff.refs} links={website?.links} onOpen={onOpenFile} />}
-        <button
-          className="rounded border border-[color:var(--diff-border)] px-2 py-1 text-xs"
+        <ReviewViewedButton
+          viewed={viewed}
           disabled={viewedBusy || !viewedReady}
-          aria-pressed={viewed}
-          title="Viewed state is stored on this device only"
-          onClick={async () => {
+          onToggle={async () => {
             setViewedBusy(true);
             setViewedError(null);
             try {
@@ -7872,9 +7909,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
               setViewedBusy(false);
             }
           }}
-        >
-          {viewed ? "Viewed locally" : "Mark viewed"}
-        </button>
+        />
         {isImageDiffFile(file) && !file.binary && <ImagePreviewToggle active={renderedImage} onToggle={()=>{setRenderedImage(v=>!v);setVisible(true);onCollapsed(file.newPath, false);}} />}
         {isMarkdownDiffFile(file) && !isUnchangedRename(file) && (
           <RenderedMarkdownToggle
@@ -8649,7 +8684,7 @@ export function UnifiedDiff({
     <div
       ref={root}
       data-diff-viewport
-      className="scrollbar-thin h-full overflow-auto font-mono text-xs"
+      className="gitlab-unified-diff scrollbar-thin h-full overflow-auto font-mono"
     >
       <div>
       {rows.flatMap((row) => {
@@ -8657,7 +8692,7 @@ export function UnifiedDiff({
           return [
             <div
               key={row.key}
-              className="border-y border-[color:var(--diff-selected-border)] bg-[color:var(--diff-selected-background)] px-3 py-1.5 text-[color:var(--diff-selected-foreground)]"
+              className="gitlab-diff-hunk gitlab-unified-hunk px-3"
             >
               {row.label}
             </div>,
@@ -8757,16 +8792,16 @@ function UnifiedLine({
   const selected = selection?.end.side === side && diffPointCoordinate(selection.end) === line;
   const colors =
     kind === "added"
-      ? "bg-[color:var(--diff-added-line)] text-[color:var(--diff-added-code)]"
+      ? "gitlab-diff-added text-[color:var(--diff-added-code)]"
       : kind === "removed"
-        ? "bg-[color:var(--diff-removed-bg)] text-[color:var(--diff-removed-code)]"
+        ? "gitlab-diff-removed text-[color:var(--diff-removed-code)]"
         : "text-[color:var(--diff-code)]";
   return (
     <>
     <div
-      className={`grid min-w-max grid-cols-[3rem_1.25rem_minmax(40rem,1fr)] leading-6 ${colors}`}
+      className={`gitlab-unified-row grid min-w-max grid-cols-[3rem_1.25rem_minmax(40rem,1fr)] ${colors}`}
     >
-      {onSelectLine && line ? <button className={`select-none border-r border-[color:var(--diff-border)] px-2 text-right ${selected ? "bg-[color:var(--diff-selected-background)]" : "text-[color:var(--diff-gutter)]"}`} aria-label={`Comment on ${side} line ${line}`} onClick={event => onSelectLine(point,event.shiftKey)}>{line}</button> : <span className="select-none border-r border-[color:var(--diff-border)] px-2 text-right text-[color:var(--diff-gutter)]">
+      {onSelectLine && line ? <button className={`gitlab-unified-gutter select-none border-r border-[color:var(--diff-border)] px-2 text-right ${selected ? "is-selected" : "text-[color:var(--diff-gutter)]"}`} aria-label={`Comment on ${side} line ${line}`} onClick={event => onSelectLine(point,event.shiftKey)}>{line}</button> : <span className="gitlab-unified-gutter select-none border-r border-[color:var(--diff-border)] px-2 text-right text-[color:var(--diff-gutter)]">
         {line ?? ""}
       </span>}
       <span className="select-none text-center">{prefix}</span>
@@ -10525,79 +10560,84 @@ function mergeReviewUsers(...groups: ReviewUser[][]) {
 function diffFileKey(value: DiffFile) {
   return diffFindFileKey(value.oldPath, value.newPath);
 }
-export function diffFindMatches(
+interface DiffFindFile {
+  file: DiffFile;
+  rows: SplitDiffRow[];
+  cells: Array<{
+    side: "old" | "new";
+    row: number;
+    line: number;
+    text: string;
+    unified: boolean;
+  }>;
+}
+
+export function buildDiffFindIndex(
   files: DiffFile[],
   patches: Record<string, string>,
+): DiffFindFile[] {
+  return files.map(file => {
+    const rows = parseUnifiedDiff(file.patch ?? patches[diffFileKey(file)] ?? "");
+    const cells: DiffFindFile["cells"] = [];
+    rows.forEach((row, rowIndex) => {
+      if (row.kind !== "line") return;
+      const oldText = row.oldText.toLocaleLowerCase();
+      if (row.oldLine != null) cells.push({
+        side: "old", row: rowIndex, line: row.oldLine,
+        text: oldText, unified: row.oldKind === "removed",
+      });
+      if (row.newLine != null) cells.push({
+        side: "new", row: rowIndex, line: row.newLine,
+        text: row.newText === row.oldText ? oldText : row.newText.toLocaleLowerCase(),
+        unified: true,
+      });
+    });
+    return { file, rows, cells };
+  });
+}
+
+export function diffFindMatches(
+  index: DiffFindFile[],
   query: string,
   viewMode: "side-by-side" | "unified",
 ): ReviewDiffFindMatch[] {
   if (!query) return [];
+  const normalizedQuery = query.toLocaleLowerCase();
   const matches: ReviewDiffFindMatch[] = [];
-  for (const file of files) {
+  for (const { file, cells } of index) {
     const fileKey = diffFileKey(file);
-    const patch = file.patch ?? patches[fileKey];
-    if (patch == null) continue;
-    for (const [rowIndex, row] of parseUnifiedDiff(patch).entries()) {
-      if (row.kind !== "line") continue;
-      const cells: Array<{
-        side: "old" | "new";
-        line: number | null;
-        text: string;
-      }> =
-        viewMode === "side-by-side"
-          ? [
-              { side: "old", line: row.oldLine, text: row.oldText },
-              { side: "new", line: row.newLine, text: row.newText },
-            ]
-          : row.oldKind === "removed" && row.newKind === "added"
-            ? [
-                { side: "old", line: row.oldLine, text: row.oldText },
-                { side: "new", line: row.newLine, text: row.newText },
-              ]
-            : row.oldKind === "removed"
-              ? [{ side: "old", line: row.oldLine, text: row.oldText }]
-              : [
-                  {
-                    side: "new",
-                    line: row.newLine ?? row.oldLine,
-                    text: row.newText || row.oldText,
-                  },
-                ];
-      for (const cell of cells) {
-        if (cell.line == null) continue;
-        for (const start of findTextMatchStarts(cell.text, query)) {
-          matches.push({
-            id: `${fileKey}\u0000${cell.side}:${cell.line}:${start}`,
-            fileKey,
-            oldPath: file.oldPath,
-            newPath: file.newPath,
-            side: cell.side,
-            row: rowIndex,
-            line: cell.line,
-            start,
-            length: query.length,
-          });
-        }
+    for (const cell of cells) {
+      if (viewMode === "unified" && !cell.unified) continue;
+      for (const start of findNormalizedTextMatchStarts(cell.text, normalizedQuery)) {
+        matches.push({
+          id: `${fileKey}\u0000${cell.side}:${cell.line}:${start}`,
+          fileKey,
+          oldPath: file.oldPath,
+          newPath: file.newPath,
+          side: cell.side,
+          row: cell.row,
+          line: cell.line,
+          start,
+          length: query.length,
+        });
       }
     }
   }
   return matches;
 }
 export function diffFindStartPosition(
-  files: DiffFile[],
-  patches: Record<string, string>,
+  index: DiffFindFile[],
   matches: ReviewDiffFindMatch[],
   anchor: ReviewDiffFindAnchor | null,
 ) {
   if (!matches.length) return -1;
   if (!anchor) return 0;
   const fileIndexes = new Map(
-    files.map((file, index) => [diffFileKey(file), index]),
+    index.map(({ file }, index) => [diffFileKey(file), index]),
   );
   const fileIndex = fileIndexes.get(anchor.fileKey);
   if (fileIndex == null) return 0;
-  const file = files[fileIndex];
-  const rows = parseUnifiedDiff(file.patch ?? patches[anchor.fileKey] ?? "");
+  const { rows } = index[fileIndex];
   const coordinate = anchor.side === "old" ? "oldLine" : "newLine";
   const rowIndex = rows.findIndex(
     (row) =>

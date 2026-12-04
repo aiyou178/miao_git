@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Loader2, X } from 'lucide-react';
 
 import { reviewClient } from "./client";
@@ -51,8 +51,12 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit, onOpenW
 
   const [repoLinks, setRepoLinks] = useState<{old:string;new:string} | null>(null);
   const [repoLinksRequest, setRepoLinksRequest] = useState<Promise<{old:string;new:string}>>();
-  useEffect(() => {
-    if (!data) return;
+  useLayoutEffect(() => {
+    setRepoLinks(null);
+    if (!data) {
+      setRepoLinksRequest(undefined);
+      return;
+    }
     let stopped = false;
     const pending = reviewClient.getFileLinks(request.connectionId, data.projectId, data.diff.refs);
     setRepoLinksRequest(pending);
@@ -165,9 +169,9 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit, onOpenW
         <div className="border-b p-2"><input className="field h-8 text-xs" placeholder="Filter files" aria-label="Filter commit files" value={query} onChange={(event) => setQuery(event.target.value)} /></div>
         <div className="scrollbar-thin min-h-0 flex-1 overflow-auto"><ReviewFileTree files={preparation.files} statsPending={preparation.statsPending} selectedFile={selected} query={query} onSelect={(file) => { setSelected(file); setContext(3); }} /></div>
       </aside>
-      <main className="flex min-w-0 flex-1 flex-col bg-[color:var(--diff-background)] text-[color:var(--diff-code)]">
-        {selected && <header className="flex min-w-0 items-center gap-2 border-b border-[color:var(--diff-border)] px-3 py-2">
-          <span className="min-w-0 flex-1 cursor-text select-text truncate font-mono text-xs" title={diffFileLabel(selected)}>{diffFileLabel(selected)}</span><FileChangeBadge file={selected} />
+      <main className="gitlab-diff-file gitlab-diff-single flex min-h-0 min-w-0 flex-1 flex-col bg-[color:var(--diff-background)] text-[color:var(--diff-code)]">
+        {selected && <header className="gitlab-diff-file-header flex min-w-0 shrink-0 items-center gap-2 px-3 py-1.5">
+          <span className="gitlab-diff-file-title min-w-0 flex-1 cursor-text select-text truncate" title={diffFileLabel(selected)}>{diffFileLabel(selected)}</span><FileChangeBadge file={selected} />
           <ViewFileButton file={selected} connectionId={request.connectionId} projectId={data.projectId} refs={data.diff.refs} links={repoLinks ?? repoLinksRequest}
             onOpen={url => onOpenWebUrl ? onOpenWebUrl(request.connectionId, url, true) : reviewClient.openReviewExternal(request.connectionId, url)} />
           {!selected.binary && !selected.tooLarge && !isUnchangedRename(selected) && <button className="secondary-button h-7 text-xs" disabled={busy || context >= 10_000} onClick={() => setContext((value) => Math.min(10_000, value + 20))}>More context</button>}
