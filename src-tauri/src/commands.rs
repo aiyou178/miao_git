@@ -75,28 +75,37 @@ pub fn gitlab_web_panel_resize(
 }
 
 #[tauri::command]
-pub fn gitlab_web_panel_navigate(
+pub async fn gitlab_web_panel_navigate(
     state: State<'_, Arc<AppState>>,
     connection_id: String,
     page_id: String,
     url: String,
     allow_diff_navigation: bool,
+    return_from_diff: Option<bool>,
 ) -> Result<(), String> {
     state
         .gitlab
-        .navigate_web_panel(&connection_id, &page_id, &url, allow_diff_navigation)
+        .navigate_web_panel(
+            &connection_id,
+            &page_id,
+            &url,
+            allow_diff_navigation,
+            return_from_diff.unwrap_or(false),
+        )
+        .await
         .map_err(command_error)
 }
 
 #[tauri::command]
-pub fn gitlab_web_panel_reload(
+pub async fn gitlab_web_panel_reload(
     state: State<'_, Arc<AppState>>,
     connection_id: String,
     page_id: String,
 ) -> Result<(), String> {
     state
         .gitlab
-        .reload_web_panel(&connection_id, &page_id)
+        .reload_website(&connection_id, &page_id)
+        .await
         .map_err(command_error)
 }
 

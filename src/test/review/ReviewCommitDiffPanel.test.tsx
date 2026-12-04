@@ -34,7 +34,7 @@ describe("repository commit diffs", () => {
     expect(await screen.findByRole("region", { name: "Local commit diff" })).toBeVisible();
     expect(screen.getByRole("treeitem", { name: /main.ts/ })).toBeVisible();
     expect(handled).toHaveBeenCalledWith({ request, ok: true });
-    expect(screen.getByRole("status")).toHaveTextContent("Loading exact local file");
+    expect(await screen.findByRole("status")).toHaveTextContent("Loading exact local file");
     await act(async () => { finish("@@ -1 +1 @@\n-before\n+ready"); });
     expect(await screen.findByText("ready")).toBeVisible();
   });

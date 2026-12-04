@@ -191,6 +191,7 @@ describe("MiaoGit shell", () => {
     const client = new FakeReviewClient();
     client.gitlabConnections = [connection];
     const show = vi.spyOn(client, "showReviewWebPanel").mockRejectedValueOnce(new Error("Website storage maintenance is in progress; retry shortly"));
+    const hide = vi.spyOn(client, "hideReviewWebPanel");
     const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
     storedPages();
     try {
@@ -200,6 +201,49 @@ describe("MiaoGit shell", () => {
       await waitFor(() => expect(show).toHaveBeenCalledTimes(2));
       expect(screen.queryByText(/Website storage maintenance is in progress/)).not.toBeInTheDocument();
       expect(screen.getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
+      await act(async () => client.storageReadyListeners.forEach(notify => notify()));
+      expect(show).toHaveBeenCalledTimes(2);
+      expect(hide).not.toHaveBeenCalled();
+    } finally {
+      rect.mockRestore();
+      localStorage.removeItem("miaogit.web-pages");
+    }
+  });
+
+  it("reveals an intercepted website and routes a committed diff return through the originating tab", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const show = vi.spyOn(client, "showReviewWebPanel");
+    const navigate = vi.spyOn(client, "navigateReviewWebPanel");
+    const history = vi.spyOn(client, "reviewWebPanelHistory");
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    const url = `${connection.baseUrl}/team/repo/-/merge_requests/4/diffs?diff_id=42#abc`;
+    const open = (committedNavigation: boolean) => act(() => client.gitlabLocalDiffListeners.forEach(report => report({
+      connectionId: connection.id, pageId: "main", requestId: `diff-${committedNavigation}`, url, committedNavigation,
+    })));
+    storedPages();
+    try {
+      render(<MiaoGitShell />);
+      await waitFor(() => expect(show).toHaveBeenCalledTimes(1));
+      open(false);
+      await screen.findByRole("textbox", { name: "Native draft" });
+      fireEvent.click(screen.getByRole("button", { name: "Back to website" }));
+      await waitFor(() => expect(show).toHaveBeenCalledTimes(2));
+      expect(navigate).not.toHaveBeenCalled();
+
+      open(true);
+      await screen.findByRole("textbox", { name: "Native draft" });
+      navigate.mockRejectedValueOnce(new Error("Website storage maintenance is in progress; retry shortly"));
+      fireEvent.click(screen.getByRole("button", { name: "Back to website" }));
+      await screen.findByText(/Website storage maintenance is in progress/);
+      const command = [connection.id, "main", url, true, true];
+      expect(navigate).toHaveBeenCalledExactlyOnceWith(...command);
+      act(() => client.storageReadyListeners.forEach(notify => notify()));
+      await waitFor(() => expect(navigate).toHaveBeenCalledTimes(2));
+      expect(navigate).toHaveBeenLastCalledWith(...command);
+      expect(show).toHaveBeenCalledTimes(3);
+      expect(history.mock.calls.every(([, , goBack]) => !goBack)).toBe(true);
+      await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
     } finally {
       rect.mockRestore();
       localStorage.removeItem("miaogit.web-pages");

@@ -65,6 +65,7 @@ pub enum ReviewOperation {
         page_id: String,
         url: String,
         allow_diff_navigation: bool,
+        return_from_diff: Option<bool>,
     },
     WebPanelReload {
         connection_id: String,
@@ -929,22 +930,25 @@ pub async fn review_invoke(
             page_id,
             url,
             allow_diff_navigation,
-        } => serde_json::to_value(crate::commands::gitlab_web_panel_navigate(
-            state,
-            connection_id,
-            page_id,
-            url,
-            allow_diff_navigation,
-        )?)
+            return_from_diff,
+        } => serde_json::to_value(
+            crate::commands::gitlab_web_panel_navigate(
+                state,
+                connection_id,
+                page_id,
+                url,
+                allow_diff_navigation,
+                return_from_diff,
+            )
+            .await?,
+        )
         .map_err(command_error),
         WebPanelReload {
             connection_id,
             page_id,
-        } => serde_json::to_value(crate::commands::gitlab_web_panel_reload(
-            state,
-            connection_id,
-            page_id,
-        )?)
+        } => serde_json::to_value(
+            crate::commands::gitlab_web_panel_reload(state, connection_id, page_id).await?,
+        )
         .map_err(command_error),
         WebPanelHistory {
             connection_id,

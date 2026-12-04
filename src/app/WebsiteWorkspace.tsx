@@ -132,7 +132,8 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   const [subscribed, setSubscribed] = useState(false);
   const [history, setHistory] = useState({ page: "", back: false });
   const [navigation, setNavigation] = useState<Record<string, number>>({});
-  const pending = useRef(new Map<string, { url: string; bypass: boolean; back?: boolean }>());
+  const pending = useRef(new Map<string, { url: string; bypass: boolean; returnFromDiff?: boolean }>());
+  const retryWebsite = useRef<{ page: string; run: () => void } | null>(null);
   const content = useRef<HTMLElement>(null);
   const alive = useRef(true);
   const [panelHidden, setPanelHidden] = useState(true);
@@ -169,13 +170,13 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     setTabs(session => ({ pages: [...session.pages, { id }], activePageId: id }));
     setDraft(null); setError("");
   };
-  const navigate = useCallback((address: string, useWebsite = false, back = false, selected = current.current.page) => {
+  const navigate = useCallback((address: string, useWebsite = false, returnFromDiff = false, selected = current.current.page) => {
     const destination = webAddress(address);
     if (!destination) { setError("Invalid website URL"); return; }
     if (useWebsite) bypass.current.set(selected, destination);
     else bypass.current.delete(selected);
     setPatchViews(values => ({ ...values, [selected]: undefined }));
-    pending.current.set(selected, { url: destination, bypass: useWebsite, back });
+    pending.current.set(selected, { url: destination, bypass: useWebsite, returnFromDiff });
     setRoutes(values => ({ ...values, [selected]: undefined }));
     setError(""); setDraft(null); setNavigation(versions => ({ ...versions, [selected]: (versions[selected] ?? 0) + 1 }));
   }, []);
@@ -206,7 +207,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
         if (!next) return;
         if (event.pageId === current.current.page && (observed.current.page !== event.pageId || observed.current.url !== next)) {
           observed.current = { page: event.pageId, url: next };
-          if (bypass.current.get(event.pageId) !== next) bypass.current.delete(event.pageId);
+          if (!pending.current.has(event.pageId) && bypass.current.get(event.pageId) !== next) bypass.current.delete(event.pageId);
         }
         setTabs(session => session.pages.some(item => item.id === event.pageId && item.initialUrl !== next)
           ? { ...session, pages: session.pages.map(item => item.id === event.pageId ? { ...item, initialUrl: next } : item) } : session);
@@ -217,10 +218,9 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     void Promise.all([
       listen(reviewClient.onWebsiteStorageReady(() => {
         if (stopped) return;
-        setError(previous => previous.includes("Website storage") ? "" : previous);
-        if (current.current.active && !current.current.route && !current.current.patch) {
-          const selected = current.current.page;
-          setNavigation(values => ({ ...values, [selected]: (values[selected] ?? 0) + 1 }));
+        const retry = retryWebsite.current;
+        if (retry && relevant(ownerId, retry.page)) {
+          retry.run();
         }
       })),
       listen(reviewClient.onReviewWebPanelEvent(panelEvent)),
@@ -270,18 +270,32 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
       void enqueue(async () => {
         const rect = bounds();
         if (stopped || !rect) return;
-        if (shown) return reviewClient.resizeReviewWebPanel(ownerId, page, rect);
-        const initial = current.current.tabs.pages.find(item => item.id === page)?.initialUrl;
-        await reviewClient.showReviewWebPanel(ownerId, page, rect, initial);
+        if (shown) {
+          await reviewClient.resizeReviewWebPanel(ownerId, page, rect);
+        } else {
+          const initial = current.current.tabs.pages.find(item => item.id === page)?.initialUrl;
+          await reviewClient.showReviewWebPanel(ownerId, page, rect, initial);
+          if (!stopped) shown = true;
+        }
         if (stopped) return;
-        shown = true;
         const command = pending.current.get(page);
         if (command) {
-          const wentBack = command.back && await reviewClient.reviewWebPanelHistory(ownerId, page, true);
-          if (!wentBack) await reviewClient.navigateReviewWebPanel(ownerId, page, command.url, command.bypass);
+          if (command.returnFromDiff) {
+            await reviewClient.navigateReviewWebPanel(ownerId, page, command.url, true, true);
+          } else {
+            await reviewClient.navigateReviewWebPanel(ownerId, page, command.url, command.bypass);
+          }
           if (pending.current.get(page) === command) pending.current.delete(page);
         }
-      }).catch(reason => { if (!stopped) report(reason); });
+        if (!stopped && retryWebsite.current?.run === sync) {
+          retryWebsite.current = null;
+          setError(previous => previous.includes("Website storage") ? "" : previous);
+        }
+      }).catch(reason => {
+        if (stopped) return;
+        if (String(reason).includes("Website storage")) retryWebsite.current = { page, run: sync };
+        report(reason);
+      });
     };
     sync();
     const resize = new ResizeObserver(sync);
@@ -309,6 +323,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     void poll();
     return () => {
       stopped = true; clearTimeout(timer); resize.disconnect(); window.removeEventListener("resize", sync);
+      if (retryWebsite.current?.run === sync) retryWebsite.current = null;
       // A pending show can still take native keyboard focus. Expose the editor
       // only after this page's hide has finished behind it in the same queue.
       const currentHandoff = () => alive.current && generation === panelGeneration.current;

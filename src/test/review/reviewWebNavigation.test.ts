@@ -1,12 +1,22 @@
-import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
+import scriptTemplate from '../../../src-tauri/src/gitlab/webview/review_navigation.js?raw';
 
-// Exercise the actual script injected into the remote child webview.
-const source = readFileSync('src-tauri/src/gitlab/mod.rs', 'utf8');
-const scriptTemplate = source.match(/const GITLAB_DIFF_NAVIGATION_SCRIPT: &str = r#"([\s\S]*?)"#;/)![1];
+type LinkClick = Pick<MouseEvent, 'isTrusted' | 'defaultPrevented' | 'button' | 'target' |
+  'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'preventDefault' | 'stopImmediatePropagation'>;
+
+function userClick(target: Element): LinkClick {
+  let prevented = false;
+  return {
+    target, isTrusted: true, button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false,
+    get defaultPrevented() { return prevented; },
+    preventDefault() { prevented = true; },
+    stopImmediatePropagation: vi.fn(),
+  };
+}
 
 function setup(options: { href?: string; baseUrl?: string; child?: boolean } = {}) {
-  const listeners = new Map<string, (event: KeyboardEvent) => void>();
+  type Listener = ((event: LinkClick) => void) | ((event: KeyboardEvent) => void);
+  const listeners = new Map<string, Listener>();
   const open = vi.fn();
   const assign = vi.fn();
   const href = options.href ?? 'https://gitlab.example.test/team/app/-/merge_requests/1/diffs';
@@ -14,13 +24,32 @@ function setup(options: { href?: string; baseUrl?: string; child?: boolean } = {
   browser.top = options.child ? {} : browser;
   const script = scriptTemplate.replace('__MIAOGIT_GITLAB_BASE_URL__', JSON.stringify(options.baseUrl ?? 'https://gitlab.example.test'));
   new Function('document', 'window', script)(
-    { addEventListener: (name: string, listener: (event: KeyboardEvent) => void) => listeners.set(name, listener) },
+    { addEventListener: (name: string, listener: Listener) => listeners.set(name, listener) },
     browser,
   );
-  return { open, assign, listeners, click: listeners.get('click')! as unknown as (event: MouseEvent) => void, keydown: listeners.get('keydown')! };
+  return {
+    open, assign, listeners,
+    click: listeners.get('click')! as (event: LinkClick) => void,
+    keydown: listeners.get('keydown')! as (event: KeyboardEvent) => void,
+  };
 }
 
 describe('embedded Review keyboard navigation', () => {
+  it('leaves GitLab Rapid Diffs synthetic clicks with the website', () => {
+    const url = 'https://gitlab.example.test/team/app/-/merge_requests/418/diffs';
+    const { assign, click } = setup({ href: url });
+    const page = document.createElement('div');
+    page.addEventListener('click', click, true);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    page.append(anchor);
+    const siteListener = vi.fn((event: Event) => event.preventDefault());
+    anchor.addEventListener('click', siteListener);
+    anchor.click();
+    expect(siteListener).toHaveBeenCalledOnce();
+    expect(assign).not.toHaveBeenCalled();
+  });
+
   it.each(['files', 'changes'])('keeps GitHub PR %s links in the same authenticated website tab for native interception', (tab) => {
     const { assign, click } = setup({
       href: 'https://github.com/owner/repo/pull/42',
@@ -28,8 +57,7 @@ describe('embedded Review keyboard navigation', () => {
     });
     const anchor = document.createElement('a');
     anchor.href = `https://github.com/owner/repo/pull/42/${tab}`;
-    const event = new MouseEvent('click', { button: 0, cancelable: true });
-    Object.defineProperty(event, 'target', { value: anchor });
+    const event = userClick(anchor);
     click(event);
     expect(event.defaultPrevented).toBe(true);
     expect(assign).toHaveBeenCalledExactlyOnceWith(anchor.href);
@@ -41,8 +69,7 @@ describe('embedded Review keyboard navigation', () => {
     anchor.href = `https://gitlab.example.test/root/team/app/-/commit/${'a'.repeat(40)}`;
     const label = document.createElement('span');
     anchor.append(label);
-    const event = new MouseEvent('click', { button: 0, cancelable: true });
-    Object.defineProperty(event, 'target', { value: label });
+    const event = userClick(label);
     click(event);
     expect(event.defaultPrevented).toBe(true);
     expect(assign).toHaveBeenCalledWith(anchor.href);
@@ -83,14 +110,12 @@ describe('embedded Review keyboard navigation', () => {
     const sha = 'a'.repeat(40);
     const anchor = document.createElement('a');
     anchor.href = `https://gitlab.example.test/team/app/-/commit/${sha}`;
-    const event = new MouseEvent('click', { button: 0, cancelable: true });
-    Object.defineProperty(event, 'target', { value: anchor });
+    const event = userClick(anchor);
     click(event);
     expect(event.defaultPrevented).toBe(true);
     expect(assign).toHaveBeenCalledWith(`https://gitlab.example.test/team/app/-/merge_requests/1/diffs?commit_id=${sha}`);
     anchor.href = `https://gitlab.example.test/team/other/-/commit/${sha}`;
-    const other = new MouseEvent('click', { button: 0, cancelable: true });
-    Object.defineProperty(other, 'target', { value: anchor });
+    const other = userClick(anchor);
     click(other);
     expect(other.defaultPrevented).toBe(true);
     expect(assign).toHaveBeenLastCalledWith(anchor.href);
@@ -117,8 +142,7 @@ describe('embedded Review keyboard navigation', () => {
     const label = document.createElement('span');
     label.textContent = 'Open in Web IDE';
     anchor.append(label);
-    const event = new MouseEvent('click', { button: 0, cancelable: true });
-    Object.defineProperty(event, 'target', { value: label });
+    const event = userClick(label);
     click(event);
     expect(event.defaultPrevented).toBe(true);
     expect(assign).toHaveBeenCalledExactlyOnceWith(ide);
@@ -138,8 +162,7 @@ describe('embedded Review keyboard navigation', () => {
     const anchor = document.createElement('a');
     anchor.href = href;
     anchor.target = '_blank';
-    const event = new MouseEvent('click', { button: 0, cancelable: true });
-    Object.defineProperty(event, 'target', { value: anchor });
+    const event = userClick(anchor);
     click(event);
     expect(event.defaultPrevented).toBe(false);
     expect(assign).not.toHaveBeenCalled();

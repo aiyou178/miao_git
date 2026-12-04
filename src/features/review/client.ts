@@ -240,12 +240,14 @@ export const reviewClient = {
     pageId: string,
     url: string,
     allowDiffNavigation: boolean = false,
+    returnFromDiff?: boolean,
   ): Promise<void> =>
     invoke<void>("gitlab_web_panel_navigate", {
       connectionId,
       pageId,
       url,
       allowDiffNavigation,
+      returnFromDiff,
     }),
   closeReviewWebPanel: (connectionId: string, pageId: string): Promise<void> =>
     invoke<void>("gitlab_web_panel_close", { connectionId, pageId }),

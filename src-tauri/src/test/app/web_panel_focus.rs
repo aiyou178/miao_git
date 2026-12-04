@@ -4,6 +4,9 @@ mod macos_panel_host;
 #[cfg(target_os = "macos")]
 #[path = "../../storage/page_cycle.rs"]
 mod page_cycle;
+#[cfg(target_os = "macos")]
+#[path = "../../storage/webkit_guard.rs"]
+mod webkit_guard;
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -136,7 +139,9 @@ mod macos {
 
     fn storage_cycle(mtm: MainThreadMarker, home: &NSView) {
         use super::page_cycle::{evict_memory_cache, Page};
+        use super::webkit_guard;
         use objc2_foundation::{NSURLRequest, NSURL};
+        use objc2_web_kit::{WKUserScript, WKUserScriptInjectionTime};
         use std::{
             io::{Read, Write},
             net::TcpListener,
@@ -144,9 +149,14 @@ mod macos {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/fixture", listener.local_addr().unwrap());
-        let guard = include_str!("../../storage/web_storage.js")
-            .replace("__MIAOGIT_STORAGE_PAUSED__", "false");
-        let html = format!("<!doctype html><head><script>{guard}</script></head><body><input><div style='height:2000px'></div></body>");
+        let html = r#"<!doctype html><head><script>
+          try {
+            localStorage.setItem('startup', location.pathname);
+            window.startupWrite = 'written';
+          } catch (error) {
+            window.startupWrite = error.name;
+          }
+        </script></head><body><input><div style='height:2000px'></div></body>"#;
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -165,6 +175,19 @@ mod macos {
             let page = unsafe {
                 let config = WKWebViewConfiguration::new(mtm);
                 config.setWebsiteDataStore(&store);
+                for script in [
+                    webkit_guard::script(false),
+                    "window.otherFixtureScript = 'present';".to_owned(),
+                ] {
+                    config.userContentController().addUserScript(
+                        &WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                            WKUserScript::alloc(mtm),
+                            &NSString::from_str(&script),
+                            WKUserScriptInjectionTime::AtDocumentStart,
+                            false,
+                        ),
+                    );
+                }
                 WKWebView::initWithFrame_configuration(
                     WKWebView::alloc(mtm),
                     NSRect::new(NSPoint::ZERO, NSSize::new(400., 300.)),
@@ -178,8 +201,54 @@ mod macos {
                 ));
             }
             wait_for(|| (!unsafe { page.isLoading() }).then_some(()));
+            assert_eq!(javascript(&page, "startupWrite"), "written");
             sites.push(page);
         }
+        let site = &sites[0];
+        let next = url.replace("/fixture", "/changes");
+        webkit_guard::update(site, true);
+        assert!(
+            unsafe {
+                site.configuration()
+                    .userContentController()
+                    .userScripts()
+                    .iter()
+                    .any(|script| script.source().to_string() == webkit_guard::script(true))
+            },
+            "WebKit must carry the updated guard script into the next document"
+        );
+        unsafe {
+            site.loadRequest(&NSURLRequest::requestWithURL(
+                &NSURL::URLWithString(&NSString::from_str(&next)).unwrap(),
+            ));
+        }
+        wait_for(|| {
+            (!unsafe { site.isLoading() }
+                && unsafe { site.URL().unwrap().absoluteString().unwrap().to_string() } == next)
+                .then_some(())
+        });
+        assert_eq!(
+            javascript(
+                site,
+                "location.pathname + ':' + typeof window.__miaogitStorageBudget"
+            ),
+            "/changes:object"
+        );
+        assert_eq!(javascript(site, "startupWrite"), "QuotaExceededError");
+        assert_eq!(javascript(site, "otherFixtureScript"), "present");
+        assert_eq!(
+            javascript(site, "localStorage.getItem('startup')"),
+            "/fixture"
+        );
+        webkit_guard::update(site, false);
+        unsafe {
+            site.goBack();
+        }
+        wait_for(|| {
+            (!unsafe { site.isLoading() }
+                && unsafe { site.URL().unwrap().absoluteString().unwrap().to_string() } == url)
+                .then_some(())
+        });
         for (n, site) in sites.iter().enumerate() {
             assert_eq!(javascript(site, &format!("localStorage.setItem('keep','local'); sessionStorage.setItem('keep','tab-{n}'); document.cookie='login=synthetic'; 'ok'")), "ok");
             assert_eq!(
@@ -196,6 +265,8 @@ mod macos {
             .map(|site| Page::capture(site, 0., 100.).unwrap())
             .collect::<Vec<_>>();
         for (site, page) in sites.iter().zip(captured.iter()) {
+            assert!(page.allows_navigation(true, false));
+            assert!(!page.allows_navigation(false, true));
             page.blank(site);
             wait_for(|| {
                 (!unsafe { site.isLoading() }
@@ -211,6 +282,8 @@ mod macos {
         for ((site, page), n) in sites.iter().zip(captured.iter()).zip(0..) {
             assert_eq!((page.x, page.y), (0., 100.));
             page.restore(site);
+            assert!(page.allows_navigation(false, true));
+            assert!(!page.allows_navigation(false, false));
             wait_for(|| {
                 (!unsafe { site.isLoading() }
                     && unsafe { site.URL().unwrap().absoluteString().unwrap().to_string() } == url)

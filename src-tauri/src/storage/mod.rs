@@ -23,6 +23,8 @@ use crate::{commands::AppState, db::Database};
 mod page_cycle;
 #[cfg(target_os = "macos")]
 mod rotation;
+#[cfg(target_os = "macos")]
+mod webkit_guard;
 
 const CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 const PROFILE_WAL_BYTES: u64 = 64 * 1024 * 1024;
@@ -31,7 +33,6 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_DATABASES: usize = 128;
 const MAX_SCAN_ENTRIES: usize = 4096;
 const MAX_DEPTH: usize = 8;
-const GUARD: &str = include_str!("web_storage.js");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +73,7 @@ struct State {
     webviews: HashMap<String, (String, Option<bool>)>,
     rotation_needed: HashSet<String>,
     rotating: HashSet<String>,
+    cycling_pages: HashSet<String>,
     retry_after: HashMap<String, std::time::Instant>,
     operations: HashMap<String, usize>,
     recovered_pending: bool,
@@ -110,6 +112,7 @@ pub(crate) struct StorageBudget {
     report: PathBuf,
     state: Mutex<State>,
     ready: tokio::sync::watch::Sender<bool>,
+    rotation_finished: tokio::sync::Notify,
     stopping: AtomicBool,
     exit_ready: AtomicBool,
     maintenance: Mutex<()>,
@@ -130,6 +133,7 @@ pub(crate) fn start(app: &AppHandle, data: &Path, db: Database) {
         report: data.join("storage-health.json"),
         state: Mutex::new(State::default()),
         ready,
+        rotation_finished: tokio::sync::Notify::new(),
         stopping: AtomicBool::new(false),
         exit_ready: AtomicBool::new(false),
         maintenance: Mutex::new(()),
@@ -168,35 +172,26 @@ fn physical_profile(store: &str) -> String {
     uuid::Uuid::from_bytes(crate::gitlab::web_data_store_identifier(store)).to_string()
 }
 
-pub(crate) fn navigation_allowed(app: &AppHandle, store: &str) -> bool {
-    app.try_state::<Arc<StorageBudget>>().is_none_or(|budget| {
-        !budget.stopping.load(Ordering::Acquire) && !budget.paused(&physical_profile(store))
-    })
-}
-
 pub(crate) fn is_stopping(app: &AppHandle) -> bool {
     app.try_state::<Arc<StorageBudget>>()
         .is_some_and(|budget| budget.stopping.load(Ordering::Acquire))
 }
 
 pub(crate) fn is_rotating(app: &AppHandle, label: &str) -> bool {
-    app.try_state::<Arc<StorageBudget>>().is_some_and(|budget| {
-        let state = budget.state.lock();
-        state
-            .webviews
-            .get(label)
-            .is_some_and(|(profile, _)| state.rotating.contains(profile))
-    })
+    app.try_state::<Arc<StorageBudget>>()
+        .is_some_and(|budget| budget.state.lock().cycling_pages.contains(label))
 }
 
-pub(crate) fn rotation_navigation(label: &str, url: &url::Url) -> bool {
+/// Only the page being replaced has special navigation rules. During restore
+/// the site's redirects and subframes need the normal website policy.
+pub(crate) fn rotation_navigation(label: &str, url: &url::Url, allowed_website: bool) -> bool {
     #[cfg(target_os = "macos")]
     {
-        rotation::navigation(label, url)
+        rotation::navigation(label, url, allowed_website)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (label, url);
+        let _ = (label, url, allowed_website);
         false
     }
 }
@@ -225,18 +220,29 @@ pub(crate) fn website_operation(
     let Some(budget) = app.try_state::<Arc<StorageBudget>>() else {
         return Ok(WebsiteOperation(None));
     };
-    let mut state = budget.state.lock();
-    let Some((profile, _)) = state.webviews.get(label) else {
+    let Some((profile, _)) = budget.state.lock().webviews.get(label).cloned() else {
         return Ok(WebsiteOperation(None));
     };
-    let profile = profile.clone();
-    if state.rotating.contains(&profile) {
-        return Err(crate::error::AppError::Runtime(
+    budget.inner().try_operation(&profile).ok_or_else(|| {
+        crate::error::AppError::Runtime(
             "Website storage maintenance is in progress; retry shortly".into(),
-        ));
-    }
-    *state.operations.entry(profile.clone()).or_default() += 1;
-    Ok(WebsiteOperation(Some((budget.inner().clone(), profile))))
+        )
+    })
+}
+
+/// Browser commands wait behind an in-progress cycle. Keep the lease until
+/// WebKit receives the command so a queued reveal, reload or back isn't dropped.
+pub(crate) async fn website_navigation(
+    app: &AppHandle,
+    store: &str,
+) -> crate::error::AppResult<WebsiteOperation> {
+    let Some(budget) = app.try_state::<Arc<StorageBudget>>() else {
+        return Ok(WebsiteOperation(None));
+    };
+    budget
+        .inner()
+        .wait_operation(&physical_profile(store))
+        .await
 }
 
 pub(crate) fn shutdown_phase(app: &AppHandle, phase: &'static str) {
@@ -246,14 +252,18 @@ pub(crate) fn shutdown_phase(app: &AppHandle, phase: &'static str) {
 }
 
 pub(crate) fn guard_script(app: &AppHandle, store: &str) -> String {
-    GUARD.replace(
-        "__MIAOGIT_STORAGE_PAUSED__",
-        if navigation_allowed(app, store) {
-            "false"
-        } else {
-            "true"
-        },
-    )
+    #[cfg(target_os = "macos")]
+    {
+        let paused = app
+            .try_state::<Arc<StorageBudget>>()
+            .is_some_and(|budget| budget.state.lock().write_paused(&physical_profile(store)));
+        webkit_guard::script(paused)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, store);
+        include_str!("web_storage.js").replace("__MIAOGIT_STORAGE_PAUSED__", "false")
+    }
 }
 
 pub(crate) fn register_webview(app: &AppHandle, label: &str, store: &str) {
@@ -263,14 +273,71 @@ pub(crate) fn register_webview(app: &AppHandle, label: &str, store: &str) {
             .webviews
             .insert(label.to_owned(), (physical_profile(store), None));
     }
+    sync_website_pause(app, label, true);
 }
 
 pub(crate) fn document_loaded(app: &AppHandle, label: &str) {
-    if let Some(budget) = app.try_state::<Arc<StorageBudget>>() {
-        if let Some((_, applied)) = budget.state.lock().webviews.get_mut(label) {
-            *applied = None;
+    sync_website_pause(app, label, true);
+}
+
+pub(crate) fn sync_website_pause(app: &AppHandle, label: &str, current_document: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(budget) = app.try_state::<Arc<StorageBudget>>() else {
+            return;
+        };
+        if !current_document && budget.state.lock().pending_write_policy(label).is_none() {
+            return;
         }
-        budget.apply(app);
+        let Some(view) = app.get_webview(label) else {
+            return;
+        };
+        let budget = budget.inner().clone();
+        let label = label.to_owned();
+        let _ = view.with_webview(move |platform| {
+            let (paused, changed) = {
+                let mut state = budget.state.lock();
+                let Some((profile, applied)) = state.webviews.get(&label) else {
+                    return;
+                };
+                let paused = state.write_paused(profile);
+                let changed = *applied != Some(paused);
+                if changed {
+                    state.webviews.get_mut(&label).unwrap().1 = Some(paused);
+                }
+                (paused, changed)
+            };
+            if changed || current_document {
+                // SAFETY: Tauri lends the native WKWebView on the AppKit thread.
+                let native = unsafe { &*platform.inner().cast::<objc2_web_kit::WKWebView>() };
+                if changed {
+                    webkit_guard::update(native, paused);
+                }
+                unsafe {
+                    native.evaluateJavaScript_completionHandler(
+                        &objc2_foundation::NSString::from_str(&format!(
+                            "window.__miaogitStorageBudget?.pause({paused});"
+                        )),
+                        None,
+                    );
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, label, current_document);
+}
+
+impl State {
+    fn write_paused(&self, profile: &str) -> bool {
+        self.all_paused || self.paused.contains(profile)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pending_write_policy(&self, label: &str) -> Option<bool> {
+        let (profile, applied) = self.webviews.get(label)?;
+        let paused = self.write_paused(profile);
+        (*applied != Some(paused)).then_some(paused)
     }
 }
 
@@ -323,9 +390,41 @@ impl StorageBudget {
         );
     }
 
-    fn paused(&self, profile: &str) -> bool {
-        let state = self.state.lock();
-        state.all_paused || state.paused.contains(profile) || state.rotating.contains(profile)
+    fn try_operation(self: &Arc<Self>, profile: &str) -> Option<WebsiteOperation> {
+        let mut state = self.state.lock();
+        if state.rotating.contains(profile) {
+            return None;
+        }
+        *state.operations.entry(profile.to_owned()).or_default() += 1;
+        Some(WebsiteOperation(Some((self.clone(), profile.to_owned()))))
+    }
+
+    async fn wait_operation(
+        self: &Arc<Self>,
+        profile: &str,
+    ) -> crate::error::AppResult<WebsiteOperation> {
+        loop {
+            let finished = self.rotation_finished.notified();
+            if self.stopping.load(Ordering::Acquire) {
+                return Err(crate::error::AppError::Runtime("MiaoGit is closing".into()));
+            }
+            if let Some(operation) = self.try_operation(profile) {
+                return Ok(operation);
+            }
+            finished.await;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn finish_rotation(&self, profile: &str, labels: &[String]) {
+        {
+            let mut state = self.state.lock();
+            state.rotating.remove(profile);
+            for label in labels {
+                state.cycling_pages.remove(label);
+            }
+        }
+        self.rotation_finished.notify_waiters();
     }
 
     fn maintain(&self, db: &Database, all: bool) -> bool {
@@ -368,31 +467,23 @@ impl StorageBudget {
 
     fn apply(&self, app: &AppHandle) {
         let views = app.webviews();
-        let mut state = self.state.lock();
-        let all_paused = state.all_paused;
-        let paused = state.paused.clone();
-        let rotating = state.rotating.clone();
-        state.webviews.retain(|label, _| views.contains_key(label));
-        for (label, (profile, applied)) in &mut state.webviews {
-            let blocked = all_paused || paused.contains(profile) || rotating.contains(profile);
-            if *applied != Some(blocked) {
-                if let Some(view) = views.get(label) {
-                    let script = format!("window.__miaogitStorageBudget?.pause({blocked});");
-                    if view.eval(script).is_ok() {
-                        *applied = Some(blocked);
-                    }
-                }
+        let (notify, shell_paused) = {
+            let mut state = self.state.lock();
+            state.webviews.retain(|label, _| views.contains_key(label));
+            let notify = state.recovered_pending && state.rotating.is_empty();
+            if notify {
+                state.recovered_pending = false;
             }
+            (notify, state.write_paused("default"))
+        };
+        for label in views.keys() {
+            sync_website_pause(app, label, false);
         }
         if let Some(main) = views.get("main") {
-            let blocked = all_paused || paused.contains("default");
-            let _ = main.eval(format!("globalThis.__miaogitStorageReadOnly = {blocked};"));
+            let _ = main.eval(format!(
+                "globalThis.__miaogitStorageReadOnly = {shell_paused};"
+            ));
         }
-        let notify = state.recovered_pending && state.rotating.is_empty();
-        if notify {
-            state.recovered_pending = false;
-        }
-        drop(state);
         if notify {
             use tauri::Emitter;
             let _ = app.emit_to("main", "miaogit://storage-ready", ());
@@ -411,7 +502,6 @@ impl StorageBudget {
         let Some((profile, labels)) = plan else {
             return;
         };
-        self.apply(app);
         let guard = RotationGuard {
             budget: self.clone(),
             app: app.clone(),
@@ -419,11 +509,12 @@ impl StorageBudget {
             labels: labels.clone(),
         };
         let outcome = rotation::run(app, &labels, self.clone(), db.clone()).await;
+        drop(guard);
         let retry = self.clone();
         let retry_db = db.clone();
         let _ =
             tauri::async_runtime::spawn_blocking(move || retry.maintain(&retry_db, false)).await;
-        let recovered = !self.paused_without_rotation(&profile);
+        let recovered = !self.state.lock().write_paused(&profile);
         let _ = write_report(
             &self.report.with_file_name("storage-rotation.json"),
             &serde_json::json!({
@@ -431,18 +522,7 @@ impl StorageBudget {
                 "outcome": outcome, "recovered": recovered,
             }),
         );
-        drop(guard);
-        if recovered || outcome == "deferred" {
-            self.state.lock().recovered_pending = true;
-        }
-        // Checkpoint-only recoveries use the same notification, including a
-        // blocked startup before any website WebView could be registered.
         self.apply(app);
-    }
-
-    fn paused_without_rotation(&self, profile: &str) -> bool {
-        let state = self.state.lock();
-        state.all_paused || state.paused.contains(profile)
     }
 }
 
@@ -459,7 +539,7 @@ impl Drop for RotationGuard {
     fn drop(&mut self) {
         // Also restore if shutdown/cancellation interrupts an asynchronous step.
         rotation::restore(&self.app, &self.labels);
-        self.budget.state.lock().rotating.remove(&self.profile);
+        self.budget.finish_rotation(&self.profile, &self.labels);
     }
 }
 

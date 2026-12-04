@@ -100,71 +100,7 @@ const MAX_GITLAB_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_GITLAB_CSRF_PAGE_BYTES: usize = 2 * 1024 * 1024;
 const GITLAB_WEB_PANEL_LABEL_PREFIX: &str = "gitlab-panel-";
 const GITLAB_WEB_PANEL_INTERCEPTION_DURATION: Duration = Duration::from_secs(3);
-const GITLAB_DIFF_NAVIGATION_SCRIPT: &str = r#"
-(() => {
-  if (window !== window.top || window.__miaogitGitLabDiffNavigationInstalled) return;
-  const base = new URL(__MIAOGIT_GITLAB_BASE_URL__);
-  const current = new URL(window.location.href);
-  if (current.username || current.password) return;
-  const basePath = base.pathname.replace(/\/$/, '');
-  if (current.origin !== base.origin || (basePath && current.pathname !== basePath && !current.pathname.startsWith(`${basePath}/`))) return;
-  window.__miaogitGitLabDiffNavigationInstalled = true;
-  document.addEventListener('click', (event) => {
-    if (event.defaultPrevented || event.button !== 0) return;
-    const target = event.target;
-    const anchor = target instanceof Element ? target.closest('a[href]') : null;
-    if (!anchor) return;
-    const url = new URL(anchor.href, window.location.href);
-    if (url.origin !== window.location.origin) return;
-    // GitLab's MR menu opens Web IDE through a new-window link. Navigate the
-    // existing authenticated view directly rather than depending on a popup.
-    if (anchor.target.toLowerCase() === '_blank'
-      && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey
-      && !url.username && !url.password
-      && url.pathname.startsWith(`${basePath}/-/ide/`)) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      window.location.assign(url.href);
-      return;
-    }
-    if (event.shiftKey) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      window.open(url.href, '_blank');
-      return;
-    }
-    // GitLab's MR commit list may link directly to the project's commit page.
-    // Keep the MR context, but request the selected commit's parent diff.
-    const current = new URL(window.location.href);
-    const mr = current.pathname.match(/^(.*)\/-\/merge_requests\/(\d+)(?:\/|$)/);
-    const commit = url.pathname.match(/^(.*)\/-\/commit\/([a-f0-9]{7,64})\/?$/i);
-    if (mr && commit && mr[1] === commit[1] && !url.search && !url.hash) {
-      url.pathname = `${mr[1]}/-/merge_requests/${mr[2]}/diffs`;
-      url.search = '';
-      url.searchParams.set('commit_id', commit[2]);
-      url.hash = '';
-    }
-    const review = base.origin === 'https://github.com'
-      ? /^\/[^/]+\/[^/]+\/(?:pull\/\d+\/(?:files|changes)|commit\/[a-f0-9]{7,40})\/?$/i.test(url.pathname)
-      : commit || /\/-\/merge_requests\/\d+\/(?:diffs|changes)\/?$/.test(url.pathname);
-    if (!review || url.username || url.password || anchor.hasAttribute('download') || event.metaKey || event.ctrlKey || event.altKey || anchor.target.toLowerCase() === '_blank') return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    window.location.assign(url.href);
-  }, true);
-  document.addEventListener('keydown', (event) => {
-    if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
-    const refresh = event.key.toLowerCase() === 'r';
-    if (!refresh && !/^[1-9]$/.test(event.key)) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    if (event.repeat) return;
-    const url = new URL(window.location.href);
-    url.hash = refresh ? '__miaogit_gitlab_refresh' : `__miaogit_gitlab_page_shortcut=${event.key}`;
-    window.open(url.href, '_blank');
-  }, true);
-})();
-"#;
+const GITLAB_DIFF_NAVIGATION_SCRIPT: &str = include_str!("webview/review_navigation.js");
 
 pub struct GitLabPollResult {
     pub events: Vec<ReviewPollEvent>,
@@ -645,7 +581,7 @@ impl GitLabService {
             AppError::Runtime("GitLab web login is unavailable in this runtime".into())
         })?;
         crate::storage::wait_ready(app).await;
-        require_web_storage(app, &store_id)?;
+        let _navigation = crate::storage::website_navigation(app, &store_id).await?;
         let label = web_login_window_label(&store_id);
         if let Some(window) = app.get_webview_window(&label) {
             window
@@ -662,23 +598,17 @@ impl GitLabService {
         let page_load_service = self.clone();
         let page_load_store_id = store_id.clone();
         let navigation_app = app.clone();
-        let navigation_store = store_id.clone();
+        let navigation_label = label.clone();
         let document_app = app.clone();
         let document_label = label.clone();
         WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::External(url))
             .data_store_identifier(web_data_store_identifier(&store_id))
-            .initialization_script(crate::storage::guard_script(app, &store_id))
+            .initialization_script_for_all_frames(crate::storage::guard_script(app, &store_id))
             .general_autofill_enabled(true)
             .title(format!("Sign in to {}", connection.display_name))
             .inner_size(980.0, 760.0)
             .on_navigation(move |url| {
-                (crate::storage::is_rotating(
-                    &navigation_app,
-                    &web_login_window_label(&navigation_store),
-                ) && crate::storage::rotation_navigation(
-                    &web_login_window_label(&navigation_store),
-                    url,
-                )) || crate::storage::navigation_allowed(&navigation_app, &navigation_store)
+                allow_website_navigation(&navigation_app, &navigation_label, url)
             })
             .on_page_load(move |_window, payload| {
                 if crate::storage::is_rotating(&document_app, &document_label) {
@@ -710,11 +640,7 @@ impl GitLabService {
             .db
             .forge_connection(id)
             .is_ok_and(|value| value.forge == ForgeKind::Github);
-        let store_id = if github {
-            id.to_owned()
-        } else {
-            self.db.gitlab_web_session_store_id(id)?
-        };
+        let store_id = self.web_panel_store_id(id)?;
         if !github {
             self.restore_web_session_cookies_if_needed(&store_id).await;
         }
@@ -723,11 +649,7 @@ impl GitLabService {
         })?;
         crate::storage::wait_ready(app).await;
         let label = web_panel_label(id, page_id);
-        // An existing document may contain the input that deferred maintenance.
-        // Keep it accessible so the user can finish, without allowing new pages.
-        if app.get_webview(&label).is_none() || crate::storage::is_rotating(app, &label) {
-            require_web_storage(app, &store_id)?;
-        }
+        let _navigation = crate::storage::website_navigation(app, &store_id).await?;
         let (panel_position, panel_size) = web_panel_layout(app, &bounds)?;
         let sibling_prefix = web_panel_connection_prefix(id);
         for (sibling_label, sibling) in app.webviews() {
@@ -800,13 +722,17 @@ impl GitLabService {
             let page_load_store_id = store_id.clone();
             let builder = WebviewBuilder::new(&label, WebviewUrl::External(initial_url))
                 .data_store_identifier(web_data_store_identifier(&store_id))
-                .initialization_script(crate::storage::guard_script(app, &store_id))
+                .initialization_script_for_all_frames(crate::storage::guard_script(app, &store_id))
                 .general_autofill_enabled(true)
                 .initialization_script(gitlab_diff_navigation_script(&connection, &panel_key))
                 .initialization_script(include_str!("webview/find.js"))
                 .on_navigation(move |target| {
                     if crate::storage::is_rotating(&navigation_app, &navigation_label) {
-                        return crate::storage::rotation_navigation(&navigation_label, target);
+                        return allow_website_navigation(
+                            &navigation_app,
+                            &navigation_label,
+                            target,
+                        );
                     }
                     if is_gitlab_detection_report(target) {
                         if github {
@@ -899,9 +825,7 @@ impl GitLabService {
                         }
                         return false;
                     }
-                    if !crate::storage::navigation_allowed(&navigation_app, &navigation_store_id)
-                        || !valid_web_panel_url_for_app(&navigation_app, target)
-                    {
+                    if !allow_website_navigation(&navigation_app, &navigation_label, target) {
                         return false;
                     }
                     !take_web_panel_diff_navigation_request(
@@ -917,6 +841,9 @@ impl GitLabService {
                     )
                 })
                 .on_new_window(move |target, _| {
+                    if crate::storage::is_rotating(&new_window_app, &new_window_label) {
+                        return NewWindowResponse::Deny;
+                    }
                     if target
                         .fragment()
                         .is_some_and(|fragment| fragment.starts_with(website::LINK_MARKER))
@@ -1212,12 +1139,13 @@ impl GitLabService {
             .map_err(|error| AppError::Runtime(error.to_string()))
     }
 
-    pub fn navigate_web_panel(
+    pub async fn navigate_web_panel(
         &self,
         id: &str,
         page_id: &str,
         target: &str,
         allow_diff_navigation: bool,
+        return_from_diff: bool,
     ) -> AppResult<()> {
         let connection = self.web_panel_connection(id)?;
         let target = Url::parse(target)?;
@@ -1235,6 +1163,8 @@ impl GitLabService {
             ));
         }
         validate_web_page_id(page_id)?;
+        let _navigation =
+            crate::storage::website_navigation(app, &self.web_panel_store_id(id)?).await?;
         let label = web_panel_label(id, page_id);
         let webview = app.get_webview(&label).ok_or_else(|| {
             AppError::Runtime("Open the GitLab web panel before navigating it".into())
@@ -1262,6 +1192,14 @@ impl GitLabService {
                 );
             }
         }
+        #[cfg(target_os = "macos")]
+        if return_from_diff
+            && web_panel_history_action(&webview, true, Some(target.clone())).await?
+        {
+            return Ok(());
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = return_from_diff;
         webview
             .navigate(target)
             .map_err(|error| AppError::Runtime(error.to_string()))
@@ -1278,41 +1216,44 @@ impl GitLabService {
         let Some(app) = self.app.as_ref() else {
             return Ok(false);
         };
-        if crate::storage::is_rotating(app, &web_panel_label(id, page_id)) {
+        let label = web_panel_label(id, page_id);
+        let _navigation = if go_back {
+            Some(crate::storage::website_navigation(app, &self.web_panel_store_id(id)?).await?)
+        } else {
+            None
+        };
+        if crate::storage::is_rotating(app, &label) {
             return Ok(false);
         }
-        let Some(webview) = app.get_webview(&web_panel_label(id, page_id)) else {
+        let Some(webview) = app.get_webview(&label) else {
             return Ok(false);
         };
         // The frontend already queries native history once per second. Read
         // the actual URL here too, including SPA changes on every platform.
-        if let Ok(url) = webview_current_url(&webview) {
-            self.observe_panel_location(app, &connection, page_id, &url);
-            emit_web_panel_location(app, &connection, id, page_id, &url);
+        if !go_back {
+            if let Ok(url) = webview_current_url(&webview) {
+                self.observe_panel_location(app, &connection, page_id, &url);
+                emit_web_panel_location(app, &connection, id, page_id, &url);
+            }
         }
         #[cfg(target_os = "macos")]
         {
-            let (sender, receiver) = oneshot::channel();
-            webview
-                .with_webview(move |platform| unsafe {
-                    let native = &*platform.inner().cast::<objc2_web_kit::WKWebView>();
-                    let can_go_back = native.canGoBack();
-                    if go_back && can_go_back {
-                        let _: *mut std::ffi::c_void = objc2::msg_send![native, goBack];
-                    }
-                    let _ = sender.send(can_go_back);
-                })
-                .map_err(|error| AppError::Runtime(error.to_string()))?;
-            timeout(Duration::from_secs(5), receiver)
-                .await
-                .map_err(|_| AppError::Runtime("GitLab history lookup timed out".into()))?
-                .map_err(|_| AppError::Runtime("GitLab history lookup was cancelled".into()))
+            web_panel_history_action(&webview, go_back, None).await
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (webview, go_back);
             Ok(false)
         }
+    }
+
+    pub async fn reload_website(&self, id: &str, page_id: &str) -> AppResult<()> {
+        let app = self.app.as_ref().ok_or_else(|| {
+            AppError::Runtime("GitLab web panel is unavailable in this runtime".into())
+        })?;
+        let _navigation =
+            crate::storage::website_navigation(app, &self.web_panel_store_id(id)?).await?;
+        self.reload_web_panel(id, page_id)
     }
 
     pub fn reload_web_panel(&self, id: &str, page_id: &str) -> AppResult<()> {
@@ -1373,6 +1314,18 @@ impl GitLabService {
         let mut connection = self.db.browser_connection(id)?;
         connection.has_token = self.secrets.get(&token_account(id))?.is_some();
         Ok(connection)
+    }
+
+    fn web_panel_store_id(&self, id: &str) -> AppResult<String> {
+        if self
+            .db
+            .forge_connection(id)
+            .is_ok_and(|connection| connection.forge == ForgeKind::Github)
+        {
+            Ok(id.to_owned())
+        } else {
+            self.db.gitlab_web_session_store_id(id)
+        }
     }
 
     fn panel_site_for_url(&self, owner: &Connection, target: &Url) -> Option<Connection> {
@@ -5260,11 +5213,13 @@ impl GitLabService {
         {
             return Ok(false);
         }
-        require_web_storage(app, &store_id)?;
+        if crate::storage::is_stopping(app) {
+            return Err(AppError::Runtime("MiaoGit is closing".into()));
+        }
         let page_load_service = self.clone();
         let page_load_store_id = store_id.clone();
         let navigation_app = app.clone();
-        let navigation_store = store_id.clone();
+        let navigation_label = login_label.clone();
         let document_app = app.clone();
         let document_label = login_label.clone();
         WebviewWindowBuilder::new(
@@ -5273,22 +5228,14 @@ impl GitLabService {
             WebviewUrl::External(Url::parse(&connection.base_url)?),
         )
         .data_store_identifier(web_data_store_identifier(&store_id))
-        .initialization_script(crate::storage::guard_script(app, &store_id))
+        .initialization_script_for_all_frames(crate::storage::guard_script(app, &store_id))
         .general_autofill_enabled(true)
         .title(format!("Sign in to {}", connection.display_name))
         .inner_size(980.0, 760.0)
         .skip_taskbar(true)
         .visible(false)
         .focused(false)
-        .on_navigation(move |url| {
-            (crate::storage::is_rotating(
-                &navigation_app,
-                &web_login_window_label(&navigation_store),
-            ) && crate::storage::rotation_navigation(
-                &web_login_window_label(&navigation_store),
-                url,
-            )) || crate::storage::navigation_allowed(&navigation_app, &navigation_store)
-        })
+        .on_navigation(move |url| allow_website_navigation(&navigation_app, &navigation_label, url))
         .on_page_load(move |_window, payload| {
             if crate::storage::is_rotating(&document_app, &document_label) {
                 return;
@@ -6995,6 +6942,47 @@ fn focus_shell_after_hide(app: &AppHandle) -> AppResult<()> {
 }
 
 #[cfg(target_os = "macos")]
+async fn web_panel_history_action(
+    webview: &tauri::Webview,
+    go_back: bool,
+    from_diff: Option<Url>,
+) -> AppResult<bool> {
+    let app = webview.app_handle().clone();
+    let (sender, receiver) = oneshot::channel();
+    webview
+        .with_webview(move |platform| unsafe {
+            let native = &*platform.inner().cast::<objc2_web_kit::WKWebView>();
+            let history = native.backForwardList();
+            let website = |url: &objc2_foundation::NSURL| {
+                parse_webview_native_url(Some(url))
+                    .ok()
+                    .filter(|url| valid_web_panel_url_for_app(&app, url))
+            };
+            let current = history.currentItem().and_then(|item| website(&item.URL()));
+            let back = history
+                .backItem()
+                .filter(|item| website(&item.URL()).is_some());
+            let handled = match (from_diff, current) {
+                // History is already elsewhere. A stale return must not pop
+                // an entry from that page or restart the old diff.
+                (Some(expected), Some(current)) if expected != current => true,
+                (Some(_), None) => false, // No document to reveal; open the URL.
+                (Some(_), Some(_)) if back.is_none() => true,
+                _ if go_back => {
+                    back.is_some_and(|item| native.goToBackForwardListItem(&item).is_some())
+                }
+                _ => back.is_some(),
+            };
+            let _ = sender.send(handled);
+        })
+        .map_err(|error| AppError::Runtime(error.to_string()))?;
+    timeout(Duration::from_secs(5), receiver)
+        .await
+        .map_err(|_| AppError::Runtime("Website history lookup timed out".into()))?
+        .map_err(|_| AppError::Runtime("Website history lookup was cancelled".into()))
+}
+
+#[cfg(target_os = "macos")]
 fn webview_current_url(webview: &tauri::Webview) -> AppResult<Url> {
     use objc2_web_kit::WKWebView;
 
@@ -7161,13 +7149,13 @@ pub(crate) fn web_data_store_identifier(id: &str) -> [u8; 16] {
     .into_bytes()
 }
 
-fn require_web_storage(app: &AppHandle, store: &str) -> AppResult<()> {
-    if crate::storage::navigation_allowed(app, store) {
-        Ok(())
+fn allow_website_navigation(app: &AppHandle, label: &str, url: &Url) -> bool {
+    let allowed = !crate::storage::is_stopping(app) && valid_web_panel_url_for_app(app, url);
+    crate::storage::sync_website_pause(app, label, false);
+    if crate::storage::is_rotating(app, label) {
+        crate::storage::rotation_navigation(label, url, allowed)
     } else {
-        Err(AppError::Runtime(
-            "Website storage maintenance is in progress; retry shortly".into(),
-        ))
+        allowed
     }
 }
 

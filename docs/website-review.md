@@ -11,6 +11,10 @@ This is the navigation specification for MiaoGit on GitLab.com, self-managed Git
 4. Enter **Changes** on GitLab or **Files changed** on GitHub. For a supported comparison, open the shared local diff inside the website content area and keep the originating tab alive. The workspace rail and expanded or compact tab panel stay visible and clickable. Switching tabs retains each local diff's reading position and unsent editor state; inactive diffs do not handle keyboard shortcuts. A standalone commit can open the same viewer in read-only mode. Existing source/Markdown diffs, Mermaid, commenting and snapshot caching remain available under the same capability rules.
 5. **Back to website** reveals the originating tab, with its session, history and scroll position intact. **View on website** opens the exact intercepted URL in that tab, including its query and fragment. If native review cannot open that comparison (for example, private-repo API access is missing), take the latter path automatically. That page and its reloads must remain on the website; a later deliberate diff navigation can intercept again.
 
+If a diff intercepted an already committed website navigation, the return checks that the originating WebView still has that comparison at its current history entry before stepping back. With no usable previous entry, the tab can reveal the existing page. A return during storage maintenance waits for the tab's document restoration before using its history.
+
+The link-click handler intercepts user gestures. GitLab Rapid Diffs can trigger clicks while initializing its own controls, and those clicks stay within the website.
+
 Clicking into the address bar selects the current URL, including when returning from an embedded website. A second click places the caret; dragging selects a range. Copying the page URL briefly shows “Copied” after the clipboard write succeeds.
 
 ## What to intercept

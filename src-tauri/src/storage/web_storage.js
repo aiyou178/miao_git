@@ -65,7 +65,12 @@
     if (arguments.length < 2) throw new TypeError('Storage.setItem requires two arguments');
     key = String(key); value = String(value);
     const previous = Reflect.apply(get, storage, [key]);
-    if (key === CACHE) value = compact(value);
+    if (key === CACHE) {
+      // GitLab can update its disposable telemetry cache while initializing a
+      // page. Skip this write under pressure without interrupting its UI.
+      if (paused) return;
+      value = compact(value);
+    }
     if (value === previous || (key === CACHE && stableCache(value, previous))) return;
     if ((key.length + value.length) * 2 > ITEM_BYTES) quota();
     charge((key.length + value.length + (previous?.length ?? 0)) * 2);
@@ -216,14 +221,26 @@
       try { frames[i].__miaogitStorageBudget?.cancelRotation(); } catch {}
     }
   };
-  const prepareRotation = () => {
-    const ready = document.readyState === 'complete' && !pendingWrites && !untrackedEdits && frames.length <= 32
+  const rotationFrames = () => {
+    const reports = new Set([...document.querySelectorAll('iframe[hidden][sandbox=""][referrerpolicy="no-referrer"]')]
+      .filter(frame => {
+        const url = new URL(frame.src, location.href);
+        return url.origin === location.origin && /^#__miaogit_gitlab_(location|detected)=/.test(url.hash);
+      }).map(frame => frame.contentWindow));
+    return Array.from(frames).filter(frame => !reports.has(frame));
+  };
+  const idle = () => document.readyState === 'complete' && !pendingWrites && !untrackedEdits && frames.length <= 32
       && !(document.hasFocus() && editable(document.activeElement))
       && ![...edited].some(unsaved);
-    if (!ready) return { ready: false };
-    for (let i = 0; i < frames.length; i++) {
+  const canRotate = () => idle() && rotationFrames().every(frame => {
+    try { return frame.__miaogitStorageBudget?.canRotate() === true; }
+    catch { return false; }
+  });
+  const prepareRotation = () => {
+    if (!canRotate()) return { ready: false };
+    for (const frame of rotationFrames()) {
       try {
-        if (!frames[i].__miaogitStorageBudget?.prepareRotation().ready) {
+        if (!frame.__miaogitStorageBudget?.prepareRotation().ready) {
           cancelRotation(); return { ready: false };
         }
       } catch { cancelRotation(); return { ready: false }; }
@@ -231,7 +248,7 @@
     rotating = true;
     return { ready: true, x: scrollX, y: scrollY };
   };
-  Object.defineProperty(window, '__miaogitStorageBudget', { value: { pause, prepareRotation, cancelRotation } });
+  Object.defineProperty(window, '__miaogitStorageBudget', { value: { pause, canRotate, prepareRotation, cancelRotation } });
   window.addEventListener('message', event => {
     if (event.source === window.parent && window !== window.top
       && event.data?.type === '__miaogit_storage_pause' && typeof event.data.paused === 'boolean') pause(event.data.paused);

@@ -173,6 +173,44 @@ fn rotation_waits_for_requests_and_backs_off_without_losing_other_profiles() {
     assert!(state.webviews.contains_key("other"));
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn navigation_waits_for_document_restore_and_resumes_under_write_pressure() {
+    let budget = Arc::new(StorageBudget {
+        root: None,
+        report: PathBuf::new(),
+        state: Mutex::new(State::default()),
+        ready: tokio::sync::watch::channel(true).0,
+        rotation_finished: tokio::sync::Notify::new(),
+        stopping: AtomicBool::new(false),
+        exit_ready: AtomicBool::new(false),
+        maintenance: Mutex::new(()),
+    });
+    {
+        let mut state = budget.state.lock();
+        state.paused.insert("site".into());
+        state.rotating.insert("site".into());
+        state.cycling_pages.insert("page".into());
+    }
+    let navigation = budget.wait_operation("site");
+    tokio::pin!(navigation);
+    assert!(futures_util::poll!(navigation.as_mut()).is_pending());
+    assert!(budget.try_operation("other").is_some());
+    budget.finish_rotation("site", &["page".into()]);
+    let lease = tokio::time::timeout(Duration::from_secs(1), navigation)
+        .await
+        .unwrap()
+        .unwrap();
+    {
+        let state = budget.state.lock();
+        assert!(state.write_paused("site"));
+        assert!(!state.cycling_pages.contains("page"));
+        assert_eq!(state.operations.get("site"), Some(&1));
+    }
+    drop(lease);
+    assert!(!budget.state.lock().operations.contains_key("site"));
+}
+
 #[test]
 fn only_busy_website_wals_above_the_soft_budget_need_rotation() {
     let make = |profile: &str, size, checkpoint| WalFile {

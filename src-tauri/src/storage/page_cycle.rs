@@ -2,7 +2,7 @@ use std::cell::Cell;
 
 use block2::DynBlock;
 use objc2::rc::Retained;
-use objc2_foundation::{NSDate, NSSet, NSString};
+use objc2_foundation::{NSDate, NSSet, NSString, NSURLRequest};
 use objc2_web_kit::{WKBackForwardListItem, WKWebView, WKWebsiteDataTypeMemoryCache};
 
 pub(super) struct Page {
@@ -43,8 +43,18 @@ impl Page {
     pub fn restore(&self, native: &WKWebView) {
         if self.blanked.get() && !self.resumed.replace(true) {
             unsafe {
-                native.goToBackForwardListItem(&self.item);
+                if native.goToBackForwardListItem(&self.item).is_none() {
+                    native.loadRequest(&NSURLRequest::requestWithURL(&self.item.URL()));
+                }
             }
+        }
+    }
+
+    pub fn allows_navigation(&self, blank: bool, allowed_website: bool) -> bool {
+        if self.resumed.get() {
+            allowed_website
+        } else {
+            blank
         }
     }
 }
