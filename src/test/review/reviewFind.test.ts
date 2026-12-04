@@ -83,7 +83,6 @@ it('reveals the substring in a long transparent Review chunk and keeps its highl
   expect(highlights.querySelector('span')?.style.top).toBe('290px');
   expect(highlights.querySelector('span')?.style.width).toBe('56px');
   expect(root.activeElement).toBe(input);
-  expect(window.getSelection()?.rangeCount).toBe(0);
   expect(ranges[0].toString()).toBe('postgre');
   expect(root.querySelector('[role=status]')).toHaveTextContent('1/2');
 
@@ -124,6 +123,29 @@ it('reveals the substring in a long transparent Review chunk and keeps its highl
   root.querySelectorAll('button')[2].click();
   expect(host.hidden).toBe(true);
   expect(highlights.childElementCount).toBe(0);
+});
+
+it('leaves the document selection untouched while typing so WebKit keeps the Find caret', () => {
+  // WebKit shares one Selection between the document and the focused editor.
+  // Clearing it inside the input handler drops the Find caret after the first
+  // character and every later keystroke is discarded.
+  document.body.innerHTML = '<p id="code">docker build</p>';
+  window.eval(script);
+  const { input, root } = open();
+  const code = document.querySelector('#code')!.firstChild!;
+  const selection = window.getSelection()!;
+  const range = document.createRange();
+  range.setStart(code, 0); range.setEnd(code, 6);
+  selection.removeAllRanges(); selection.addRange(range);
+
+  for (const value of ['d', 'do', 'doc']) {
+    input.value = value;
+    input.dispatchEvent(new Event('input'));
+    expect(window.getSelection()?.rangeCount).toBe(1);
+    expect(window.getSelection()?.toString()).toBe('docker');
+    expect(root.activeElement).toBe(input);
+  }
+  expect(root.querySelector('[role=status]')).toHaveTextContent('1/1');
 });
 
 it('matches across inline syntax spans, treats punctuation literally and omits hidden text', () => {
