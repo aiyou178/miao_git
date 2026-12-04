@@ -131,7 +131,10 @@ fn foundation_preflight_preserves_explicit_scope_and_session_attributes() {
             cookie.host_only = host_only;
             cookie.same_site = Some(same_site.into());
             let headers = prepare_chrome_import_headers(HOST, &[cookie.clone()]).unwrap();
-            let native = macos::imported_cookie_to_native(HOST, &cookie, &headers[0]).unwrap();
+            let native = macos::imported_cookie_to_native(HOST, &cookie, &headers[0])
+                .unwrap_or_else(|error| {
+                    panic!("host_only={host_only}, SameSite={same_site}: {error}")
+                });
             assert!(macos::imported_cookie_matches_native(
                 HOST, &cookie, &native
             ));
@@ -176,6 +179,8 @@ fn readback_verification_detects_changed_secret_flags_and_lifetime() {
         |cookie: &mut ImportedCookie| cookie.http_only = false,
         |cookie: &mut ImportedCookie| cookie.host_only = false,
         |cookie: &mut ImportedCookie| cookie.same_site = Some("Strict".into()),
+        |cookie: &mut ImportedCookie| cookie.same_site = Some("None".into()),
+        |cookie: &mut ImportedCookie| cookie.same_site = None,
         |cookie: &mut ImportedCookie| {
             cookie.expires_unix = Some(chrono::Utc::now().timestamp() as f64 + 3600.0)
         },

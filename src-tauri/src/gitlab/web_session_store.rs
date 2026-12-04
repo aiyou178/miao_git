@@ -467,6 +467,9 @@ mod macos {
             .expiresDate()
             .map(|date| date.timeIntervalSince1970());
         let same_site = actual.sameSitePolicy().map(|policy| policy.to_string());
+        // Older Foundation versions expose SameSite=None as nil. The import
+        // header still specifies the policy, and an unspecified Chrome policy is rejected.
+        let same_site = same_site.as_deref().unwrap_or("None");
         actual.name().to_string() == expected.name
             && value.as_str() == expected.value.as_str()
             && actual.domain().to_string() == canonical_chrome_import_domain(host, expected)
@@ -474,11 +477,10 @@ mod macos {
             && actual.isSecure() == expected.secure
             && actual.isHTTPOnly() == expected.http_only
             && actual.isSessionOnly() == expected.expires_unix.is_none()
-            && match (same_site.as_deref(), expected.same_site.as_deref()) {
-                (Some(actual), Some(expected)) => actual.eq_ignore_ascii_case(expected),
-                (None, None) => true,
-                _ => false,
-            }
+            && expected
+                .same_site
+                .as_deref()
+                .is_some_and(|policy| same_site.eq_ignore_ascii_case(policy))
             && match (expiry, expected.expires_unix) {
                 (None, None) => true,
                 (Some(actual), Some(expected)) => (actual - expected).abs() <= 1.0,
