@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_util::FutureExt;
@@ -30,6 +30,8 @@ const CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 const PROFILE_WAL_BYTES: u64 = 64 * 1024 * 1024;
 const TOTAL_WAL_BYTES: u64 = 256 * 1024 * 1024;
 const SCAN_INTERVAL: Duration = Duration::from_secs(5);
+const ROTATION_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+const ROTATION_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_DATABASES: usize = 128;
 const MAX_SCAN_ENTRIES: usize = 4096;
 const MAX_DEPTH: usize = 8;
@@ -65,6 +67,17 @@ struct Snapshot {
     files: Vec<WalFile>,
 }
 
+impl Snapshot {
+    fn checkpoint_complete(&self, profile: Option<&str>) -> bool {
+        self.complete
+            && self
+                .files
+                .iter()
+                .filter(|file| profile.is_none_or(|profile| file.profile == profile))
+                .all(|file| !matches!(file.checkpoint, Checkpoint::Busy | Checkpoint::Failed))
+    }
+}
+
 #[derive(Default)]
 struct State {
     paused: HashSet<String>,
@@ -74,23 +87,21 @@ struct State {
     rotation_needed: HashSet<String>,
     rotating: HashSet<String>,
     cycling_pages: HashSet<String>,
-    retry_after: HashMap<String, std::time::Instant>,
+    retry_after: HashMap<String, Instant>,
     operations: HashMap<String, usize>,
     recovered_pending: bool,
 }
 
 impl State {
-    fn begin_rotation(&mut self, now: std::time::Instant) -> Option<(String, Vec<String>)> {
+    fn begin_rotation(&mut self, now: Instant) -> Option<(String, Vec<String>)> {
+        self.retry_after.retain(|_, after| now < *after);
         let profile = self
             .rotation_needed
             .iter()
             .find(|profile| {
                 self.operations.get(*profile).copied().unwrap_or(0) == 0
                     && !self.rotating.contains(*profile)
-                    && self
-                        .retry_after
-                        .get(*profile)
-                        .is_none_or(|after| now >= *after)
+                    && !self.retry_after.contains_key(*profile)
                     && self.webviews.values().any(|(owner, _)| owner == *profile)
             })?
             .clone();
@@ -102,8 +113,13 @@ impl State {
             .collect();
         self.rotating.insert(profile.clone());
         self.retry_after
-            .insert(profile.clone(), now + Duration::from_secs(30));
+            .insert(profile.clone(), now + ROTATION_COOLDOWN);
         Some((profile, labels))
+    }
+
+    fn defer_rotation(&mut self, profile: &str, now: Instant) {
+        self.retry_after
+            .insert(profile.to_owned(), now + ROTATION_PROBE_INTERVAL);
     }
 }
 
@@ -427,12 +443,12 @@ impl StorageBudget {
         self.rotation_finished.notify_waiters();
     }
 
-    fn maintain(&self, db: &Database, all: bool) -> bool {
+    fn maintain(&self, db: &Database, all: bool) -> Snapshot {
         let _guard = self.maintenance.lock();
         self.maintain_locked(db, all)
     }
 
-    fn maintain_locked(&self, db: &Database, all: bool) -> bool {
+    fn maintain_locked(&self, db: &Database, all: bool) -> Snapshot {
         let mut snapshot = self.root.as_deref().map_or_else(
             || Snapshot {
                 complete: true,
@@ -443,7 +459,8 @@ impl StorageBudget {
         db.maintain_wal();
         snapshot.version = 1;
         snapshot.checked_at = chrono::Utc::now().timestamp();
-        let paused = paused_profiles(&snapshot);
+        let paused = paused_profiles(&snapshot.files);
+        let rotation_needed = rotation_candidates(&snapshot, &paused);
         snapshot.paused_profiles = paused.iter().cloned().collect();
         snapshot.paused_profiles.sort();
         {
@@ -453,16 +470,12 @@ impl StorageBudget {
                 || state.paused.iter().any(|profile| !paused.contains(profile));
             state.all_paused = all_paused;
             state.paused = paused;
-            state.rotation_needed = rotation_candidates(&snapshot);
+            state.rotation_needed = rotation_needed;
         }
         // Replace one small diagnostic file; do not append a growing log or
         // include URLs, cookie values, LocalStorage contents or credentials.
         let _ = write_report(&self.report, &snapshot);
-        snapshot.complete
-            && snapshot
-                .files
-                .iter()
-                .all(|file| !matches!(file.checkpoint, Checkpoint::Busy | Checkpoint::Failed))
+        snapshot
     }
 
     fn apply(&self, app: &AppHandle) {
@@ -497,7 +510,7 @@ impl StorageBudget {
             if self.stopping.load(Ordering::Acquire) {
                 return;
             }
-            state.begin_rotation(std::time::Instant::now())
+            state.begin_rotation(Instant::now())
         };
         let Some((profile, labels)) = plan else {
             return;
@@ -508,7 +521,10 @@ impl StorageBudget {
             profile: profile.clone(),
             labels: labels.clone(),
         };
-        let outcome = rotation::run(app, &labels, self.clone(), db.clone()).await;
+        let outcome = rotation::run(app, &profile, &labels, self.clone(), db.clone()).await;
+        if outcome == rotation::Outcome::Deferred {
+            self.state.lock().defer_rotation(&profile, Instant::now());
+        }
         drop(guard);
         let retry = self.clone();
         let retry_db = db.clone();
@@ -543,14 +559,16 @@ impl Drop for RotationGuard {
     }
 }
 
-fn rotation_candidates(snapshot: &Snapshot) -> HashSet<String> {
+fn rotation_candidates(snapshot: &Snapshot, paused: &HashSet<String>) -> HashSet<String> {
+    let total_over_budget = snapshot.total_wal_bytes > TOTAL_WAL_BYTES;
     snapshot
         .files
         .iter()
         .filter(|file| {
             file.profile != "default"
-                && file.wal_bytes > CHECKPOINT_BYTES
+                && file.wal_bytes > 0
                 && matches!(file.checkpoint, Checkpoint::Busy)
+                && (total_over_budget || paused.contains(&file.profile))
         })
         .map(|file| file.profile.clone())
         .collect()
@@ -576,9 +594,9 @@ pub(crate) fn final_exit(app: &AppHandle) {
         .map(|_guard| budget.maintain_locked(&state.db, true));
 }
 
-fn paused_profiles(snapshot: &Snapshot) -> HashSet<String> {
+fn paused_profiles<'a>(files: impl IntoIterator<Item = &'a WalFile>) -> HashSet<String> {
     let mut totals = HashMap::<&str, u64>::new();
-    for file in &snapshot.files {
+    for file in files {
         *totals.entry(&file.profile).or_default() += file.wal_bytes;
     }
     totals
@@ -589,22 +607,42 @@ fn paused_profiles(snapshot: &Snapshot) -> HashSet<String> {
 }
 
 fn scan(root: &Path, all: bool) -> Snapshot {
-    let mut snapshot = Snapshot {
-        complete: true,
-        ..Default::default()
-    };
-    if !root.exists() {
-        return snapshot;
+    let mut located = Vec::new();
+    let mut complete = true;
+    if root.exists() {
+        let mut remaining = MAX_SCAN_ENTRIES;
+        visit(root, root, 0, &mut remaining, &mut located, &mut complete);
     }
-    let mut remaining = MAX_SCAN_ENTRIES;
-    visit(root, root, 0, &mut remaining, all, &mut snapshot);
-    snapshot.total_wal_bytes = snapshot.files.iter().map(|file| file.wal_bytes).sum();
-    snapshot.reclaimed_bytes = snapshot
-        .files
+    let totals_over_budget =
+        located.iter().map(|(_, file)| file.wal_bytes).sum::<u64>() > TOTAL_WAL_BYTES;
+    let profiles_over_budget = paused_profiles(located.iter().map(|(_, file)| file));
+    let mut files = Vec::with_capacity(located.len());
+    for (path, mut file) in located {
+        // Aggregate pressure can come from several WALs below the normal
+        // checkpoint threshold. Try reclaiming those too before cycling pages.
+        if file.wal_bytes_before > 0
+            && (all
+                || file.wal_bytes_before > CHECKPOINT_BYTES
+                || totals_over_budget
+                || profiles_over_budget.contains(&file.profile))
+        {
+            file.checkpoint = checkpoint(&path);
+            file.wal_bytes = file_bytes(&sidecar(&path, "-wal"));
+        }
+        files.push(file);
+    }
+    let total_wal_bytes = files.iter().map(|file| file.wal_bytes).sum();
+    let reclaimed_bytes = files
         .iter()
         .map(|file| file.wal_bytes_before.saturating_sub(file.wal_bytes))
         .sum();
-    snapshot
+    Snapshot {
+        complete,
+        total_wal_bytes,
+        reclaimed_bytes,
+        files,
+        ..Default::default()
+    }
 }
 
 fn visit(
@@ -612,16 +650,16 @@ fn visit(
     path: &Path,
     depth: usize,
     remaining: &mut usize,
-    all: bool,
-    snapshot: &mut Snapshot,
+    located: &mut Vec<(PathBuf, WalFile)>,
+    complete: &mut bool,
 ) {
-    if *remaining == 0 || snapshot.files.len() >= MAX_DATABASES {
-        snapshot.complete = false;
+    if *remaining == 0 || located.len() >= MAX_DATABASES {
+        *complete = false;
         return;
     }
     *remaining -= 1;
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        snapshot.complete = false;
+        *complete = false;
         return;
     };
     if metadata.file_type().is_symlink() {
@@ -633,35 +671,32 @@ fn visit(
             return;
         }
         let Ok(children) = std::fs::read_dir(path) else {
-            snapshot.complete = false;
+            *complete = false;
             return;
         };
         for child in children {
             if *remaining == 0 {
-                snapshot.complete = false;
+                *complete = false;
                 break;
             }
             match child {
-                Ok(child) => visit(root, &child.path(), depth + 1, remaining, all, snapshot),
-                Err(_) => snapshot.complete = false,
+                Ok(child) => visit(root, &child.path(), depth + 1, remaining, located, complete),
+                Err(_) => *complete = false,
             }
         }
     } else if metadata.is_file() {
         if let Some(profile) = local_storage_profile(root, path) {
-            let wal = sidecar(path, "-wal");
-            let before = file_bytes(&wal);
-            let checkpoint = if before > 0 && (all || before > CHECKPOINT_BYTES) {
-                checkpoint(path)
-            } else {
-                Checkpoint::NotNeeded
-            };
-            snapshot.files.push(WalFile {
-                profile,
-                database_bytes: metadata.len(),
-                wal_bytes_before: before,
-                wal_bytes: file_bytes(&wal),
-                checkpoint,
-            });
+            let wal_bytes = file_bytes(&sidecar(path, "-wal"));
+            located.push((
+                path.to_owned(),
+                WalFile {
+                    profile,
+                    database_bytes: metadata.len(),
+                    wal_bytes_before: wal_bytes,
+                    wal_bytes,
+                    checkpoint: Checkpoint::NotNeeded,
+                },
+            ));
         }
     }
 }
@@ -815,7 +850,7 @@ pub(crate) fn exit_requested(app: &AppHandle, api: tauri::ExitRequestApi, code: 
                     let db = state.db.clone();
                     if tauri::async_runtime::spawn_blocking(move || maintenance.maintain(&db, true))
                         .await
-                        .unwrap_or(false)
+                        .is_ok_and(|snapshot| snapshot.checkpoint_complete(None))
                     {
                         break;
                     }
