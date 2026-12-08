@@ -922,7 +922,13 @@ describe("ReviewPanel", () => {
     ).toBeVisible();
     expect(
       screen.getByRole("dialog", { name: "Expanded side-by-side diff" }),
-    ).toHaveClass("gitlab-local-workspace", "fixed", "inset-3");
+    ).toHaveClass(
+      "gitlab-local-workspace",
+      "fixed",
+      "inset-x-3",
+      "bottom-3",
+      "top-shell-header",
+    );
     expect(
       screen.getByRole("dialog", { name: "Expanded side-by-side diff" }),
     ).not.toHaveClass("relative");
