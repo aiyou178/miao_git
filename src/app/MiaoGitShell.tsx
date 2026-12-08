@@ -34,7 +34,7 @@ export function MiaoGitShell() {
   const consumeTarget = useCallback((id: string) => setTarget(pending => pending?.id === id ? null : pending), []);
   const updateCatalog = useCallback((values: Connection[]) => setConnections(values), []);
   return <div className="relative h-screen min-h-0 bg-background text-foreground">
-    <nav className="absolute bottom-0 left-0 top-14 z-40 flex w-12 flex-col items-center gap-2 border-r bg-card py-2" aria-label="Workspaces">
+    <nav className="absolute bottom-0 left-0 top-shell-header z-40 flex w-12 flex-col items-center gap-2 border-r bg-card py-2" aria-label="Workspaces">
       <button className={`icon-button ${mode === "website" ? "bg-accent" : ""}`} aria-label="Web tabs" title="Web tabs" aria-pressed={mode === "website"} aria-expanded={mode === "website" && tabsOpen}
         onClick={() => { if (mode === "website") setTabsOpen(open => !open); else void refresh().catch(reason => setError(String(reason))); setMode("website"); }}><PanelsTopLeft className="h-4 w-4" /></button>
       <div ref={setTabRail} className="flex min-h-0 w-full flex-1 flex-col" />

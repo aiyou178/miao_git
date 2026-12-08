@@ -6911,7 +6911,7 @@ export function Changes({
         />
       )}
       <div
-        className={`gitlab-local-workspace flex min-h-0 flex-col bg-card shadow-2xl ${website || embedded ? "absolute inset-0 overflow-hidden" : expanded ? "fixed inset-3 z-[60] overflow-hidden rounded-xl border" : "relative flex-1"}`}
+        className={`gitlab-local-workspace flex min-h-0 flex-col bg-card shadow-2xl ${website || embedded ? "absolute inset-0 overflow-hidden" : expanded ? "fixed inset-x-3 bottom-3 top-shell-header z-[60] mt-3 overflow-hidden rounded-xl border" : "relative flex-1"}`}
         role={website || embedded ? "region" : expanded ? "dialog" : undefined}
         aria-modal={expanded && !website && !embedded ? true : undefined}
         aria-label={website ? "Local GitHub diff" : expanded ? "Expanded side-by-side diff" : undefined}

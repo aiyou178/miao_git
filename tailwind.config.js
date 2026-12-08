@@ -4,6 +4,7 @@ export default {
   content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
   theme: {
     extend: {
+      spacing: { 'shell-header': '3.5rem' },
       colors: {
         border: 'hsl(var(--border))',
         input: 'hsl(var(--input))',
