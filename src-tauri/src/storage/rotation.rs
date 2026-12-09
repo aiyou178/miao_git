@@ -6,6 +6,7 @@ use block2::RcBlock;
 use objc2::runtime::AnyObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_web_kit::WKWebView;
+use serde::Serialize;
 use tauri::{AppHandle, Manager};
 use tokio::sync::oneshot;
 
@@ -15,6 +16,15 @@ use crate::db::Database;
 
 thread_local! {
     static PAGES: RefCell<HashMap<String, Page>> = RefCell::new(HashMap::new());
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Outcome {
+    Deferred,
+    Recovered,
+    Busy,
+    TimedOut,
 }
 
 pub(super) fn navigation(label: &str, url: &url::Url, allowed_website: bool) -> bool {
@@ -269,10 +279,11 @@ async fn finish(app: &AppHandle, budget: &Arc<StorageBudget>, labels: &[String])
 
 pub(super) async fn run(
     app: &AppHandle,
+    profile: &str,
     labels: &[String],
     budget: Arc<StorageBudget>,
     db: Database,
-) -> &'static str {
+) -> Outcome {
     let mut cycling = Vec::new();
     let work = async {
         let eligible = futures_util::future::join_all(labels.iter().map(|label| async {
@@ -303,7 +314,7 @@ pub(super) async fn run(
             }
         }
         if cycling.is_empty() {
-            return "deferred";
+            return Outcome::Deferred;
         }
         if blanked {
             // All pages in this cycle share a data store.
@@ -313,18 +324,18 @@ pub(super) async fn run(
                 let db = db.clone();
                 if tauri::async_runtime::spawn_blocking(move || maintenance.maintain(&db, true))
                     .await
-                    .unwrap_or(false)
+                    .is_ok_and(|snapshot| snapshot.checkpoint_complete(Some(profile)))
                 {
-                    return "recovered";
+                    return Outcome::Recovered;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        "busy"
+        Outcome::Busy
     };
     let outcome = tokio::time::timeout(Duration::from_secs(20), work)
         .await
-        .unwrap_or("timed_out");
+        .unwrap_or(Outcome::TimedOut);
     // Include candidates whose evaluation timed out after the script ran.
     finish(app, &budget, labels).await;
     outcome
