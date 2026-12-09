@@ -288,6 +288,13 @@ impl Database {
         )?;
         Ok(())
     }
+    pub fn review_outbox_release(&self, id: &str) -> AppResult<()> {
+        self.connection.lock().execute(
+            "DELETE FROM review_outbox WHERE id=?1 AND state='sending'",
+            [id],
+        )?;
+        Ok(())
+    }
     pub fn review_outbox(&self, id: &str, repo: &str, n: &str) -> AppResult<Vec<ReviewOutboxItem>> {
         let c = self.connection.lock();
         let mut s=c.prepare("SELECT payload FROM review_outbox WHERE connection_id=?1 AND repository_id=?2 AND number=?3 ORDER BY rowid DESC")?;

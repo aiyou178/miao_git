@@ -105,6 +105,7 @@ import type {
   ReviewMergeRequestOperation,
   ReviewMergeRequestOrder,
   ReviewMergeRequestQuery,
+  ReviewMergeRequestListStatus,
   ReviewMergeRequestScope,
   ReviewMergeRequestUpdateInput,
   ReviewMilestone,
@@ -151,7 +152,7 @@ import {
 
 type DetailTab =
   "overview" | "commits" | "pipelines" | "changes" | "discussions";
-type MergeRequestListState = "opened" | "draft" | "merged" | "closed";
+type MergeRequestListState = ReviewMergeRequestListStatus;
 const DEFAULT_DIFF_CONTEXT_LINES = 3;
 const DIFF_CONTEXT_STEP = 20;
 const MAX_DIFF_CONTEXT_LINES = 10_000;
@@ -587,7 +588,7 @@ export function ReviewPanel({
         });
         const result = await listMergeRequestsForScopes(
           id,
-          query,
+          isGitHub ? { ...query, statuses: visibleStates } : query,
           visibleScopes,
           isGitHub,
         );
@@ -818,13 +819,15 @@ export function ReviewPanel({
   }, [connectionId]);
 
   const filteredMergeRequests = useMemo(() => {
-    const filtered = filterMergeRequests(
-      mergeRequests,
-      searchQuery,
-      visibleStates,
-      visibleScopes,
-      connections.find((item) => item.id === connectionId)?.remoteUsername,
-    );
+    const filtered = isGitHub && listFreshness === "live"
+      ? mergeRequests
+      : filterMergeRequests(
+          mergeRequests,
+          searchQuery,
+          visibleStates,
+          visibleScopes,
+          connections.find((item) => item.id === connectionId)?.remoteUsername,
+        );
     const direct = directKey
       ? directMergeRequest?.connectionId === connectionId &&
         mrKey(directMergeRequest) === directKey
@@ -839,6 +842,8 @@ export function ReviewPanel({
     connections,
     directKey,
     directMergeRequest,
+    isGitHub,
+    listFreshness,
     mergeRequests,
     searchQuery,
     visibleScopes,

@@ -162,6 +162,7 @@ export interface DiffRefs {
 }
 
 export type ReviewMergeRequestState = "opened" | "closed" | "merged" | "locked";
+export type ReviewMergeRequestListStatus = "opened" | "draft" | "merged" | "closed";
 export type ReviewMergeRequestScope =
   "all" | "created_by_me" | "assigned_to_me" | "reviews_for_me";
 export type ReviewMergeRequestOrder =
@@ -177,6 +178,7 @@ export type ReviewSortDirection = "asc" | "desc";
 
 export interface ReviewMergeRequestQuery {
   state?: ReviewMergeRequestState | "all";
+  statuses?: ReviewMergeRequestListStatus[];
   draft?: boolean;
   scope?: ReviewMergeRequestScope;
   scopes?: ReviewMergeRequestScope[];

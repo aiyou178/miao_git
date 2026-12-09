@@ -1,5 +1,17 @@
 use super::*;
 use crate::test_support::{auth, connection, Server};
+
+fn github_at(server: &Server) -> GitHub {
+    let db = Database::in_memory().unwrap();
+    db.forge_connection_save(&connection("site", ForgeKind::Github, "https://github.com"))
+        .unwrap();
+    let (_, oauth) = auth(&db, "site");
+    let mut api = GitHub::new(db, oauth).unwrap();
+    api.api = Url::parse(&format!("{}/", server.url)).unwrap();
+    api.graphql = api.api.join("graphql").unwrap();
+    api
+}
+
 #[test]
 fn lfs_downloads_reject_unrelated_origins_and_embedded_credentials() {
     for value in [
@@ -152,6 +164,44 @@ async fn secondary_limit_without_retry_after_stops_queued_requests() {
         .contains("GitHub rate limit reached"));
     assert_eq!(server.requests.lock().len(), 1);
 }
+
+#[tokio::test]
+async fn graphql_rate_limit_with_http_success_blocks_queued_rest_requests() {
+    let server = Server::new(|_, request| {
+        assert!(request.starts_with("POST /graphql "));
+        let message = if request.contains("permission") {
+            "Resource not accessible"
+        } else {
+            "You have exceeded a secondary rate limit."
+        };
+        (200, vec![], json!({"errors":[{"message":message}]}))
+    });
+    let api = github_at(&server);
+    assert!(matches!(
+        api.graphql("site", "query permission { viewer { login } }", json!({}))
+            .await,
+        Err(AppError::InvalidInput(_))
+    ));
+    let (limited, queued) = tokio::join!(
+        api.graphql("site", "query { viewer { login } }", json!({})),
+        api.user("site")
+    );
+    assert!(matches!(
+        limited,
+        Err(AppError::GitHubRateLimit {
+            retry_in_seconds: 60,
+            request_rejected: true,
+        })
+    ));
+    assert!(matches!(
+        queued,
+        Err(AppError::GitHubRateLimit {
+            request_rejected: true,
+            ..
+        })
+    ));
+    assert_eq!(server.requests.lock().len(), 2);
+}
 #[test]
 fn current_and_outdated_threads_keep_distinct_coordinates() {
     let comment = json!({"id":"opaque-node","fullDatabaseId":"999999999999","body":"text","author":{"login":"author"},"commit":{"oid":"head"},"originalCommit":{"oid":"old"}});
@@ -179,6 +229,126 @@ fn multiline_thread_coordinates_preserve_current_and_original_ranges_and_permiss
 }
 fn pull_fixture(head: &str) -> Value {
     json!({"id":1,"node_id":"PR_node","number":7,"title":"Review","state":"open","head":{"sha":head,"ref":"topic","repo":{"full_name":"a/b"}},"base":{"sha":"b".repeat(40),"ref":"main"},"user":{"id":2,"login":"author"},"assignees":[],"requested_reviewers":[],"labels":[]})
+}
+
+fn comment_input() -> ReviewCommentInput {
+    ReviewCommentInput {
+        connection_id: "site".into(),
+        project_id: "a/b".into(),
+        merge_request_iid: "7".into(),
+        parent_discussion_id: None,
+        body: "Check this".into(),
+        position: None,
+        draft: None,
+        anchor: None,
+        commit_sha: None,
+    }
+}
+
+#[tokio::test]
+async fn rate_limited_comment_can_be_retried_after_cooldown() {
+    let first_post = std::sync::atomic::AtomicBool::new(true);
+    let server = Server::new(move |_, request| {
+        if request.starts_with("GET /repos/a/b/pulls/7 ") {
+            return (200, vec![], pull_fixture(&"a".repeat(40)));
+        }
+        assert!(request.starts_with("POST /repos/a/b/issues/7/comments "));
+        if first_post.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return (
+                403,
+                vec![],
+                json!({"message":"You have exceeded a secondary rate limit."}),
+            );
+        }
+        (201, vec![], json!({"id":123}))
+    });
+    let api = github_at(&server);
+    assert!(matches!(
+        api.create_comment(comment_input()).await,
+        Err(AppError::GitHubRateLimit {
+            request_rejected: true,
+            ..
+        })
+    ));
+    assert!(api.db.review_outbox("site", "a/b", "7").unwrap().is_empty());
+    assert!(api.create_comment(comment_input()).await.is_err());
+    assert_eq!(server.requests.lock().len(), 2);
+    api.limits.lock().clear();
+    assert_eq!(
+        api.create_comment(comment_input()).await.unwrap().id,
+        "issue:123"
+    );
+    let items = api.db.review_outbox("site", "a/b", "7").unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].state, "synced");
+    assert_eq!(server.requests.lock().len(), 4);
+}
+
+#[tokio::test]
+async fn rate_limit_after_inline_post_retains_confirmed_outbox_entry() {
+    let server = Server::new(|_, request| {
+        if request.starts_with("GET /repos/a/b/pulls/7 ") {
+            return (200, vec![], pull_fixture(&"a".repeat(40)));
+        }
+        if request.starts_with("POST /repos/a/b/pulls/7/comments ") {
+            return (201, vec![], json!({"id":123}));
+        }
+        assert!(request.starts_with("POST /graphql "));
+        (200, vec![], json!({"errors":[{"type":"RATE_LIMITED"}]}))
+    });
+    let api = github_at(&server);
+    let input = ReviewCommentInput {
+        position: Some(json!({"head_sha":"a".repeat(40),"new_path":"file.rs","new_line":9})),
+        ..comment_input()
+    };
+    let error = api.create_comment(input.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("Comment was posted"));
+    let items = api.db.review_outbox("site", "a/b", "7").unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].state, "synced");
+    assert_eq!(items[0].remote_note_id.as_deref(), Some("review:123"));
+    api.limits.lock().clear();
+    let error = api.create_comment(input).await.unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("already queued or may have been sent"));
+    assert_eq!(server.requests.lock().len(), 4);
+}
+
+#[tokio::test]
+async fn graphql_comment_with_rate_limit_and_partial_result_remains_ambiguous() {
+    let server = Server::new(|_, request| {
+        if request.starts_with("GET /repos/a/b/pulls/7 ") {
+            return (200, vec![], pull_fixture(&"a".repeat(40)));
+        }
+        assert!(request.starts_with("POST /graphql "));
+        (
+            200,
+            vec![],
+            json!({
+                "data":{"addPullRequestReviewThreadReply":{"comment":{"id":"created"}}},
+                "errors":[{"type":"RATE_LIMITED","path":["addPullRequestReviewThreadReply","comment","author"]}]
+            }),
+        )
+    });
+    let api = github_at(&server);
+    let input = ReviewCommentInput {
+        parent_discussion_id: Some("thread".into()),
+        ..comment_input()
+    };
+    assert!(matches!(
+        api.create_comment(input.clone()).await,
+        Err(AppError::GitHubRateLimit {
+            request_rejected: false,
+            ..
+        })
+    ));
+    let items = api.db.review_outbox("site", "a/b", "7").unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].state, "ambiguous");
+    api.limits.lock().clear();
+    assert!(api.create_comment(input).await.is_err());
+    assert_eq!(server.requests.lock().len(), 3);
 }
 #[tokio::test]
 async fn fork_refs_and_snapshots_track_force_pushes_and_target_branch_advances() {
@@ -245,6 +415,7 @@ async fn related_search_aggregates_favorites_splits_capped_windows_and_deduplica
         let mut item = pull_fixture(&"a".repeat(40));
         item["repository_url"] = json!("https://api.github.com/repos/a/b");
         item["updated_at"] = json!("2026-01-01T00:00:05Z");
+        item["draft"] = json!(true);
         (
             200,
             vec![],
@@ -264,6 +435,10 @@ async fn related_search_aggregates_favorites_splits_capped_windows_and_deduplica
             "site",
             ReviewMergeRequestQuery {
                 scope: Some("all".into()),
+                statuses: Some(vec![
+                    ReviewMergeRequestListStatus::Draft,
+                    ReviewMergeRequestListStatus::Merged,
+                ]),
                 updated_after: Some("2026-01-01T00:00:00Z".into()),
                 updated_before: Some("2026-01-01T00:00:10Z".into()),
                 ..Default::default()
@@ -419,6 +594,102 @@ async fn selected_scopes_merge_before_paginating_and_keep_timestamp_ties() {
     assert_eq!(third.items[0].iid, "149");
     assert_eq!(third.items[49].iid, "100");
     assert_eq!(third.page_info.next_page, Some(4));
+}
+
+#[tokio::test]
+async fn mixed_status_search_counts_only_matches_even_after_a_full_excluded_page() {
+    let server = Server::new(|_, request| {
+        let path = request.split_whitespace().nth(1).unwrap();
+        let url = Url::parse(&format!("http://fixture{path}")).unwrap();
+        let params: HashMap<_, _> = url.query_pairs().collect();
+        let numbers = match params.get("page").map(|value| value.as_ref()) {
+            None => (5..=104).rev().collect::<Vec<_>>(),
+            Some("2") => vec![4, 3, 2, 1],
+            _ => panic!("Unexpected search page"),
+        };
+        let items: Vec<_> = numbers
+            .into_iter()
+            .map(|number| {
+                json!({
+                    "id": number,
+                    "number": number,
+                    "title": "Review",
+                    "state": if number == 1 || number == 3 { "open" } else { "closed" },
+                    "draft": number == 3,
+                    "pull_request": {"merged_at": (number == 4 || number == 2).then_some("2026-01-01T00:00:00Z")},
+                    "repository_url": "https://api.github.com/repos/a/b",
+                    "updated_at": timestamp(1767225600 + number),
+                })
+            })
+            .collect();
+        (200, vec![], json!({"total_count":104,"items":items}))
+    });
+    let api = github_at(&server);
+    let query = ReviewMergeRequestQuery {
+        scope: Some("created_by_me".into()),
+        statuses: Some(vec![
+            ReviewMergeRequestListStatus::Opened,
+            ReviewMergeRequestListStatus::Merged,
+        ]),
+        per_page: Some(2),
+        ..Default::default()
+    };
+    let first = api.list("site", query.clone()).await.unwrap();
+    assert_eq!(
+        first
+            .items
+            .iter()
+            .map(|item| item.iid.as_str())
+            .collect::<Vec<_>>(),
+        ["4", "2"]
+    );
+    assert_eq!(first.page_info.next_page, Some(2));
+    assert_eq!(first.page_info.total, Some(3));
+    let second = api
+        .list(
+            "site",
+            ReviewMergeRequestQuery {
+                page: Some(2),
+                ..query
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.items[0].iid, "1");
+    assert_eq!(second.page_info.next_page, None);
+    assert_eq!(second.page_info.total_pages, Some(2));
+    assert_eq!(server.requests.lock().len(), 4);
+}
+
+#[tokio::test]
+async fn empty_status_selection_skips_search_and_allows_direct_pr_lookup() {
+    let server = Server::new(|_, request| {
+        assert!(request.starts_with("GET /repos/a/b/pulls/7 "));
+        (200, vec![], pull_fixture(&"a".repeat(40)))
+    });
+    let api = github_at(&server);
+    let query = ReviewMergeRequestQuery {
+        statuses: Some(vec![]),
+        ..Default::default()
+    };
+    let empty = api.list("site", query.clone()).await.unwrap();
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.page_info.total, Some(0));
+    assert!(server.requests.lock().is_empty());
+
+    let direct = api
+        .list(
+            "site",
+            ReviewMergeRequestQuery {
+                search: Some("https://github.com/a/b/pull/7".into()),
+                ..query
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(direct.items[0].iid, "7");
+    assert_eq!(server.requests.lock().len(), 1);
 }
 
 #[tokio::test]

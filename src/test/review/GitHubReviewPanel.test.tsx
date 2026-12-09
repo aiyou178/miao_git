@@ -39,7 +39,11 @@ it("reuses the review workspace without requesting GitLab-only metadata or showi
     screen.queryByRole("button", { name: "Attach" }),
   ).not.toBeInTheDocument();
   expect(list.mock.calls).toEqual([
-    ["github", expect.objectContaining({ scope: "all", perPage: 50 })],
+    ["github", expect.objectContaining({
+      scope: "all",
+      perPage: 50,
+      statuses: ["opened", "draft"],
+    })],
   ]);
   expect(time).not.toHaveBeenCalled();
   expect(trains).not.toHaveBeenCalled();
@@ -55,4 +59,21 @@ it("reuses the review workspace without requesting GitLab-only metadata or showi
     "github",
     expect.objectContaining({ scope: "all", perPage: 50 }),
   ]);
+});
+
+it("sends the selected GitHub statuses when refreshing the first page", async () => {
+  const client = new FakeReviewClient();
+  client.gitlabConnections = [structuredClone(githubConnection)];
+  client.gitlabMergeRequests = [structuredClone(githubRequest)];
+  const list = vi.spyOn(client, "listReviewMergeRequestPage");
+  render(<ReviewPanel />);
+  await screen.findByRole("heading", { name: "Update guide" });
+
+  await userEvent.click(screen.getByLabelText("Filter merge requests"));
+  await userEvent.click(screen.getByRole("checkbox", { name: "Draft" }));
+  await userEvent.click(screen.getByRole("checkbox", { name: "Merged" }));
+  await waitFor(() => expect(list).toHaveBeenLastCalledWith(
+    "github",
+    expect.objectContaining({ statuses: ["opened", "merged"], page: 1 }),
+  ));
 });

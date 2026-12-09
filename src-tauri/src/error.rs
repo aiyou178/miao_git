@@ -22,6 +22,13 @@ pub enum AppError {
     Security(String),
     #[error("MiaoGit operation failed: {0}")]
     Runtime(String),
+    #[error(
+        "MiaoGit operation failed: GitHub rate limit reached; retry in {retry_in_seconds} seconds"
+    )]
+    GitHubRateLimit {
+        retry_in_seconds: u64,
+        request_rejected: bool,
+    },
 }
 
 pub type AppResult<T> = Result<T, AppError>;

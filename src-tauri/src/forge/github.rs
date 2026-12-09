@@ -37,6 +37,20 @@ struct SearchOrder {
     ascending: bool,
 }
 
+enum SentComment {
+    Thread(ReviewThread),
+    InlineNote(String),
+}
+
+fn list_status(item: &ReviewRequest) -> ReviewMergeRequestListStatus {
+    match item.state.as_str() {
+        "merged" => ReviewMergeRequestListStatus::Merged,
+        "closed" => ReviewMergeRequestListStatus::Closed,
+        _ if item.draft => ReviewMergeRequestListStatus::Draft,
+        _ => ReviewMergeRequestListStatus::Opened,
+    }
+}
+
 impl SearchOrder {
     fn from_query(query: &ReviewMergeRequestQuery) -> Option<Self> {
         let field = match query.order_by.as_deref() {
@@ -140,6 +154,7 @@ impl GitHub {
                 .as_ref()
                 .and_then(|v| v["query"].as_str())
                 .is_some_and(|q| q.trim_start().starts_with("query"));
+        let is_graphql = url == self.graphql;
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -151,37 +166,49 @@ impl GitHub {
                 .ok_or_else(|| AppError::Runtime("Missing conditional request cache".into()));
         }
         let headers = response.headers().clone();
-        if status == StatusCode::TOO_MANY_REQUESTS
+        let limited_status = status == StatusCode::TOO_MANY_REQUESTS
             || (status == StatusCode::FORBIDDEN
                 && (headers.contains_key("retry-after")
                     || headers
                         .get("x-ratelimit-remaining")
-                        .is_some_and(|v| v == "0")))
-        {
-            return Err(self.record_rate_limit(id, &headers));
+                        .is_some_and(|v| v == "0")));
+        if limited_status && !is_graphql {
+            return Err(self.record_rate_limit(id, &headers, true));
         }
         if status == StatusCode::UNAUTHORIZED {
             return Err(AppError::InvalidInput(
                 "GitHub authorization expired or was revoked; sign in again".into(),
             ));
         }
-        let bytes = read_response(response, 8 * 1024 * 1024).await?;
-        let value = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes)
-                .map_err(|_| AppError::Runtime("Invalid GitHub API response".into()))?
+        let value = match read_api_json(response).await {
+            Ok(value) => value,
+            Err(_) if limited_status => return Err(self.record_rate_limit(id, &headers, false)),
+            Err(error) => return Err(error),
         };
+        let graphql_errors = is_graphql.then(|| value["errors"].as_array()).flatten();
+        if limited_status
+            || (status == StatusCode::FORBIDDEN && rate_limit_message(&value))
+            || graphql_errors.is_some_and(|errors| errors.iter().any(graphql_rate_limit))
+        {
+            // GraphQL can return errors after executing a mutation.
+            let rejected = !is_graphql
+                || (value["data"].is_null()
+                    && graphql_errors.is_none_or(|errors| {
+                        errors
+                            .iter()
+                            .all(|error| graphql_rate_limit(error) && error["path"].is_null())
+                    }));
+            let error = self.record_rate_limit(id, &headers, rejected);
+            if is_mutation && !rejected {
+                self.db.review_http_clear(id)?;
+            }
+            return Err(error);
+        }
         if !status.is_success() {
             let detail = value["message"]
                 .as_str()
                 .unwrap_or("Request rejected")
                 .replace(token.as_str(), "[redacted]");
-            if status == StatusCode::FORBIDDEN
-                && detail.to_ascii_lowercase().contains("secondary rate limit")
-            {
-                return Err(self.record_rate_limit(id, &headers));
-            }
             return Err(AppError::InvalidInput(format!(
                 "GitHub {status}: {}",
                 detail.chars().take(1000).collect::<String>()
@@ -206,11 +233,11 @@ impl GitHub {
             .get(id)
             .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
         {
-            return Err(rate_limit_error(wait));
+            return Err(rate_limit_error(wait, true));
         }
         Ok(())
     }
-    fn record_rate_limit(&self, id: &str, headers: &HeaderMap) -> AppError {
+    fn record_rate_limit(&self, id: &str, headers: &HeaderMap, request_rejected: bool) -> AppError {
         let retry_after = headers
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
@@ -228,7 +255,7 @@ impl GitHub {
             .checked_add(wait)
             .unwrap_or_else(|| now + Duration::from_secs(60));
         self.limits.lock().insert(id.into(), deadline);
-        rate_limit_error(deadline - now)
+        rate_limit_error(deadline - now, request_rejected)
     }
     async fn graphql(&self, id: &str, query: &str, variables: Value) -> AppResult<Value> {
         let value = self
@@ -388,7 +415,12 @@ impl GitHub {
             .remote_username
             .ok_or_else(|| AppError::InvalidInput("Sign in to GitHub".into()))?;
         let mut base = String::from("is:pr ");
-        base.push_str(match query.state.as_deref().unwrap_or("opened") {
+        let default_state = if query.statuses.is_some() {
+            "all"
+        } else {
+            "opened"
+        };
+        base.push_str(match query.state.as_deref().unwrap_or(default_state) {
             "opened" => "is:open ",
             "closed" => "is:closed is:unmerged ",
             "merged" => "is:merged ",
@@ -462,6 +494,9 @@ impl GitHub {
         let prefix = order.map(|order| (order, page_end.saturating_add(1)));
         let mut items = HashMap::new();
         let mut complete = true;
+        if query.statuses.as_ref().is_some_and(Vec::is_empty) {
+            searches.clear();
+        }
         for search in searches {
             let (matches, exhausted) = self.search_prefix(id, &search, &query, prefix).await?;
             complete &= exhausted;
@@ -576,6 +611,13 @@ impl GitHub {
                             return Ok((items, false));
                         }
                         let item = map_search_request(id, value)?;
+                        if filter
+                            .statuses
+                            .as_ref()
+                            .is_some_and(|statuses| !statuses.contains(&list_status(&item)))
+                        {
+                            continue;
+                        }
                         if seen.insert((item.project_id.clone(), item.iid.clone())) {
                             items.push(item);
                             if prefix.is_some_and(|(_, limit)| items.len() == limit) {
@@ -910,11 +952,29 @@ impl GitHub {
         input
             .body
             .push_str(&format!("\n\n<!-- miaogit-comment:{} -->", item.id));
-        let result = self.send_comment(&input, head).await;
         item.attempt_count = 1;
-        match &result {
-            Ok(thread) => {
-                item.state = "synced".into();
+        let sent = match self.send_comment(&input, head).await {
+            Ok(sent) => sent,
+            Err(error) => {
+                if matches!(
+                    error,
+                    AppError::GitHubRateLimit {
+                        request_rejected: true,
+                        ..
+                    }
+                ) {
+                    self.db.review_outbox_release(&item.id)?;
+                } else {
+                    item.state = "ambiguous".into();
+                    item.last_error_code = Some("submission_unknown".into());
+                    self.db.review_outbox_finish(&item)?;
+                }
+                return Err(error);
+            }
+        };
+        item.state = "synced".into();
+        match &sent {
+            SentComment::Thread(thread) => {
                 item.remote_discussion_id = Some(thread.id.clone());
                 item.remote_note_id = thread
                     .notes
@@ -922,19 +982,45 @@ impl GitHub {
                     .and_then(|n| n.first())
                     .map(|n| string_id(&n["id"]));
             }
-            Err(_) => {
-                item.state = "ambiguous".into();
-                item.last_error_code = Some("submission_unknown".into());
+            SentComment::InlineNote(note_id) => {
+                item.remote_note_id = Some(note_id.clone());
             }
         }
         self.db.review_outbox_finish(&item)?;
-        result
+        match sent {
+            SentComment::Thread(thread) => Ok(thread),
+            SentComment::InlineNote(note_id) => {
+                // Save the confirmed write before fetching its GraphQL thread.
+                let threads = self
+                    .threads(
+                        &item.connection_id,
+                        &item.project_id,
+                        &item.merge_request_iid,
+                    )
+                    .await
+                    .map_err(|error| {
+                        AppError::Runtime(format!(
+                            "Comment was posted; refresh discussions to locate it ({error})"
+                        ))
+                    })?;
+                threads
+                    .into_iter()
+                    .find(|t| {
+                        t.notes
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|v| v["id"].as_str() == Some(note_id.as_str()))
+                    })
+                    .ok_or_else(|| {
+                        AppError::Runtime(
+                            "Comment was posted; refresh discussions to locate it".into(),
+                        )
+                    })
+            }
+        }
     }
-    async fn send_comment(
-        &self,
-        input: &ReviewCommentInput,
-        head: &str,
-    ) -> AppResult<ReviewThread> {
+    async fn send_comment(&self, input: &ReviewCommentInput, head: &str) -> AppResult<SentComment> {
         let id = &input.connection_id;
         let repo = &input.project_id;
         let n = &input.merge_request_iid;
@@ -949,11 +1035,11 @@ impl GitHub {
                         Some(json!({"body":input.body})),
                     )
                     .await?;
-                return Ok(ReviewThread {
+                return Ok(SentComment::Thread(ReviewThread {
                     id: format!("issue:{}", string_id(&value["id"])),
                     individual_note: true,
                     notes: json!([normalize_issue_comment(&value)]),
-                });
+                }));
             }
             let review = if input.draft.unwrap_or(false) {
                 Some(self.pending_node(id, repo, n, head).await?)
@@ -965,11 +1051,11 @@ impl GitHub {
                 &json!({"id":thread}),
                 &value["addPullRequestReviewThreadReply"]["comment"],
             );
-            return Ok(ReviewThread {
+            return Ok(SentComment::Thread(ReviewThread {
                 id: thread.into(),
                 individual_note: false,
                 notes: json!([note]),
-            });
+            }));
         }
         if let Some(position) = input.position.as_ref() {
             let (path, line, side, start) = github_position(position)?;
@@ -977,7 +1063,7 @@ impl GitHub {
                 let review = self.pending_node(id, repo, n, head).await?;
                 let value=self.graphql(id,r#"mutation($review:ID!,$body:String!,$path:String!,$line:Int!,$side:DiffSide!,$start:Int,$startSide:DiffSide){addPullRequestReviewThread(input:{pullRequestReviewId:$review,body:$body,path:$path,line:$line,side:$side,startLine:$start,startSide:$startSide}){thread{id path line startLine diffSide startDiffSide isResolved isOutdated comments(first:100){nodes{id databaseId fullDatabaseId body createdAt updatedAt url state author{login avatarUrl url ... on User{databaseId}} commit{oid} originalCommit{oid}}}}}}"#,json!({"review":review,"body":input.body,"path":path,"line":line,"side":side,"start":start,"startSide":start.map(|_|side)})).await?;
                 let t = &value["addPullRequestReviewThread"]["thread"];
-                return Ok(ReviewThread {
+                return Ok(SentComment::Thread(ReviewThread {
                     id: string(t, "id"),
                     individual_note: false,
                     notes: Value::Array(
@@ -988,7 +1074,7 @@ impl GitHub {
                             .map(|c| normalize_review_comment(t, c))
                             .collect(),
                     ),
-                });
+                }));
             }
             let mut payload =
                 json!({"body":input.body,"commit_id":head,"path":path,"line":line,"side":side});
@@ -1004,19 +1090,10 @@ impl GitHub {
                     Some(payload),
                 )
                 .await?;
-            let threads = self.threads(id, repo, n).await?;
-            return threads
-                .into_iter()
-                .find(|t| {
-                    t.notes
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|v| v["id"] == json!(format!("review:{}", string_id(&value["id"]))))
-                })
-                .ok_or_else(|| {
-                    AppError::Runtime("Comment was posted; refresh discussions to locate it".into())
-                });
+            return Ok(SentComment::InlineNote(format!(
+                "review:{}",
+                string_id(&value["id"])
+            )));
         }
         if input.draft.unwrap_or(false) {
             return Err(AppError::InvalidInput(
@@ -1031,11 +1108,11 @@ impl GitHub {
                 Some(json!({"body":input.body})),
             )
             .await?;
-        Ok(ReviewThread {
+        Ok(SentComment::Thread(ReviewThread {
             id: format!("issue:{}", string_id(&value["id"])),
             individual_note: true,
             notes: json!([normalize_issue_comment(&value)]),
-        })
+        }))
     }
     pub async fn submit(&self, input: SubmitReview) -> AppResult<()> {
         let request = self
@@ -1902,11 +1979,33 @@ impl GitHub {
         Err(AppError::Runtime("GitHub pagination limit exceeded".into()))
     }
 }
-fn rate_limit_error(wait: Duration) -> AppError {
-    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
-    AppError::Runtime(format!(
-        "GitHub rate limit reached; retry in {seconds} seconds"
-    ))
+async fn read_api_json(response: reqwest::Response) -> AppResult<Value> {
+    let bytes = read_response(response, 8 * 1024 * 1024).await?;
+    if bytes.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| AppError::Runtime("Invalid GitHub API response".into()))
+}
+
+fn rate_limit_message(error: &Value) -> bool {
+    error["message"].as_str().is_some_and(|message| {
+        let message = message.to_ascii_lowercase();
+        message.contains("secondary rate limit") || message.contains("api rate limit exceeded")
+    })
+}
+
+fn graphql_rate_limit(error: &Value) -> bool {
+    error["type"] == "RATE_LIMITED" || rate_limit_message(error)
+}
+
+fn rate_limit_error(wait: Duration, request_rejected: bool) -> AppError {
+    AppError::GitHubRateLimit {
+        retry_in_seconds: wait
+            .as_secs()
+            .saturating_add(u64::from(wait.subsec_nanos() > 0)),
+        request_rejected,
+    }
 }
 
 fn search_items(response: &Value) -> AppResult<&[Value]> {
