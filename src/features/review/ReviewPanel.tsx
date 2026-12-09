@@ -105,6 +105,7 @@ import type {
   ReviewMergeRequestOperation,
   ReviewMergeRequestOrder,
   ReviewMergeRequestQuery,
+  ReviewMergeRequestListStatus,
   ReviewMergeRequestScope,
   ReviewMergeRequestUpdateInput,
   ReviewMilestone,
@@ -151,7 +152,7 @@ import {
 
 type DetailTab =
   "overview" | "commits" | "pipelines" | "changes" | "discussions";
-type MergeRequestListState = "opened" | "draft" | "merged" | "closed";
+type MergeRequestListState = ReviewMergeRequestListStatus;
 const DEFAULT_DIFF_CONTEXT_LINES = 3;
 const DIFF_CONTEXT_STEP = 20;
 const MAX_DIFF_CONTEXT_LINES = 10_000;
@@ -163,6 +164,7 @@ const MERGE_REQUEST_STATE_FILTER_KEY =
   "miaogit.gitlab.visible-merge-request-states";
 const MERGE_REQUEST_SCOPE_FILTER_KEY =
   "miaogit.gitlab.visible-merge-request-scopes";
+const GITHUB_REVIEW_SCOPE_FILTER_KEY = "miaogit.github.visible-review-scopes";
 const GITLAB_WORKSPACE_LOCATION_KEY = "miaogit.gitlab.workspace-location.v1";
 
 interface ReviewWorkspaceLocation {
@@ -312,8 +314,11 @@ export function ReviewPanel({
   const [listFreshness, setListFreshness] = useState<
     "live" | "cached" | "offline"
   >("cached");
-  const [visibleScopes, setVisibleScopes] = useState<ReviewMergeRequestScope[]>(
+  const [gitlabScopes, setGitlabScopes] = useState<ReviewMergeRequestScope[]>(
     readVisibleMergeRequestScopes,
+  );
+  const [githubScopes, setGithubScopes] = useState(() =>
+    readVisibleMergeRequestScopes(GITHUB_REVIEW_SCOPE_FILTER_KEY, ["all"]),
   );
   const [orderBy, setOrderBy] = useState<ReviewMergeRequestOrder>("updated_at");
   const [sortDirection, setSortDirection] = useState<"asc" | "desc">("desc");
@@ -453,19 +458,8 @@ export function ReviewPanel({
     () => connections.find((item) => item.id === connectionId) ?? null,
     [connectionId, connections],
   );
-  useEffect(() => {
-    if (!activeConnection) return;
-    const github = activeConnection.forge === "github";
-    const next = readVisibleMergeRequestScopes(
-      github
-        ? "miaogit.github.visible-review-scopes"
-        : MERGE_REQUEST_SCOPE_FILTER_KEY,
-      github ? ["all"] : DEFAULT_VISIBLE_MERGE_REQUEST_SCOPES,
-    );
-    setVisibleScopes((current) =>
-      current.join(",") === next.join(",") ? current : next,
-    );
-  }, [activeConnection?.id, activeConnection?.forge]);
+  const isGitHub = activeConnection?.forge === "github";
+  const visibleScopes = isGitHub ? githubScopes : gitlabScopes;
   const preferredConnectionRef = useRef(preferredConnection);
   preferredConnectionRef.current = preferredConnection;
 
@@ -594,8 +588,9 @@ export function ReviewPanel({
         });
         const result = await listMergeRequestsForScopes(
           id,
-          query,
+          isGitHub ? { ...query, statuses: visibleStates } : query,
           visibleScopes,
+          isGitHub,
         );
         if (!applies()) return;
         let items = result.items;
@@ -670,6 +665,7 @@ export function ReviewPanel({
       orderBy,
       pageInfo.perPage,
       connections,
+      isGitHub,
       onWebLoginRequired,
       searchQuery,
       sortDirection,
@@ -718,7 +714,10 @@ export function ReviewPanel({
 
   const refreshStatusCounts = useCallback(
     async (id: string) => {
-      if (!id) {
+      const connection = connections.find((item) => item.id === id);
+      // GitHub's combined search needs to enumerate its matches for an exact
+      // count. Avoid doing that separately for each status in the filter.
+      if (!connection || connection.forge === "github") {
         setStatusCounts({});
         return;
       }
@@ -728,12 +727,14 @@ export function ReviewPanel({
         ["merged", { state: "merged", page: 1, perPage: 1 }],
         ["closed", { state: "closed", page: 1, perPage: 1 }],
       ];
-      const username = connections.find(
-        (connection) => connection.id === id,
-      )?.remoteUsername;
       const results = await Promise.allSettled(
         queries.map(([, query]) =>
-          countMergeRequestsForScopes(id, query, visibleScopes, username),
+          countMergeRequestsForScopes(
+            id,
+            query,
+            visibleScopes,
+            connection.remoteUsername,
+          ),
         ),
       );
       setStatusCounts((current) => {
@@ -765,6 +766,7 @@ export function ReviewPanel({
 
   useEffect(() => {
     if (webLayout && !webLayout.listVisible) return;
+    if (connectionId && !activeConnection) return;
     const timeout = window.setTimeout(
       () => {
         void loadMergeRequests(connectionId);
@@ -773,6 +775,7 @@ export function ReviewPanel({
     );
     return () => window.clearTimeout(timeout);
   }, [
+    activeConnection?.id,
     connectionId,
     loadMergeRequests,
     orderBy,
@@ -816,13 +819,15 @@ export function ReviewPanel({
   }, [connectionId]);
 
   const filteredMergeRequests = useMemo(() => {
-    const filtered = filterMergeRequests(
-      mergeRequests,
-      searchQuery,
-      visibleStates,
-      visibleScopes,
-      connections.find((item) => item.id === connectionId)?.remoteUsername,
-    );
+    const filtered = isGitHub && listFreshness === "live"
+      ? mergeRequests
+      : filterMergeRequests(
+          mergeRequests,
+          searchQuery,
+          visibleStates,
+          visibleScopes,
+          connections.find((item) => item.id === connectionId)?.remoteUsername,
+        );
     const direct = directKey
       ? directMergeRequest?.connectionId === connectionId &&
         mrKey(directMergeRequest) === directKey
@@ -837,6 +842,8 @@ export function ReviewPanel({
     connections,
     directKey,
     directMergeRequest,
+    isGitHub,
+    listFreshness,
     mergeRequests,
     searchQuery,
     visibleScopes,
@@ -1897,13 +1904,14 @@ export function ReviewPanel({
             compact={Boolean(webLayout)}
             scopes={visibleScopes}
             states={visibleStates}
-            counts={statusCounts}
+            counts={isGitHub ? {} : statusCounts}
             onScopesChange={(next) => {
-              setVisibleScopes(next);
+              if (isGitHub) setGithubScopes(next);
+              else setGitlabScopes(next);
               writeVisibleMergeRequestScopes(
                 next,
-                activeConnection?.forge === "github"
-                  ? "miaogit.github.visible-review-scopes"
+                isGitHub
+                  ? GITHUB_REVIEW_SCOPE_FILTER_KEY
                   : MERGE_REQUEST_SCOPE_FILTER_KEY,
               );
             }}
@@ -2086,7 +2094,9 @@ export function ReviewPanel({
                   ? "Offline cache"
                   : "Cached"}
               <span className="ml-auto">
-                {pageInfo.total ?? mergeRequests.length} results
+                {isGitHub && pageInfo.total == null
+                  ? `${mergeRequests.length} on this page`
+                  : `${pageInfo.total ?? mergeRequests.length} results`}
               </span>
             </div>
             {selectionMode && (
@@ -10252,6 +10262,7 @@ async function listMergeRequestsForScopes(
   connectionId: string,
   query: ReviewMergeRequestQuery,
   scopes: ReviewMergeRequestScope[],
+  isGitHub: boolean,
 ) {
   if (!scopes.length) {
     return {
@@ -10269,6 +10280,12 @@ async function listMergeRequestsForScopes(
     };
   }
   const normalizedScopes = scopes.includes("all") ? ["all" as const] : scopes;
+  if (isGitHub && normalizedScopes.length > 1) {
+    return reviewClient.listReviewMergeRequestPage(connectionId, {
+      ...query,
+      scopes: normalizedScopes,
+    });
+  }
   const pages = await Promise.all(
     normalizedScopes.map((scope) =>
       reviewClient.listReviewMergeRequestPage(connectionId, {

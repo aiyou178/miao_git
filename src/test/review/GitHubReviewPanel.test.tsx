@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { FakeReviewClient } from "../support/fakeReviewClient";
@@ -38,10 +38,13 @@ it("reuses the review workspace without requesting GitLab-only metadata or showi
   expect(
     screen.queryByRole("button", { name: "Attach" }),
   ).not.toBeInTheDocument();
-  expect(list).toHaveBeenCalledWith(
-    "github",
-    expect.objectContaining({ scope: "all" }),
-  );
+  expect(list.mock.calls).toEqual([
+    ["github", expect.objectContaining({
+      scope: "all",
+      perPage: 50,
+      statuses: ["opened", "draft"],
+    })],
+  ]);
   expect(time).not.toHaveBeenCalled();
   expect(trains).not.toHaveBeenCalled();
   expect(todo).not.toHaveBeenCalled();
@@ -50,4 +53,27 @@ it("reuses the review workspace without requesting GitLab-only metadata or showi
   expect(
     screen.queryByRole("button", { name: "Run pipeline" }),
   ).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+  expect(list.mock.calls[1]).toEqual([
+    "github",
+    expect.objectContaining({ scope: "all", perPage: 50 }),
+  ]);
+});
+
+it("sends the selected GitHub statuses when refreshing the first page", async () => {
+  const client = new FakeReviewClient();
+  client.gitlabConnections = [structuredClone(githubConnection)];
+  client.gitlabMergeRequests = [structuredClone(githubRequest)];
+  const list = vi.spyOn(client, "listReviewMergeRequestPage");
+  render(<ReviewPanel />);
+  await screen.findByRole("heading", { name: "Update guide" });
+
+  await userEvent.click(screen.getByLabelText("Filter merge requests"));
+  await userEvent.click(screen.getByRole("checkbox", { name: "Draft" }));
+  await userEvent.click(screen.getByRole("checkbox", { name: "Merged" }));
+  await waitFor(() => expect(list).toHaveBeenLastCalledWith(
+    "github",
+    expect.objectContaining({ statuses: ["opened", "merged"], page: 1 }),
+  ));
 });

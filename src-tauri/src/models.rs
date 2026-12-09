@@ -130,8 +130,10 @@ pub struct ReviewCommitDiff {
 #[serde(rename_all = "camelCase")]
 pub struct ReviewMergeRequestQuery {
     pub state: Option<String>,
+    pub statuses: Option<Vec<ReviewMergeRequestListStatus>>,
     pub draft: Option<bool>,
     pub scope: Option<String>,
+    pub scopes: Option<Vec<String>>,
     pub search: Option<String>,
     pub search_in: Option<Vec<String>>,
     pub author_username: Option<String>,
@@ -148,6 +150,15 @@ pub struct ReviewMergeRequestQuery {
     pub sort: Option<String>,
     pub page: Option<u32>,
     pub per_page: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewMergeRequestListStatus {
+    Opened,
+    Draft,
+    Merged,
+    Closed,
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
