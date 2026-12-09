@@ -132,6 +132,7 @@ pub struct ReviewMergeRequestQuery {
     pub state: Option<String>,
     pub draft: Option<bool>,
     pub scope: Option<String>,
+    pub scopes: Option<Vec<String>>,
     pub search: Option<String>,
     pub search_in: Option<Vec<String>>,
     pub author_username: Option<String>,

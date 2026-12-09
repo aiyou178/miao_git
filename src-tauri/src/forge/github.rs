@@ -7,11 +7,11 @@ use crate::{
 };
 use futures_util::StreamExt;
 use parking_lot::Mutex;
-use reqwest::{Client, Method, StatusCode};
+use reqwest::{header::HeaderMap, Client, Method, StatusCode};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet},
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -27,8 +27,51 @@ pub struct GitHub {
     api: Url,
     graphql: Url,
     limits: Arc<Mutex<HashMap<String, Instant>>>,
-    workers: Arc<tokio::sync::Semaphore>,
+    api_requests: Arc<tokio::sync::Semaphore>,
+    lfs_requests: Arc<tokio::sync::Semaphore>,
 }
+
+#[derive(Clone, Copy)]
+struct SearchOrder {
+    field: &'static str,
+    ascending: bool,
+}
+
+impl SearchOrder {
+    fn from_query(query: &ReviewMergeRequestQuery) -> Option<Self> {
+        let field = match query.order_by.as_deref() {
+            Some("title") => return None,
+            Some("created_at") => "created",
+            _ => "updated",
+        };
+        Some(Self {
+            field,
+            ascending: query.sort.as_deref() == Some("asc"),
+        })
+    }
+
+    fn search_key<'a>(self, item: &'a Value) -> &'a str {
+        match self.field {
+            "created" => item["created_at"].as_str(),
+            _ => item["updated_at"].as_str(),
+        }
+        .unwrap_or_default()
+    }
+
+    fn compare(self, a: &ReviewRequest, b: &ReviewRequest) -> std::cmp::Ordering {
+        let order = if self.field == "created" {
+            a.created_at.cmp(&b.created_at)
+        } else {
+            a.updated_at.cmp(&b.updated_at)
+        };
+        if self.ascending {
+            order
+        } else {
+            order.reverse()
+        }
+    }
+}
+
 impl GitHub {
     pub fn new(db: Database, oauth: Arc<OAuthManager>) -> AppResult<Self> {
         Ok(Self {
@@ -43,7 +86,8 @@ impl GitHub {
             api: Url::parse("https://api.github.com/")?,
             graphql: Url::parse("https://api.github.com/graphql")?,
             limits: Default::default(),
-            workers: Arc::new(tokio::sync::Semaphore::new(6)),
+            api_requests: Arc::new(tokio::sync::Semaphore::new(1)),
+            lfs_requests: Arc::new(tokio::sync::Semaphore::new(6)),
         })
     }
     pub async fn request(
@@ -69,21 +113,13 @@ impl GitHub {
         url: Url,
         body: Option<Value>,
     ) -> AppResult<Value> {
-        if self
-            .limits
-            .lock()
-            .get(id)
-            .is_some_and(|time| *time > Instant::now())
-        {
-            return Err(AppError::Runtime(
-                "GitHub rate limit reached; retry after the server's waiting period".into(),
-            ));
-        }
+        self.check_rate_limit(id)?;
         let _permit = self
-            .workers
+            .api_requests
             .acquire()
             .await
             .map_err(|_| AppError::Runtime("Request queue unavailable".into()))?;
+        self.check_rate_limit(id)?;
         let token = self.oauth.token(id).await?;
         let cache = if method == Method::GET {
             self.db.review_http_get(id, url.as_str())?
@@ -122,25 +158,7 @@ impl GitHub {
                         .get("x-ratelimit-remaining")
                         .is_some_and(|v| v == "0")))
         {
-            let wait = headers
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .or_else(|| {
-                    headers
-                        .get("x-ratelimit-reset")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.parse::<i64>().ok())
-                        .map(|v| (v - chrono::Utc::now().timestamp()).max(1) as u64)
-                })
-                .unwrap_or(60)
-                .clamp(1, 3600);
-            self.limits
-                .lock()
-                .insert(id.into(), Instant::now() + Duration::from_secs(wait));
-            return Err(AppError::Runtime(format!(
-                "GitHub rate limit reached; retry in {wait} seconds"
-            )));
+            return Err(self.record_rate_limit(id, &headers));
         }
         if status == StatusCode::UNAUTHORIZED {
             return Err(AppError::InvalidInput(
@@ -159,6 +177,11 @@ impl GitHub {
                 .as_str()
                 .unwrap_or("Request rejected")
                 .replace(token.as_str(), "[redacted]");
+            if status == StatusCode::FORBIDDEN
+                && detail.to_ascii_lowercase().contains("secondary rate limit")
+            {
+                return Err(self.record_rate_limit(id, &headers));
+            }
             return Err(AppError::InvalidInput(format!(
                 "GitHub {status}: {}",
                 detail.chars().take(1000).collect::<String>()
@@ -175,6 +198,37 @@ impl GitHub {
             self.db.review_http_clear(id)?;
         }
         Ok(value)
+    }
+    fn check_rate_limit(&self, id: &str) -> AppResult<()> {
+        if let Some(wait) = self
+            .limits
+            .lock()
+            .get(id)
+            .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
+        {
+            return Err(rate_limit_error(wait));
+        }
+        Ok(())
+    }
+    fn record_rate_limit(&self, id: &str, headers: &HeaderMap) -> AppError {
+        let retry_after = headers
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        let reset_after = headers
+            .get("x-ratelimit-remaining")
+            .filter(|value| *value == "0")
+            .and_then(|_| headers.get("x-ratelimit-reset"))
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<i64>().ok())
+            .map(|reset| reset.saturating_sub(chrono::Utc::now().timestamp()).max(1) as u64);
+        let now = Instant::now();
+        let wait = Duration::from_secs(retry_after.or(reset_after).unwrap_or(60).max(1));
+        let deadline = now
+            .checked_add(wait)
+            .unwrap_or_else(|| now + Duration::from_secs(60));
+        self.limits.lock().insert(id.into(), deadline);
+        rate_limit_error(deadline - now)
     }
     async fn graphql(&self, id: &str, query: &str, variables: Value) -> AppResult<Value> {
         let value = self
@@ -205,7 +259,7 @@ impl GitHub {
         use crate::review::image::read_body;
         validate_repo(repo)?;
         let _permit = self
-            .workers
+            .lfs_requests
             .acquire()
             .await
             .map_err(|_| AppError::Runtime("Image request queue unavailable".into()))?;
@@ -343,12 +397,6 @@ impl GitHub {
         if let Some(draft) = query.draft {
             base.push_str(if draft { "draft:true " } else { "draft:false " });
         }
-        match query.scope.as_deref().unwrap_or("all") {
-            "created_by_me" => base.push_str(&format!("author:{username} ")),
-            "assigned_to_me" => base.push_str(&format!("assignee:{username} ")),
-            "reviews_for_me" => base.push_str(&format!("review-requested:{username} ")),
-            _ => {}
-        }
         if let Some(search) = query.search.as_deref().filter(|s| !s.trim().is_empty()) {
             if search.starts_with("https://github.com/") {
                 let (repo, n) = parse_review_url(search)?;
@@ -383,54 +431,54 @@ impl GitHub {
         for label in query.labels.as_deref().unwrap_or_default() {
             base.push_str(&format!("label:{} ", search_literal(label)));
         }
+        let default_scope = "all".to_owned();
+        let scopes = query.scopes.as_deref().unwrap_or_else(|| {
+            std::slice::from_ref(query.scope.as_ref().unwrap_or(&default_scope))
+        });
+        let all = scopes.contains(&default_scope);
         let mut searches = Vec::new();
-        if query.scope.as_deref().unwrap_or("all") == "all" {
-            for qualifier in [
-                format!("author:{username}"),
-                format!("assignee:{username}"),
-                format!("review-requested:{username}"),
-            ] {
-                searches.push(format!("{base}{qualifier}"));
+        for (scope, qualifier) in [
+            ("created_by_me", "author"),
+            ("assigned_to_me", "assignee"),
+            ("reviews_for_me", "review-requested"),
+        ] {
+            if all || scopes.iter().any(|selected| selected == scope) {
+                searches.push(format!("{base}{qualifier}:{username}"));
             }
+        }
+        if all {
             for (repo, _) in self.db.review_favorites(id)? {
                 validate_repo(&repo)?;
                 searches.push(format!("{base}repo:{repo}"));
             }
-        } else {
+        } else if searches.is_empty() && query.scopes.is_none() {
             searches.push(base);
         }
+        let per = query.per_page.unwrap_or(50).clamp(1, 100);
+        let page = query.page.unwrap_or(1).max(1);
+        let offset = (page as usize - 1).saturating_mul(per as usize);
+        let page_end = offset.saturating_add(per as usize);
+        let order = SearchOrder::from_query(&query);
+        let prefix = order.map(|order| (order, page_end.saturating_add(1)));
         let mut items = HashMap::new();
+        let mut complete = true;
         for search in searches {
-            for value in self.search_all(id, &search, &query).await? {
-                let repo = value["repository_url"]
-                    .as_str()
-                    .and_then(|v| v.split("/repos/").nth(1))
-                    .ok_or_else(|| {
-                        AppError::Runtime("GitHub search did not identify the repository".into())
-                    })?;
-                let item = map_request(id, repo, &value)?;
+            let (matches, exhausted) = self.search_prefix(id, &search, &query, prefix).await?;
+            complete &= exhausted;
+            for item in matches {
                 items.insert((item.project_id.clone(), item.iid.clone()), item);
             }
         }
         let mut items: Vec<_> = items.into_values().collect();
         items.sort_by(|a, b| {
-            if query.order_by.as_deref() == Some("title") {
-                a.title.cmp(&b.title)
-            } else if query.order_by.as_deref() == Some("created_at") {
-                b.created_at.cmp(&a.created_at)
-            } else {
-                b.updated_at.cmp(&a.updated_at)
-            }
+            order
+                .map_or_else(|| a.title.cmp(&b.title), |order| order.compare(a, b))
+                .then_with(|| (&a.project_id, &a.iid).cmp(&(&b.project_id, &b.iid)))
         });
-        if query.sort.as_deref() == Some("asc") && query.order_by.as_deref() != Some("title") {
-            items.reverse();
-        }
         let total = items.len();
-        let per = query.per_page.unwrap_or(50).clamp(1, 100);
-        let page = query.page.unwrap_or(1).max(1);
         let selected = items
             .into_iter()
-            .skip(((page - 1) * per) as usize)
+            .skip(offset)
             .take(per as usize)
             .collect::<Vec<_>>();
         for item in &selected {
@@ -441,21 +489,22 @@ impl GitHub {
             page_info: ReviewPageInfo {
                 page,
                 per_page: per,
-                total: Some(total as u64),
-                total_pages: Some((total as u64).div_ceil(per as u64) as u32),
-                next_page: ((page as usize * per as usize) < total).then_some(page + 1),
+                total: complete.then_some(total as u64),
+                total_pages: complete.then_some((total as u64).div_ceil(per as u64) as u32),
+                next_page: (page_end < total).then(|| page.saturating_add(1)),
                 previous_page: (page > 1).then_some(page - 1),
             },
             freshness: "live".into(),
             synced_at: now(),
         })
     }
-    async fn search_all(
+    async fn search_prefix(
         &self,
         id: &str,
         query: &str,
         filter: &ReviewMergeRequestQuery,
-    ) -> AppResult<Vec<Value>> {
+        prefix: Option<(SearchOrder, usize)>,
+    ) -> AppResult<(Vec<ReviewRequest>, bool)> {
         let begin = filter
             .updated_after
             .as_deref()
@@ -466,51 +515,98 @@ impl GitHub {
             .as_deref()
             .and_then(parse_time)
             .unwrap_or_else(|| chrono::Utc::now().timestamp() / 60 * 60 + 59);
-        let mut windows = VecDeque::from([(begin, end)]);
+        let order = prefix.map(|(order, _)| order).unwrap_or(SearchOrder {
+            field: "updated",
+            ascending: false,
+        });
+        let updated = format!("{query} updated:{}..{}", timestamp(begin), timestamp(end));
+        let (mut windows, query) = if order.field == "created" {
+            // Created timestamps cannot follow their corresponding updates.
+            (vec![(0, end)], updated.as_str())
+        } else {
+            (vec![(begin, end)], query)
+        };
         let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cutoff = None;
         let mut visited = 0;
-        while let Some((begin, end)) = windows.pop_front() {
+        while let Some((begin, end)) = windows.pop() {
+            if cutoff.is_some() {
+                // The next window cannot contain ties at the cutoff timestamp.
+                return Ok((items, false));
+            }
             visited += 1;
             if visited > 128 {
                 return Err(AppError::Runtime("Narrow the PR search date range".into()));
             }
-            let range = format!("{query} updated:{}..{}", timestamp(begin), timestamp(end));
+            let range = format!(
+                "{query} {}:{}..{}",
+                order.field,
+                timestamp(begin),
+                timestamp(end)
+            );
             let path = {
                 let mut params = url::form_urlencoded::Serializer::new(String::new());
                 params
                     .append_pair("q", &range)
                     .append_pair("per_page", "100")
-                    .append_pair("sort", "updated")
-                    .append_pair("order", "desc");
+                    .append_pair("sort", order.field)
+                    .append_pair("order", if order.ascending { "asc" } else { "desc" });
                 format!("search/issues?{}", params.finish())
             };
             let first = self.request(id, Method::GET, &path, None).await?;
-            if first["incomplete_results"].as_bool() == Some(true) {
-                return Err(AppError::Runtime(
-                    "GitHub search is incomplete; narrow the search and retry".into(),
-                ));
-            }
             let count = first["total_count"].as_u64().unwrap_or_default();
+            let window_start = items.len();
+            let first_page_len = search_items(&first)?.len();
+            let can_read_prefix = prefix.is_some_and(|(_, limit)| {
+                limit.saturating_sub(window_start) < 1000 && first_page_len == 100
+            });
+            // Try the first 1,000 matches before splitting a capped range.
+            if count <= 1000 || can_read_prefix {
+                let mut response = first;
+                for page in 1..=count.min(1000).div_ceil(100).max(1) {
+                    if page > 1 {
+                        response = self
+                            .request(id, Method::GET, &format!("{path}&page={page}"), None)
+                            .await?;
+                    }
+                    for value in search_items(&response)? {
+                        let sort_key = order.search_key(value);
+                        if cutoff.as_deref().is_some_and(|key| key != sort_key) {
+                            return Ok((items, false));
+                        }
+                        let item = map_search_request(id, value)?;
+                        if seen.insert((item.project_id.clone(), item.iid.clone())) {
+                            items.push(item);
+                            if prefix.is_some_and(|(_, limit)| items.len() == limit) {
+                                cutoff = Some(sort_key.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
             if count > 1000 {
                 if end - begin < 2 {
                     return Err(AppError::Runtime(
                         "Too many results in one search interval; select a repository".into(),
                     ));
                 }
+                // The cap fell within the prefix or its ties. Re-read this
+                // window as smaller ranges before treating it as complete.
+                for item in items.drain(window_start..) {
+                    seen.remove(&(item.project_id, item.iid));
+                }
+                cutoff = None;
                 let mid = begin + (end - begin) / 2;
-                windows.push_back((mid + 1, end));
-                windows.push_back((begin, mid));
-                continue;
-            }
-            items.extend(first["items"].as_array().cloned().unwrap_or_default());
-            for page in 2..=count.div_ceil(100) {
-                let value = self
-                    .request(id, Method::GET, &format!("{path}&page={page}"), None)
-                    .await?;
-                items.extend(value["items"].as_array().cloned().unwrap_or_default());
+                let (older, newer) = ((begin, mid), (mid + 1, end));
+                if order.ascending {
+                    windows.extend([newer, older]);
+                } else {
+                    windows.extend([older, newer]);
+                }
             }
         }
-        Ok(items)
+        Ok((items, true))
     }
     pub async fn diff_spec(
         &self,
@@ -1806,6 +1902,33 @@ impl GitHub {
         Err(AppError::Runtime("GitHub pagination limit exceeded".into()))
     }
 }
+fn rate_limit_error(wait: Duration) -> AppError {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    AppError::Runtime(format!(
+        "GitHub rate limit reached; retry in {seconds} seconds"
+    ))
+}
+
+fn search_items(response: &Value) -> AppResult<&[Value]> {
+    if response["incomplete_results"].as_bool() == Some(true) {
+        return Err(AppError::Runtime(
+            "GitHub search is incomplete; narrow the search and retry".into(),
+        ));
+    }
+    response["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| AppError::Runtime("Invalid GitHub search results".into()))
+}
+
+fn map_search_request(id: &str, value: &Value) -> AppResult<ReviewRequest> {
+    let repo = value["repository_url"]
+        .as_str()
+        .and_then(|url| url.split("/repos/").nth(1))
+        .ok_or_else(|| AppError::Runtime("GitHub search did not identify the repository".into()))?;
+    map_request(id, repo, value)
+}
+
 pub fn parse_review_url(value: &str) -> AppResult<(String, String)> {
     let url = Url::parse(value)?;
     if url.scheme() != "https"

@@ -122,6 +122,36 @@ async fn rate_limited_requests_wait_without_repeating_writes() {
     assert!(api.user("site").await.is_err());
     assert_eq!(server.requests.lock().len(), 1);
 }
+#[tokio::test]
+async fn secondary_limit_without_retry_after_stops_queued_requests() {
+    let server = Server::new(|_, _| {
+        (
+            403,
+            vec![
+                ("X-RateLimit-Remaining".into(), "15".into()),
+                (
+                    "X-RateLimit-Reset".into(),
+                    (chrono::Utc::now().timestamp() + 3600).to_string(),
+                ),
+            ],
+            json!({"message":"You have exceeded a secondary rate limit."}),
+        )
+    });
+    let db = Database::in_memory().unwrap();
+    let (_, oauth) = auth(&db, "site");
+    let mut api = GitHub::new(db, oauth).unwrap();
+    api.api = Url::parse(&format!("{}/", server.url)).unwrap();
+    let (initial, queued) = tokio::join!(api.user("site"), api.user("site"));
+    assert!(initial
+        .unwrap_err()
+        .to_string()
+        .contains("retry in 60 seconds"));
+    assert!(queued
+        .unwrap_err()
+        .to_string()
+        .contains("GitHub rate limit reached"));
+    assert_eq!(server.requests.lock().len(), 1);
+}
 #[test]
 fn current_and_outdated_threads_keep_distinct_coordinates() {
     let comment = json!({"id":"opaque-node","fullDatabaseId":"999999999999","body":"text","author":{"login":"author"},"commit":{"oid":"head"},"originalCommit":{"oid":"old"}});
@@ -246,6 +276,151 @@ async fn related_search_aggregates_favorites_splits_capped_windows_and_deduplica
     assert_eq!(page.items[0].project_id, "a/b");
     assert_eq!(server.requests.lock().len(), 12);
 }
+#[tokio::test]
+async fn newest_search_reads_only_needed_pages_even_when_github_caps_the_range() {
+    let server = Server::new(|_, request| {
+        let path = request.split_whitespace().nth(1).unwrap();
+        let url = Url::parse(&format!("http://fixture{path}")).unwrap();
+        let params: HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(params["sort"], "created");
+        assert_eq!(params["order"], "desc");
+        assert!(params["q"].contains("updated:2026-01-01T00:00:00Z.."));
+        assert!(params["q"].contains("created:1970-01-01T00:00:00Z.."));
+        let start = match params.get("page").map(|value| value.as_ref()) {
+            None => 101,
+            Some("2") => 1,
+            _ => panic!("Unexpected search page"),
+        };
+        let items: Vec<_> = (start..start + 100)
+            .rev()
+            .map(|number| {
+                json!({
+                    "id": number, "number": number, "title": "Review", "state": "open",
+                    "repository_url": "https://api.github.com/repos/a/b",
+                    "created_at": timestamp(1767225600 + number),
+                    "updated_at": "2026-01-02T00:00:00Z",
+                })
+            })
+            .collect();
+        (200, vec![], json!({"total_count": 1200, "items": items}))
+    });
+    let db = Database::in_memory().unwrap();
+    db.forge_connection_save(&connection("site", ForgeKind::Github, "https://github.com"))
+        .unwrap();
+    let (_, oauth) = auth(&db, "site");
+    let mut api = GitHub::new(db, oauth).unwrap();
+    api.api = Url::parse(&format!("{}/", server.url)).unwrap();
+    let query = ReviewMergeRequestQuery {
+        scope: Some("created_by_me".into()),
+        order_by: Some("created_at".into()),
+        updated_after: Some("2026-01-01T00:00:00Z".into()),
+        ..Default::default()
+    };
+    let page = api.list("site", query.clone()).await.unwrap();
+    assert_eq!(page.items.len(), 50);
+    assert_eq!(page.items[0].iid, "200");
+    assert_eq!(page.items[49].iid, "151");
+    assert_eq!(page.page_info.next_page, Some(2));
+    assert_eq!(page.page_info.total, None);
+    assert_eq!(server.requests.lock().len(), 1);
+
+    let page = api
+        .list(
+            "site",
+            ReviewMergeRequestQuery {
+                page: Some(2),
+                ..query
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.items[0].iid, "150");
+    assert_eq!(page.items[49].iid, "101");
+    assert_eq!(page.page_info.next_page, Some(3));
+    assert_eq!(server.requests.lock().len(), 3);
+}
+
+#[tokio::test]
+async fn selected_scopes_merge_before_paginating_and_keep_timestamp_ties() {
+    let server = Server::new(|_, request| {
+        let path = request.split_whitespace().nth(1).unwrap();
+        let url = Url::parse(&format!("http://fixture{path}")).unwrap();
+        let params: HashMap<_, _> = url.query_pairs().collect();
+        let authored = params["q"].contains("author:fixture");
+        assert!(authored || params["q"].contains("assignee:fixture"));
+        let page = params.get("page").map_or(1, |value| value.parse().unwrap());
+        let numbers = match (authored, page) {
+            (true, 1) => (100..200).rev().collect::<Vec<_>>(),
+            (true, 2) => (1..100).rev().collect(),
+            (false, 1) => (150..250).rev().collect(),
+            (false, 2) => (50..150).rev().collect(),
+            _ => panic!("Unexpected search page"),
+        };
+        let items: Vec<_> = numbers
+            .into_iter()
+            .map(|number| {
+                let updated = if (98..=100).contains(&number) {
+                    100
+                } else {
+                    number
+                };
+                json!({
+                    "id": number, "number": number, "title": "Review", "state": "open",
+                    "repository_url": "https://api.github.com/repos/a/b",
+                    "updated_at": timestamp(1767225600 + updated),
+                })
+            })
+            .collect();
+        let count = if authored { 199 } else { 200 };
+        (200, vec![], json!({"total_count": count, "items": items}))
+    });
+    let db = Database::in_memory().unwrap();
+    db.forge_connection_save(&connection("site", ForgeKind::Github, "https://github.com"))
+        .unwrap();
+    let (_, oauth) = auth(&db, "site");
+    let mut api = GitHub::new(db, oauth).unwrap();
+    api.api = Url::parse(&format!("{}/", server.url)).unwrap();
+    let query = ReviewMergeRequestQuery {
+        scopes: Some(vec!["created_by_me".into(), "assigned_to_me".into()]),
+        ..Default::default()
+    };
+    let first = api.list("site", query.clone()).await.unwrap();
+    assert_eq!(first.items.len(), 50);
+    assert_eq!(first.items[0].iid, "249");
+    assert_eq!(first.items[49].iid, "200");
+    assert_eq!(first.page_info.next_page, Some(2));
+    assert_eq!(server.requests.lock().len(), 2);
+
+    let second = api
+        .list(
+            "site",
+            ReviewMergeRequestQuery {
+                page: Some(2),
+                ..query.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.items.len(), 50);
+    assert_eq!(second.items[0].iid, "199");
+    assert_eq!(second.items[49].iid, "150");
+    assert_eq!(server.requests.lock().len(), 6);
+
+    let third = api
+        .list(
+            "site",
+            ReviewMergeRequestQuery {
+                page: Some(3),
+                ..query
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(third.items[0].iid, "149");
+    assert_eq!(third.items[49].iid, "100");
+    assert_eq!(third.page_info.next_page, Some(4));
+}
+
 #[tokio::test]
 async fn reuses_existing_pending_review_and_rejects_submission_after_head_changes() {
     let head = "a".repeat(40);

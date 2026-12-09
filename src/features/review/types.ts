@@ -179,6 +179,7 @@ export interface ReviewMergeRequestQuery {
   state?: ReviewMergeRequestState | "all";
   draft?: boolean;
   scope?: ReviewMergeRequestScope;
+  scopes?: ReviewMergeRequestScope[];
   search?: string;
   searchIn?: Array<"title" | "description">;
   authorUsername?: string;
