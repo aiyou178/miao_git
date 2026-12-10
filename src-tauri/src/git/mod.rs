@@ -80,10 +80,10 @@ impl GitEngine {
         refs: &DiffRefs,
         ignore: bool,
     ) -> AppResult<(Vec<DiffFile>, bool)> {
-        if let Some(files) = self
-            .cache
-            .get(path, json!(["files", refs.base_sha, refs.head_sha, ignore]))
-        {
+        if let Some(files) = self.cache.get(
+            path,
+            json!(["files-v2", refs.base_sha, refs.head_sha, ignore]),
+        ) {
             return Ok((files, false));
         }
         Ok((catalog::files(&self.cache, path, refs, ignore).await?, true))
@@ -232,7 +232,7 @@ impl GitEngine {
         self.cache
             .get_or_try_init(
                 path,
-                json!(["files", refs.base_sha, refs.head_sha, ignore]),
+                json!(["files-v2", refs.base_sha, refs.head_sha, ignore]),
                 || async {
                     let mut files = catalog::files(&self.cache, path, refs, ignore).await?;
                     let mut args = vec![

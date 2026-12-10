@@ -358,6 +358,7 @@ export interface DiffFile {
   binary: boolean;
   tooLarge: boolean;
   patch?: string | null;
+  reviewKey?: string | null;
 }
 
 export interface DiffSnapshot {

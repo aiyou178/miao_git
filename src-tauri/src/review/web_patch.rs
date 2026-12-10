@@ -167,6 +167,16 @@ pub(crate) fn parse(source: Source) -> Option<Vec<File>> {
                 binary,
                 too_large: false,
                 patch: Some(patch.into()),
+                review_key: Some(if let Some((old, new_oid)) = &oids {
+                    super::viewed::file_key(
+                        new,
+                        kind,
+                        if kind == "deleted" { old } else { new_oid },
+                    )
+                } else {
+                    // Pure metadata changes may have no index line.
+                    super::viewed::file_key(new, kind, patch)
+                }),
             },
             oids,
         });

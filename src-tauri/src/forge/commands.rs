@@ -8,7 +8,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
@@ -352,6 +352,8 @@ pub enum ReviewOperation {
         project_id: String,
         merge_request_iid: String,
         version_id: String,
+        #[serde(default)]
+        files: Vec<ReviewFileIdentity>,
     },
     ViewedFileSet {
         connection_id: String,
@@ -523,6 +525,22 @@ async fn decorate(forge: &ForgeService, mut value: Value) -> AppResult<Value> {
 }
 #[tauri::command]
 pub async fn review_invoke(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    input: ReviewOperation,
+) -> Result<Value, String> {
+    let attempt = app
+        .path()
+        .app_data_dir()
+        .ok()
+        .and_then(|root| crate::diagnostics::Attempt::operation(&root, &input));
+    let result = review_dispatch(app, state, input).await;
+    if let Some(attempt) = attempt {
+        attempt.finish(&result);
+    }
+    result
+}
+async fn review_dispatch(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     input: ReviewOperation,
@@ -782,13 +800,20 @@ pub async fn review_invoke(
             project_id,
             merge_request_iid,
             version_id,
+            files,
         } => {
-            return encode(forge.db.review_viewed(
-                connection_id,
-                project_id,
-                merge_request_iid,
-                version_id,
-            ))
+            return encode(if files.is_empty() {
+                forge
+                    .db
+                    .review_viewed(connection_id, project_id, merge_request_iid, version_id)
+            } else {
+                forge.db.review_viewed_for_files(
+                    connection_id,
+                    project_id,
+                    merge_request_iid,
+                    files,
+                )
+            })
         }
         ViewedFileSet {
             connection_id,

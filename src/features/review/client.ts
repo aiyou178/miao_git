@@ -723,12 +723,14 @@ export const reviewClient = {
     projectId: string,
     mergeRequestIid: string,
     versionId: string,
+    files: { path: string; key: string }[] = [],
   ): Promise<string[]> =>
     invoke<string[]>("gitlab_viewed_file_list", {
       connectionId,
       projectId,
       mergeRequestIid,
       versionId,
+      files,
     }),
   setReviewFileViewed: (
     connectionId: string,

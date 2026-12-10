@@ -36,6 +36,19 @@ fn typed_wire_protocol_matches_client_operation_names_and_preserves_opaque_ids()
         serde_json::from_value(json!({"operation":"oauth_start","args":{"connectionId":"site"}}))
             .unwrap();
     assert!(matches!(value, ReviewOperation::OauthStart { .. }));
+    let value: ReviewOperation = serde_json::from_value(json!({
+        "operation": "viewed_file_list", "args": {
+            "connectionId": "site", "projectId": "owner/repo", "mergeRequestIid": "7",
+            "versionId": "comparison", "files": [{"path": "a", "key": "file-v1:blob"}]
+        }
+    }))
+    .unwrap();
+    if let ReviewOperation::ViewedFileList { files, .. } = value {
+        assert_eq!(files[0].path, "a");
+        assert_eq!(files[0].key, "file-v1:blob");
+    } else {
+        panic!("wrong operation")
+    }
     let value:ReviewOperation=serde_json::from_value(json!({"operation":"viewed_file_list","args":{"connectionId":"site","projectId":"owner/repository","mergeRequestIid":"7","versionId":"sha:sha:sha"}})).unwrap();
     if let ReviewOperation::ViewedFileList { project_id, .. } = value {
         assert_eq!(project_id, "owner/repository");

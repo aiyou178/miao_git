@@ -947,7 +947,11 @@ export class FakeReviewClient implements ReviewClient {
   }
   reviewViewedFiles = new Map<string, Set<string>>();
   async listReviewViewedFiles(...scope: Parameters<ReviewClient["listReviewViewedFiles"]>) {
-    return [...(this.reviewViewedFiles.get(JSON.stringify(scope)) ?? [])];
+    const [connection, repo, iid, version, files] = scope;
+    if (!files?.length) return [...(this.reviewViewedFiles.get(JSON.stringify([connection, repo, iid, version])) ?? [])];
+    return files.filter(file => this.reviewViewedFiles.get(
+      JSON.stringify([connection, repo, iid, file.key]),
+    )?.has(file.path)).map(file => file.path);
   }
   async setReviewFileViewed(...args: Parameters<ReviewClient["setReviewFileViewed"]>) {
     const [connectionId, projectId, iid, versionId, path, viewed] = args;

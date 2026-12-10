@@ -14,14 +14,15 @@ pub(crate) async fn files(
     cache
         .get_or_try_init(
             repository,
-            serde_json::json!(["catalog-v1", refs.base_sha, refs.head_sha, ignore]),
+            serde_json::json!(["catalog-v2", refs.base_sha, refs.head_sha, ignore]),
             || async {
                 let mut args = vec![
                     "diff",
                     "--no-ext-diff",
                     "--no-textconv",
                     "--find-renames",
-                    "--name-status",
+                    "--raw",
+                    "--no-abbrev",
                     "-z",
                 ];
                 if ignore {

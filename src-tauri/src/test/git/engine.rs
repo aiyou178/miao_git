@@ -209,3 +209,119 @@ fn path_and_sha_validation_rejects_option_injection_and_traversal() {
     }
     assert!(validate_sha(&"a".repeat(40)).is_ok());
 }
+
+#[tokio::test]
+async fn viewed_files_keep_unchanged_content_across_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::in_memory().unwrap();
+    let (secrets, oauth) = auth(&db, "site");
+    let engine = GitEngine::new(dir.path().join("cache"), secrets, oauth);
+    let repository = dir.path().join("repository");
+    std::fs::create_dir(&repository).unwrap();
+    git(&repository, &["init", "--initial-branch=main"]);
+    for path in ["a", "b", "gone", "rename"] {
+        std::fs::write(repository.join(path), format!("{path}\nbefore\n")).unwrap();
+    }
+    git(&repository, &["add", "."]);
+    git(&repository, &["commit", "-m", "base"]);
+    let base = git(&repository, &["rev-parse", "HEAD"]);
+    for path in ["a", "b"] {
+        std::fs::write(repository.join(path), format!("{path}\nafter\n")).unwrap();
+    }
+    std::fs::remove_file(repository.join("gone")).unwrap();
+    std::fs::rename(repository.join("rename"), repository.join("renamed")).unwrap();
+    git(&repository, &["add", "-A"]);
+    git(&repository, &["commit", "-m", "first review"]);
+    let mut refs = DiffRefs {
+        base_sha: base.clone(),
+        start_sha: base,
+        head_sha: git(&repository, &["rev-parse", "HEAD"]),
+    };
+    let first = engine
+        .file_catalog(&repository, &refs, false)
+        .await
+        .unwrap()
+        .0;
+    for file in &first {
+        db.review_viewed_set(
+            "site",
+            "42",
+            "7",
+            file.review_key.as_ref().unwrap(),
+            &file.new_path,
+            true,
+        )
+        .unwrap();
+    }
+    std::fs::write(repository.join("b"), "b\nupdated again\n").unwrap();
+    std::fs::write(repository.join("new"), "new file\n").unwrap();
+    git(&repository, &["add", "."]);
+    git(&repository, &["commit", "-m", "second review"]);
+    refs.head_sha = git(&repository, &["rev-parse", "HEAD"]);
+    let fresh = engine
+        .file_catalog(&repository, &refs, false)
+        .await
+        .unwrap()
+        .0;
+    let files: Vec<_> = fresh
+        .iter()
+        .map(|file| ReviewFileIdentity {
+            path: file.new_path.clone(),
+            key: file.review_key.clone().unwrap(),
+        })
+        .collect();
+    assert_eq!(
+        db.review_viewed_for_files("site", "42", "7", &files)
+            .unwrap(),
+        vec!["a", "gone", "renamed"]
+    );
+    for (site, repo, number) in [
+        ("other", "42", "7"),
+        ("site", "43", "7"),
+        ("site", "42", "8"),
+    ] {
+        assert!(db
+            .review_viewed_for_files(site, repo, number, &files)
+            .unwrap()
+            .is_empty());
+    }
+    let a = files.iter().find(|file| file.path == "a").unwrap();
+    db.review_viewed_set("site", "42", "7", &a.key, "a", false)
+        .unwrap();
+    assert_eq!(
+        db.review_viewed_for_files("site", "42", "7", &files)
+            .unwrap(),
+        vec!["gone", "renamed"]
+    );
+    let ignored = engine
+        .file_catalog(&repository, &refs, true)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        fresh
+            .iter()
+            .map(|file| &file.review_key)
+            .collect::<Vec<_>>(),
+        ignored
+            .iter()
+            .map(|file| &file.review_key)
+            .collect::<Vec<_>>()
+    );
+    git(&repository, &["update-index", "--chmod=+x", "a"]);
+    git(&repository, &["commit", "-m", "mode only"]);
+    refs.head_sha = git(&repository, &["rev-parse", "HEAD"]);
+    let mode = engine
+        .file_catalog(&repository, &refs, false)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        mode.iter()
+            .find(|file| file.new_path == "a")
+            .unwrap()
+            .review_key
+            .as_ref(),
+        Some(&a.key)
+    );
+}

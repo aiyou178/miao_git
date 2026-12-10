@@ -5508,7 +5508,7 @@ impl GitLabService {
         if let Some(files) = self.diff_cache.get(
             &path,
             json!([
-                "files",
+                "files-v2",
                 connection.base_url,
                 refs.base_sha,
                 refs.head_sha,
@@ -5535,7 +5535,7 @@ impl GitLabService {
             .get_or_try_init(
                 &cache,
                 json!([
-                    "files",
+                    "files-v2",
                     connection.base_url,
                     refs.base_sha,
                     refs.head_sha,

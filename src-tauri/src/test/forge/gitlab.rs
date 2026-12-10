@@ -930,6 +930,36 @@ fn parses_nul_delimited_renames() {
 }
 
 #[test]
+fn raw_metadata_review_identity_follows_gitlab_file_content() {
+    let key = |old_mode: &str, new_mode: &str, old: char, new: char, status: &str, paths: &str| {
+        let raw = format!(
+            ":{old_mode} {new_mode} {} {} {status}\0{paths}\0",
+            old.to_string().repeat(40),
+            new.to_string().repeat(40)
+        );
+        parse_name_status(raw.as_bytes())
+            .unwrap()
+            .remove(0)
+            .review_key
+            .unwrap()
+    };
+    let before = key("100644", "100644", 'a', 'b', "M", "a");
+    assert_eq!(
+        before,
+        key("100644", "100755", 'c', 'b', "M", "a"),
+        "baseline and mode changes preserve GitLab's content identity"
+    );
+    assert_ne!(before, key("100644", "100644", 'a', 'c', "M", "a"));
+    assert_ne!(before, key("100644", "100644", 'a', 'b', "R100", "old\0a"));
+    assert_ne!(before, key("000000", "100644", '0', 'b', "A", "a"));
+    assert_ne!(
+        key("100644", "000000", 'a', '0', "D", "a"),
+        key("100644", "000000", 'b', '0', "D", "a"),
+        "deletions follow the deleted content"
+    );
+}
+
+#[test]
 fn applies_numstat_counts_for_regular_renamed_and_binary_files() {
     let mut files =
         parse_name_status(b"M\0src/main.rs\0R100\0old.rs\0new.rs\0M\0assets/photo.png\0").unwrap();

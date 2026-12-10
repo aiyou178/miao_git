@@ -6332,18 +6332,31 @@ export function Changes({
   const [commentPosition, setCommentPosition] =
     useState<SplitDiffLineSelection | null>(null);
   const viewedVersionId = diff ? diffViewedVersionKey(diff) : "";
-  const viewedScopeKey = JSON.stringify([
+  const reviewScopeKey = JSON.stringify([
     detail.connectionId,
     detail.projectId,
     detail.iid,
-    viewedVersionId,
   ]);
+  const fileKeysJson = JSON.stringify((diff?.files ?? []).map(file => ({
+    path: file.newPath, key: file.reviewKey ?? viewedVersionId,
+  })));
+  const reviewFiles = useMemo<{ path: string; key: string }[]>(
+    () => JSON.parse(fileKeysJson), [fileKeysJson],
+  );
+  const fileKeys = useMemo(() => new Map(reviewFiles.map(file => [file.path, file.key])), [reviewFiles]);
+  const viewedScopeKey = JSON.stringify([reviewScopeKey, viewedVersionId, fileKeysJson]);
   const [fileReview, setFileReview] = useState({
     scope: "",
+    reviewScope: "",
+    keys: new Map<string, string>(),
     viewed: new Set<string>(),
     collapsed: new Set<string>(),
     ready: false,
   });
+  const activeFileReview = useMemo(
+    () => alignFileReview(fileReview, viewedScopeKey, reviewScopeKey, fileKeys),
+    [fileReview, viewedScopeKey, reviewScopeKey, fileKeys],
+  );
   const filePosition = useRef<{
     scope: string;
     element: HTMLElement;
@@ -6377,15 +6390,9 @@ export function Changes({
     if (header && element) root.scrollTop += element.getBoundingClientRect().top + element.clientTop -
       root.getBoundingClientRect().top - anchor.offset;
   });
-  const viewedPaths = useMemo(
-    () => fileReview.scope === viewedScopeKey ? fileReview.viewed : new Set<string>(),
-    [fileReview.scope, fileReview.viewed, viewedScopeKey],
-  );
-  const collapsedPaths = useMemo(
-    () => fileReview.scope === viewedScopeKey ? fileReview.collapsed : new Set<string>(),
-    [fileReview.scope, fileReview.collapsed, viewedScopeKey],
-  );
-  const viewedReady = fileReview.scope === viewedScopeKey && fileReview.ready;
+  const viewedPaths = activeFileReview.viewed;
+  const collapsedPaths = activeFileReview.collapsed;
+  const viewedReady = activeFileReview.ready;
   const fileContentCollapsed = !!selectedFile && collapsedPaths.has(selectedFile.newPath);
   const setFileCollapsed = useCallback((path: string, collapsed: boolean) => {
     if (collapsed) keepFilePosition(path);
@@ -6400,7 +6407,7 @@ export function Changes({
   }, [viewedScopeKey, keepFilePosition]);
   const setFileViewed = useCallback(async (path: string, viewed: boolean) => {
     await reviewClient.setReviewFileViewed(
-      detail.connectionId, detail.projectId, detail.iid, viewedVersionId, path, viewed,
+      detail.connectionId, detail.projectId, detail.iid, fileKeys.get(path) ?? viewedVersionId, path, viewed,
     );
     keepFilePosition(path);
     setFileReview(current => {
@@ -6416,7 +6423,7 @@ export function Changes({
       }
       return { ...current, viewed: viewedPaths, collapsed: collapsedPaths };
     });
-  }, [detail.connectionId, detail.projectId, detail.iid, viewedVersionId, viewedScopeKey, keepFilePosition]);
+  }, [detail.connectionId, detail.projectId, detail.iid, viewedVersionId, viewedScopeKey, fileKeys, keepFilePosition]);
   const [viewedBusy, setViewedBusy] = useState(false);
   const [viewedError, setViewedError] = useState<string | null>(null);
   const [binaryBlobs, setBinaryBlobs] = useState<{
@@ -6524,14 +6531,12 @@ export function Changes({
   ]);
   useEffect(() => {
     let active = true;
-    setFileReview({
-      scope: viewedScopeKey, viewed: new Set(), collapsed: new Set(), ready: false,
-    });
+    setFileReview(current => alignFileReview(current, viewedScopeKey, reviewScopeKey, fileKeys));
     setViewedError(null);
     if (!viewedVersionId) return;
     void reviewClient
       .listReviewViewedFiles(
-        detail.connectionId, detail.projectId, detail.iid, viewedVersionId,
+        detail.connectionId, detail.projectId, detail.iid, viewedVersionId, reviewFiles,
       )
       .then((paths) => {
         if (active) setFileReview(current => ({
@@ -6543,7 +6548,7 @@ export function Changes({
         if (active) setFileReview(current => ({ ...current, ready: true }));
       });
     return () => { active = false; };
-  }, [detail.connectionId, detail.iid, detail.projectId, viewedScopeKey, viewedVersionId]);
+  }, [detail.connectionId, detail.iid, detail.projectId, viewedScopeKey, viewedVersionId, reviewScopeKey, fileKeys, reviewFiles]);
   useEffect(() => {
     const media = window.matchMedia("(max-width: 899px)");
     const update = () => setNarrowViewport(media.matches);
@@ -10684,6 +10689,21 @@ function diffPatchCacheKey(
     diffSnapshotKey(diff),
     contextLines,
   ]);
+}
+interface FileReviewState {
+  scope: string;
+  reviewScope: string;
+  keys: Map<string, string>;
+  viewed: Set<string>;
+  collapsed: Set<string>;
+  ready: boolean;
+}
+function alignFileReview(current: FileReviewState, scope: string, reviewScope: string, keys: Map<string, string>): FileReviewState {
+  if (current.scope === scope) return current;
+  const retain = (paths: Set<string>) => new Set([...paths].filter(path =>
+    current.reviewScope === reviewScope && keys.has(path) && current.keys.get(path) === keys.get(path),
+  ));
+  return { scope, reviewScope, keys, viewed: retain(current.viewed), collapsed: retain(current.collapsed), ready: false };
 }
 function diffViewedVersionKey(diff: DiffSnapshot) {
   return JSON.stringify([
