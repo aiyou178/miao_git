@@ -11,8 +11,18 @@ pub(crate) fn parse_name_status(output: &[u8]) -> AppResult<Vec<DiffFile>> {
     let mut files = Vec::new();
     let mut index = 0;
     while index < parts.len() {
-        let status = std::str::from_utf8(parts[index])
+        let header = std::str::from_utf8(parts[index])
             .map_err(|_| AppError::Runtime("Git diff metadata is not UTF-8".into()))?;
+        let raw = if header.starts_with(':') {
+            let fields: Vec<_> = header.split_whitespace().collect();
+            if fields.len() != 5 {
+                return Err(AppError::Runtime("Git raw metadata is invalid".into()));
+            }
+            Some(fields)
+        } else {
+            None
+        };
+        let status = raw.as_ref().map_or(header, |fields| fields[4]);
         index += 1;
         if index >= parts.len() {
             return Err(AppError::Runtime("Git diff metadata is truncated".into()));
@@ -33,22 +43,31 @@ pub(crate) fn parse_name_status(output: &[u8]) -> AppResult<Vec<DiffFile>> {
         } else {
             (first.clone(), first)
         };
+        let change_kind = match status.as_bytes().first().copied() {
+            Some(b'A') => "added",
+            Some(b'D') => "deleted",
+            Some(b'R') => "renamed",
+            Some(b'C') => "copied",
+            _ => "modified",
+        };
+        let review_key = raw.as_ref().map(|fields| {
+            let blob = if change_kind == "deleted" {
+                fields[2]
+            } else {
+                fields[3]
+            };
+            crate::review::viewed::file_key(&new_path, change_kind, blob)
+        });
         files.push(DiffFile {
             old_path,
             new_path,
-            change_kind: match status.as_bytes().first().copied() {
-                Some(b'A') => "added",
-                Some(b'D') => "deleted",
-                Some(b'R') => "renamed",
-                Some(b'C') => "copied",
-                _ => "modified",
-            }
-            .into(),
+            change_kind: change_kind.into(),
             additions: None,
             deletions: None,
             binary: false,
             too_large: false,
             patch: None,
+            review_key,
         });
     }
     Ok(files)

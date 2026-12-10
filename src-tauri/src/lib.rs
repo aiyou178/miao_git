@@ -1,6 +1,7 @@
 mod commands;
 mod crypto;
 mod db;
+mod diagnostics;
 mod error;
 mod forge;
 mod git;
@@ -33,53 +34,62 @@ pub fn run() {
         .setup(|app| {
             let data = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data)?;
-            let db = db::Database::open(&data.join("miaogit.sqlite"))?;
-            storage::start(app.handle(), &data, db.clone());
-            let secrets: Arc<dyn crypto::SecretStore> = Arc::new(crypto::KeyringSecretStore);
-            let oauth = Arc::new(forge::oauth::OAuthManager::new(
-                db.clone(),
-                secrets.clone(),
-            )?);
-            oauth.with_app(app.handle().clone());
-            let gitlab = gitlab::GitLabService::new(db.clone(), secrets.clone(), &data)?
-                .with_oauth(oauth.clone())
-                .with_app(app.handle().clone());
-            let forge = forge::ForgeService::new(
-                db.clone(),
-                secrets,
-                gitlab.clone(),
-                oauth.clone(),
+            let startup = diagnostics::Attempt::start(
                 &data,
-            )?;
-            let state = Arc::new(AppState { db, gitlab, forge });
-            let auth = oauth.clone();
-            app.deep_link().on_open_url(move |event| {
-                for url in event.urls() {
-                    let auth = auth.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = auth.callback(url.as_str()).await;
-                    });
+                "startup",
+                serde_json::json!({"version": app.package_info().version.to_string()}),
+            );
+            let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                let db = db::Database::open(&data.join("miaogit.sqlite"))?;
+                storage::start(app.handle(), &data, db.clone());
+                let secrets: Arc<dyn crypto::SecretStore> = Arc::new(crypto::KeyringSecretStore);
+                let oauth = Arc::new(forge::oauth::OAuthManager::new(
+                    db.clone(),
+                    secrets.clone(),
+                )?);
+                oauth.with_app(app.handle().clone());
+                let gitlab = gitlab::GitLabService::new(db.clone(), secrets.clone(), &data)?
+                    .with_oauth(oauth.clone())
+                    .with_app(app.handle().clone());
+                let forge = forge::ForgeService::new(
+                    db.clone(),
+                    secrets,
+                    gitlab.clone(),
+                    oauth.clone(),
+                    &data,
+                )?;
+                let state = Arc::new(AppState { db, gitlab, forge });
+                let auth = oauth.clone();
+                app.deep_link().on_open_url(move |event| {
+                    for url in event.urls() {
+                        let auth = auth.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = auth.callback(url.as_str()).await;
+                        });
+                    }
+                });
+                if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    for url in urls {
+                        let auth = oauth.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = auth.callback(url.as_str()).await;
+                        });
+                    }
                 }
-            });
-            if let Ok(Some(urls)) = app.deep_link().get_current() {
-                for url in urls {
-                    let auth = oauth.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = auth.callback(url.as_str()).await;
-                    });
+                app.manage(state.clone());
+                #[cfg(target_os = "macos")]
+                storage::install_quit_menu(app.handle())?;
+                #[cfg(target_os = "macos")]
+                if let Some(window) = app.get_webview_window("main") {
+                    macos_titlebar::install(&window)?;
+                    macos_shortcuts::install(&window)?;
                 }
-            }
-            app.manage(state.clone());
-            #[cfg(target_os = "macos")]
-            storage::install_quit_menu(app.handle())?;
-            #[cfg(target_os = "macos")]
-            if let Some(window) = app.get_webview_window("main") {
-                macos_titlebar::install(&window)?;
-                macos_shortcuts::install(&window)?;
-            }
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(run_gitlab_poll(state, handle));
-            Ok(())
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(run_gitlab_poll(state, handle));
+                Ok(())
+            })();
+            startup.finish(&result);
+            result
         })
         .invoke_handler(tauri::generate_handler![
             forge::commands::review_invoke,

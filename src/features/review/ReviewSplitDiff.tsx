@@ -541,6 +541,21 @@ export function ReviewSplitDiff({
         data-diff-viewport
         data-testid="gitlab-split-diff-viewport"
         className={`gitlab-split-diff scrollbar-thin h-full min-h-0 ${scrollRoot ? 'overflow-hidden' : 'overflow-y-auto overflow-x-hidden overscroll-contain'}`}
+        onPointerDownCapture={event => {
+          if (event.button !== 0) return;
+          const root = scrollRoot?.current ?? event.currentTarget;
+          const target = event.target instanceof Element
+            ? event.target.closest<HTMLElement>(".gitlab-diff-code[data-diff-side]") : null;
+          const selection = window.getSelection();
+          const anchor = selection?.anchorNode instanceof Element
+            ? selection.anchorNode : selection?.anchorNode?.parentElement;
+          const anchorCell = event.shiftKey
+            ? anchor?.closest<HTMLElement>(".gitlab-diff-code[data-diff-side]") : null;
+          const side = anchorCell && root.contains(anchorCell)
+            ? anchorCell.dataset.diffSide : target?.dataset.diffSide;
+          if (side) root.dataset.diffTextSelectionSide = side;
+          else delete root.dataset.diffTextSelectionSide;
+        }}
         onScroll={(event) => { if (!scrollRoot) setScrollTop(event.currentTarget.scrollTop); }}
         onWheel={handlePaneWheel}
       >

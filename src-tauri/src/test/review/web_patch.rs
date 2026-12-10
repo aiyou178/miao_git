@@ -16,6 +16,17 @@ fn snapshot_identity_changes_when_a_force_push_preserves_the_patch() {
 }
 
 #[test]
+fn per_file_review_identity_survives_other_file_and_baseline_changes() {
+    let patch = PATCH.replace("--- a/a", "index aaaaaaa..bbbbbbb 100644\n--- a/a");
+    let original = parse(source(&patch)).unwrap();
+    let baseline = parse(source(&patch.replace("aaaaaaa..", "ccccccc.."))).unwrap();
+    assert_eq!(original[0].diff.review_key, baseline[0].diff.review_key);
+    let updated = parse(source(&patch.replace("..bbbbbbb", "..ddddddd"))).unwrap();
+    assert_ne!(original[0].diff.review_key, updated[0].diff.review_key);
+    assert_eq!(original[1].diff.review_key, updated[1].diff.review_key);
+}
+
+#[test]
 fn complete_lfs_pointer_sides_are_reconstructed_and_git_verified() {
     use crate::review::web_sources::*;
     use sha1::{Digest, Sha1};

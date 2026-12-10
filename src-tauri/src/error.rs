@@ -10,7 +10,7 @@ pub enum AppError {
     Json(#[from] serde_json::Error),
     #[error("URL error: {0}")]
     Url(#[from] url::ParseError),
-    #[error("network error: {0}")]
+    #[error("network error: {}", network_detail(.0))]
     Network(#[from] reqwest::Error),
     #[error("keychain error: {0}")]
     Keyring(#[from] keyring::Error),
@@ -32,6 +32,17 @@ pub enum AppError {
 }
 
 pub type AppResult<T> = Result<T, AppError>;
+
+fn network_detail(error: &reqwest::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
+}
 
 pub fn command_error(error: impl std::fmt::Display) -> String {
     error.to_string()

@@ -74,7 +74,7 @@ pub(crate) async fn output(path: &Path, args: &[&str], header: Option<&str>) -> 
     let result = tokio::time::timeout(Duration::from_secs(120), run)
         .await
         .map_err(|_| AppError::Runtime("Git operation timed out".into()))?;
-    let stage = if args.contains(&"--name-status") {
+    let stage = if args.contains(&"--raw") || args.contains(&"--name-status") {
         "catalog"
     } else if args.contains(&"--numstat") {
         "statistics"

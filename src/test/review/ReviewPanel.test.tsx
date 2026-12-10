@@ -1984,7 +1984,7 @@ describe("ReviewPanel", () => {
     expectCollapsed(false);
     await userEvent.click(first().getByRole("button", { name: "Mark viewed" }));
     await first().findByRole("button", { name: "Viewed locally" });
-    // Stored flags reopen as collapsed, scoped to this exact comparison.
+    // Stored flags reopen as collapsed for the same file content.
     view.unmount();
     render(<ReviewPanel {...props} />);
     await screen.findByRole("button", { name: "Viewed locally" });
@@ -2025,35 +2025,61 @@ describe("ReviewPanel", () => {
     expect(next).toHaveAttribute("data-collapsed", action === "collapse all" ? "true" : "false");
   });
 
-  it.each(["base", "head", "version"] as const)("clears viewed and collapsed state when the remote %s changes", async (changed) => {
+  it.each(["base", "head", "version"] as const)("preserves unchanged viewed files when the remote %s changes", async (changed) => {
     const client = configuredClient();
     const snapshot = await client.getReviewDiff();
     snapshot.selection.versionId = "version-1";
+    snapshot.files[0].reviewKey = "file-v1:main";
+    snapshot.files.push({ ...snapshot.files[0], oldPath: "src/second.ts", newPath: "src/second.ts", reviewKey: "file-v1:second" });
     const load = vi.spyOn(client, "getReviewDiff").mockResolvedValue(snapshot);
     const listViewed = vi.spyOn(client, "listReviewViewedFiles");
-    render(<ReviewPanel routeRequest={{ requestId: `viewed-${changed}`, connectionId: connection.id,
-      pageId: "main", url: `${mergeRequest.webUrl}/diffs` }}
-      webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0 }} />);
-    await screen.findByRole("button", { name: "Mark viewed" });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Mark viewed" })).toBeEnabled());
-    await userEvent.click(screen.getByRole("button", { name: "Mark viewed" }));
-    await screen.findByRole("button", { name: "Viewed locally" });
-    expect(screen.getByRole("button", { name: "Expand diff for src/main.ts" })).toBeVisible();
+    const props = {
+      routeRequest: { requestId: `viewed-${changed}`, connectionId: connection.id,
+        pageId: "main", url: `${mergeRequest.webUrl}/diffs` },
+      webLayout: { listVisible: false, localDiffVisible: true, listWidth: 0 },
+    };
+    let view = render(<ReviewPanel {...props} />);
+    const file = (path: string) => within(screen.getByRole("region", { name: `Diff for ${path}` }));
+    await waitFor(() => expect(file("src/main.ts").getByRole("button", { name: "Mark viewed" })).toBeEnabled());
+    for (const path of ["src/main.ts", "src/second.ts"]) {
+      await userEvent.click(file(path).getByRole("button", { name: "Mark viewed" }));
+      await file(path).findByRole("button", { name: "Viewed locally" });
+    }
     const fresh = structuredClone(snapshot);
     if (changed === "base") fresh.refs.baseSha = "c".repeat(40);
     else if (changed === "head") fresh.refs.headSha = "c".repeat(40);
     else fresh.selection.versionId = "version-2";
+    fresh.files[1].reviewKey = "file-v1:second-updated";
+    fresh.files.push({ ...fresh.files[0], oldPath: "src/new.ts", newPath: "src/new.ts", reviewKey: "file-v1:new" });
     load.mockResolvedValue(fresh);
     let finishList!: (paths: string[]) => void;
     listViewed.mockReturnValueOnce(new Promise(resolve => { finishList = resolve; }));
     await userEvent.click(screen.getByRole("button", { name: "Refresh diff" }));
     await waitFor(() => expect(listViewed).toHaveBeenCalledTimes(2));
-    // Old flags disappear before the new comparison's asynchronous DB read finishes.
+    // An unchanged file must never flash open while persistence is loading.
+    expect(file("src/main.ts").getByRole("button", { name: "Viewed locally" })).toBeVisible();
+    expect(file("src/main.ts").getByRole("button", { name: "Expand diff for src/main.ts" })).toBeVisible();
+    for (const path of ["src/second.ts", "src/new.ts"]) {
+      expect(file(path).getByRole("button", { name: "Mark viewed" })).toBeVisible();
+      expect(file(path).getByRole("button", { name: `Collapse diff for ${path}` })).toBeVisible();
+    }
+    await act(async () => { finishList(["src/main.ts"]); });
+    expect(file("src/main.ts").getByRole("button", { name: "Viewed locally" })).toBeEnabled();
+    // Reopening uses the per-file persisted identity, even after the MR changes.
+    view.unmount();
+    view = render(<ReviewPanel {...props} />);
+    await screen.findByRole("button", { name: "Viewed locally" });
+    expect(file("src/main.ts").getByRole("button", { name: "Expand diff for src/main.ts" })).toBeVisible();
+    expect(file("src/second.ts").getByRole("button", { name: "Mark viewed" })).toBeEnabled();
+    // Looking at an already reviewed file preserves its flag.
+    await userEvent.click(file("src/main.ts").getByRole("button", { name: "Expand diff for src/main.ts" }));
+    expect(file("src/main.ts").getByRole("button", { name: "Viewed locally" })).toBeEnabled();
+    await userEvent.click(file("src/main.ts").getByRole("button", { name: "Viewed locally" }));
+    await file("src/main.ts").findByRole("button", { name: "Mark viewed" });
+    view.unmount();
+    render(<ReviewPanel {...props} />);
+    await waitFor(() => expect(file("src/main.ts").getByRole("button", { name: "Mark viewed" })).toBeEnabled());
     expect(screen.queryByRole("button", { name: "Viewed locally" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Collapse diff for src/main.ts" })).toBeVisible();
-    await act(async () => { finishList([]); });
-    expect(screen.getByRole("button", { name: "Mark viewed" })).toBeEnabled();
-    expect(listViewed.mock.calls[1][3]).not.toBe(listViewed.mock.calls[0][3]);
   });
 
   it("ignores a viewed save that finishes after a different remote comparison opens", async () => {

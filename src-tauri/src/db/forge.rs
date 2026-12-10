@@ -197,6 +197,23 @@ impl Database {
         self.connection.lock().execute(if viewed {"INSERT OR IGNORE INTO review_viewed_files VALUES (?1,?2,?3,?4,?5)"}else{"DELETE FROM review_viewed_files WHERE connection_id=?1 AND repository_id=?2 AND number=?3 AND version=?4 AND path=?5"},params![id,repo,n,version,path])?;
         Ok(())
     }
+    pub(crate) fn review_viewed_for_files(
+        &self,
+        id: &str,
+        repo: &str,
+        n: &str,
+        files: &[ReviewFileIdentity],
+    ) -> AppResult<Vec<String>> {
+        let c = self.connection.lock();
+        let mut s = c.prepare("SELECT version,path FROM review_viewed_files WHERE connection_id=?1 AND repository_id=?2 AND number=?3")?;
+        let rows = s.query_map(params![id, repo, n], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let viewed = rows.collect::<Result<std::collections::HashSet<(String, String)>, _>>()?;
+        Ok(files
+            .iter()
+            .filter(|file| viewed.contains(&(file.key.clone(), file.path.clone())))
+            .map(|file| file.path.clone())
+            .collect())
+    }
     pub fn review_favorites(&self, id: &str) -> AppResult<Vec<(String, String)>> {
         let c = self.connection.lock();
         let mut s =

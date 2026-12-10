@@ -226,6 +226,12 @@
   min-width: max-content;
 }
 
+[data-diff-text-selection-side="old"] .gitlab-diff-code[data-diff-side="new"],
+[data-diff-text-selection-side="new"] .gitlab-diff-code[data-diff-side="old"] {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 .gitlab-diff-horizontal-scroll {
   scrollbar-gutter: stable;
   overscroll-behavior-x: contain;

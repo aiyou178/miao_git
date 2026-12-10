@@ -300,6 +300,15 @@ pub struct DiffFile {
     pub binary: bool,
     pub too_large: bool,
     pub patch: Option<String>,
+    #[serde(default)]
+    pub review_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewFileIdentity {
+    pub path: String,
+    pub key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
