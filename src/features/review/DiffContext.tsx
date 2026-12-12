@@ -6,7 +6,7 @@ import type { SplitDiffRow } from "./ReviewSplitDiff";
 import type { DiffContextGap, DiffContextPage, DiffFile, DiffSnapshot, WebsiteSnapshot } from "./types";
 
 export type ContextPages = Record<string, DiffContextPage[]>;
-export type ExpandContext = (file: DiffFile, gap: DiffContextGap) => Promise<DiffContextPage>;
+export type ExpandContext = (file: DiffFile, gap: DiffContextGap) => Promise<void>;
 const EMPTY: ContextPages = {};
 
 // Keep the original patch immutable. Split, unified and search project the same
@@ -25,7 +25,7 @@ export function useDiffContext(connectionId: string, projectId: string, diff: Di
     const page = website
       ? await reviewClient.websiteResource(website, "context_page", { path: file.newPath, gap })
       : await reviewClient.getReviewDiffFileContext(connectionId, projectId, diff.refs, file.newPath, gap);
-    if (generation.current !== request) throw new Error("Comparison changed");
+    if (generation.current !== request) return;
     const key = diffFindFileKey(file.oldPath, file.newPath);
     setState(prev => {
       const files = prev.scope === scope ? prev.pages : EMPTY;
@@ -33,7 +33,6 @@ export function useDiffContext(connectionId: string, projectId: string, diff: Di
       if (pages.some(p => p.newStart === page.newStart)) return prev;
       return { scope, pages: { ...files, [key]: [...pages, page].sort((a, b) => a.newStart - b.newStart) } };
     });
-    return page;
   }, [scope]);
   return { opened, expand };
 }
@@ -49,7 +48,7 @@ export interface Gap extends Omit<DiffContextGap, "direction"> {
 }
 export interface ContextProps {
   contextPages?: DiffContextPage[];
-  onExpandContext?: (gap: DiffContextGap) => Promise<DiffContextPage>;
+  onExpandContext?: (gap: DiffContextGap) => Promise<void>;
   contextLines?: number;
 }
 

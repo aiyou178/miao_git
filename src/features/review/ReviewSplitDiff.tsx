@@ -555,9 +555,12 @@ export function ReviewSplitDiff({
     setScrollTop(element.scrollTop);
   });
 
+  // Opening or moving a draft should reveal it. Inserting context above an
+  // existing draft must leave the reader at the expanded gap.
+  const editorAnchor = hasEditor && selection ? selection.end : null;
   useLayoutEffect(() => {
     const element = viewport.current;
-    if (!element || !hasEditor) return;
+    if (!element || !editorAnchor) return;
     if (scrollRoot?.current) {
       const root = scrollRoot.current;
       const bottom = element.getBoundingClientRect().top + editorTop + INLINE_EDITOR_HEIGHT;
@@ -573,7 +576,7 @@ export function ReviewSplitDiff({
       );
       setScrollTop(element.scrollTop);
     }
-  }, [editorTop, hasEditor, scrollRoot]);
+  }, [editorAnchor?.side, editorAnchor?.oldLine, editorAnchor?.newLine, scrollRoot]);
 
   if (!rows.length)
     return (
