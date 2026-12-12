@@ -103,7 +103,20 @@ export interface ReviewWebPanelBounds {
 
 export interface WebsiteReview { history: string[]; links: {old:string;new:string}|null; detail: ReviewRequest; diff: DiffSnapshot }
 export interface WebsiteSnapshot { connectionId: string; pageId: string; version: string }
+export interface DiffContextGap {
+  oldStart: number;
+  newStart: number;
+  length: number | null;
+  direction: "before" | "after";
+}
+export interface DiffContextPage {
+  oldStart: number;
+  newStart: number;
+  lines: string[];
+  totalLines: number;
+}
 export interface WebsiteResources {
+  context_page: [{ path: string; gap: DiffContextGap }, DiffContextPage];
   refresh: [Record<string,never>, WebsiteReview]; version: [Record<string,never>, WebsiteReview];
   files: [ { ignore: boolean }, DiffFile[] ];
   context: [ { path: string; lines: number; ignore: boolean }, string ];

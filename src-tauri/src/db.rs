@@ -429,6 +429,33 @@ impl Database {
         Ok(())
     }
 
+    // Only a scheduling hint. Opening a diff still validates both the request
+    // and the latest version with GitLab before using any objects.
+    pub(crate) fn gitlab_diff_hint(
+        &self,
+        id: &str,
+        project: i64,
+        iid: i64,
+    ) -> AppResult<Option<DiffRefs>> {
+        Ok(self
+            .connection
+            .lock()
+            .query_row(
+                "SELECT base_sha, start_sha, head_sha FROM gitlab_merge_requests
+             WHERE connection_id=?1 AND target_project_id=?2 AND iid=?3
+             AND base_sha IS NOT NULL AND start_sha IS NOT NULL AND head_sha IS NOT NULL",
+                params![id, project, iid],
+                |row| {
+                    Ok(DiffRefs {
+                        base_sha: row.get(0)?,
+                        start_sha: row.get(1)?,
+                        head_sha: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     pub fn gitlab_merge_request_upsert(&self, mr: &ReviewRequest) -> AppResult<()> {
         let project_id = parse_i64(&mr.project_id, "GitLab project id")?;
         let iid = parse_i64(&mr.iid, "GitLab merge request iid")?;

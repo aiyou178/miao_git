@@ -315,6 +315,28 @@ impl GitEngine {
             )
             .await
     }
+    pub(crate) async fn context(
+        &self,
+        repository: &Path,
+        refs: &DiffRefs,
+        file: &str,
+        gap: crate::review::context::Gap,
+    ) -> AppResult<crate::review::context::Page> {
+        validate_sha(&refs.base_sha)?;
+        validate_sha(&refs.head_sha)?;
+        validate_path(file)?;
+        // Read only the pinned post-image. The rows inside a hidden interval
+        // advance both cursors equally, even after renames or insertions.
+        let _guard = self.cache.lock(&repository.join("miaogit-context")).await;
+        if !repository.join("HEAD").is_file() {
+            return Err(AppError::NotFound("Local comparison is unavailable".into()));
+        }
+        let bytes = self
+            .blob(repository, &refs.head_sha, file, 8 * 1024 * 1024)
+            .await?
+            .ok_or_else(|| AppError::NotFound("File not present at this revision".into()))?;
+        gap.read(&bytes)
+    }
     async fn blob(
         &self,
         path: &Path,

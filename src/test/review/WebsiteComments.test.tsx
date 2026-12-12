@@ -22,6 +22,18 @@ function setup(source = structuredClone(review)) {
   return {client,resource,nativeComment,website};
 }
 describe("GitHub website comments",()=>{
+  it("reads preceding context from the originating website snapshot", async () => {
+    const source = structuredClone(review);
+    source.diff.files[0].patch = "@@ -3 +3 @@\n-old\n+new";
+    const {client, resource} = setup(source);
+    const native = vi.spyOn(client, "getReviewDiffFileContext");
+    resource.mockResolvedValue({ oldStart: 1, newStart: 1, totalLines: 3, lines: ["first", "second"] });
+    fireEvent.click(await screen.findByRole("button", {name: "Show 20 lines before this hunk"}));
+    expect((await screen.findAllByText("first"))[0]).toBeVisible();
+    expect(resource).toHaveBeenCalledWith({connectionId:"site", pageId:"main", version:"web:current"},
+      "context_page", {path:"guide.md", gap:{direction:"before", oldStart:1, newStart:1, length:2}});
+    expect(native).not.toHaveBeenCalled();
+  });
   it("keeps inactive tab diffs from consuming the active tab's keyboard shortcuts", async () => {
     const client = new FakeReviewClient();
     const resource = vi.spyOn(client, "websiteResource");

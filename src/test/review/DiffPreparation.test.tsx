@@ -107,6 +107,19 @@ describe("progressive native diff preparation", () => {
     expect(load).toHaveBeenCalledTimes(4);
   });
 
+  it("finishes background patches without rerendering the whole file list", async () => {
+    const { client, diff, props } = await fixture(40);
+    diff.statsPending = false;
+    const load = vi.spyOn(client, "getReviewDiffFilePatch").mockResolvedValue("cached content");
+    let renders = 0;
+    const { result } = renderHook(() => { renders++; return useDiffPreparation(props); });
+    const initial = renders;
+    await waitFor(() => expect(Object.keys(result.current.patches)).toHaveLength(40));
+    expect(renders).toBe(initial);
+    expect(await result.current.requestPatch(diff.files[39])).toBe("cached content");
+    expect(load).toHaveBeenCalledTimes(40);
+  });
+
   it("limits prefetched string memory while continuing to prepare the remaining native cache", async () => {
     const { client, diff, props } = await fixture(3);
     vi.spyOn(client, "getReviewDiffStatistics").mockResolvedValue(diff.files);

@@ -537,3 +537,63 @@ async fn version_selection_reuses_summaries_without_fetching_full_diffs_or_expan
             .current
     );
 }
+
+#[tokio::test]
+async fn a_cold_route_discovers_the_repository_while_validating_refs_and_ignores_stale_hints() {
+    let (service, _directory, mut connection, _source, refs) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    connection.base_url = format!("http://{}", listener.local_addr().unwrap());
+    connection.api_base_url = format!("{}/api/v4/", connection.base_url);
+    service.db.gitlab_connection_upsert(&connection).unwrap();
+    let mr = json!({
+        "id":7,"iid":7,"target_project_id":42,"title":"MR","state":"opened",
+        "source_branch":"feature","target_branch":"main","author":{},
+        "web_url":"http://example.test/mr/7","created_at":"2026-11-14T00:00:00Z","updated_at":"2026-11-14T00:00:00Z",
+        "diff_refs":{"base_sha":refs.base_sha,"start_sha":refs.start_sha,"head_sha":refs.head_sha},
+    });
+    let mut hint = serde_json::from_value::<RemoteMergeRequest>(mr.clone())
+        .unwrap()
+        .into_dto(&connection.id, &[]);
+    hint.diff_refs.as_mut().unwrap().head_sha = "f".repeat(40);
+    service.db.gitlab_merge_request_upsert(&hint).unwrap();
+    let versions = json!([{"id":1, "base_commit_sha":refs.base_sha, "start_commit_sha":refs.start_sha, "head_commit_sha":refs.head_sha}]);
+    let server = tokio::spawn(async move {
+        // No reply until all three requests arrive. A serial waterfall deadlocks here.
+        let mut streams = Vec::new();
+        for _ in 0..3 {
+            streams.push(listener.accept().await.unwrap().0);
+        }
+        let mut paths = HashSet::new();
+        for mut stream in streams {
+            let mut request = Vec::new();
+            while !request.windows(4).any(|chunk| chunk == b"\r\n\r\n") {
+                let mut bytes = [0_u8; 4096];
+                let count = stream.read(&mut bytes).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&bytes[..count]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            let path = request.split_whitespace().nth(1).unwrap();
+            assert!(paths.insert(path.to_string()));
+            let (status, body) = match path {
+                "/api/v4/projects/42/merge_requests/7" => ("200 OK", mr.to_string()),
+                "/api/v4/projects/42/merge_requests/7/versions?per_page=1" => {
+                    ("200 OK", versions.to_string())
+                }
+                "/api/v4/projects/42" => ("403 Forbidden", "{}".to_string()),
+                other => panic!("unexpected {other}"),
+            };
+            let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+        }
+    });
+    let result = timeout(
+        Duration::from_secs(5),
+        service.diff_catalog(&connection.id, 42, 7, None),
+    )
+    .await
+    .expect("project lookup and both validators must overlap")
+    .unwrap();
+    assert_eq!(result.refs, refs);
+    assert_eq!(result.files[0].new_path, "file.txt");
+    server.await.unwrap();
+}

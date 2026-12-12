@@ -293,8 +293,7 @@ describe("ReviewSplitDiff", () => {
     render(
       <ReviewSplitDiff
         path="src/example.py"
-        patch={"@@ -20 +18 @@\n-old\n+new"}
-        canExpandContext
+        patch={"@@ -20,4 +20,4 @@\n-old\n+new\n a\n b\n c"}
         onExpandContext={expand}
       />,
     );
@@ -306,6 +305,19 @@ describe("ReviewSplitDiff", () => {
       screen.getByRole("button", { name: "Show 20 lines after this hunk" }),
     );
     expect(expand).toHaveBeenCalledTimes(2);
+    expect(expand.mock.calls).toEqual([
+      [{ oldStart: 1, newStart: 1, length: 19, direction: "before" }],
+      [{ oldStart: 24, newStart: 24, length: null, direction: "after" }],
+    ]);
+  });
+
+  it("renders long replacement lines intact without an unbounded word comparison", () => {
+    const oldText = "old ".repeat(3000);
+    const newText = "new ".repeat(3000);
+    const { container } = render(<ReviewSplitDiff path="source.ts" patch={`@@ -1 +1 @@\n-${oldText}\n+${newText}`} />);
+    expect(container.querySelector('[data-diff-side="old"]')?.textContent).toBe(oldText);
+    expect(container.querySelector('[data-diff-side="new"]')?.textContent).toBe(newText);
+    expect(container.querySelector(".gitlab-diff-word")).toBeNull();
   });
 
   it("inserts the comment editor directly after the selected virtualized row", () => {

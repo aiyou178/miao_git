@@ -164,6 +164,13 @@ pub enum ReviewOperation {
         path: String,
         side: String,
     },
+    DiffFileContext {
+        connection_id: String,
+        project_id: String,
+        refs: DiffRefs,
+        path: String,
+        gap: crate::review::context::Gap,
+    },
     DiffFilePatch {
         connection_id: String,
         project_id: String,
@@ -548,6 +555,23 @@ async fn review_dispatch(
     use ReviewOperation::*;
     let forge = &state.forge;
     match &input {
+        DiffFileContext {
+            connection_id,
+            project_id,
+            refs,
+            path,
+            gap,
+        } => {
+            let connection = forge
+                .db
+                .forge_connection(connection_id)
+                .map_err(command_error)?;
+            if connection.forge == ForgeKind::Gitlab {
+                super::gitlab_id(project_id).map_err(command_error)?;
+            }
+            let repository = forge.git.path(&connection, project_id);
+            return encode(forge.git.context(&repository, refs, path, *gap).await);
+        }
         GithubWebsiteResource {
             connection_id,
             page_id,
