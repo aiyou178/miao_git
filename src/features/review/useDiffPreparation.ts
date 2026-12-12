@@ -21,19 +21,18 @@ interface Options {
 interface Prepared {
   key: string;
   files: DiffFile[];
-  patches: Record<string, string>;
   statsPending: boolean;
 }
 interface Job {
   file: DiffFile;
-  priority: number;
-  state: "queued" | "running" | "done";
+  running: boolean;
   promise: Promise<string>;
   resolve: (patch: string) => void;
   reject: (reason: unknown) => void;
 }
 interface Session {
   key: string;
+  patches: Readonly<Record<string, string>>;
   request: (file: DiffFile) => Promise<string>;
   wake: () => void;
 }
@@ -49,7 +48,7 @@ export function useDiffPreparation(options: Options) {
     connectionId, projectId, mergeRequestIid, commitSha, diff.source,
     diff.refs, diff.selection,
   ]) : "";
-  const [prepared, setPrepared] = useState<Prepared>({ key: "", files: [], patches: {}, statsPending: false });
+  const [prepared, setPrepared] = useState<Prepared>({ key: "", files: [], statsPending: false });
   const session = useRef<Session | null>(null);
 
   useEffect(() => {
@@ -61,9 +60,14 @@ export function useDiffPreparation(options: Options) {
     let memoryBytes = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const jobs = new Map<string, Job>();
+    const foreground = new Set<Job>();
+    const background = new Set<Job>();
+    let prefetching = false;
     const patches: Record<string, string> = {};
     const files = diff.files;
-    setPrepared({ key, files, patches: {}, statsPending: Boolean(diff.statsPending) });
+    // This lookup table is a session cache, not a render signal. Visible files
+    // subscribe via requestPatch, so prefetches never repaint the entire list.
+    setPrepared({ key, files, statsPending: Boolean(diff.statsPending) });
 
     const load = (file: DiffFile) => commitSha
       ? reviewClient.getReviewCommitFilePatch(
@@ -101,11 +105,11 @@ export function useDiffPreparation(options: Options) {
         // refresh retries; individual patches retain their own retry controls.
       });
     };
-    const add = (file: DiffFile, priority: number): Job => {
+    const add = (file: DiffFile, visible: boolean): Job => {
       const fileKey = diffPreparationFileKey(file);
       const existing = jobs.get(fileKey);
-      if (existing && (existing.state !== "done" || patches[fileKey] != null)) {
-        existing.priority = Math.min(priority, existing.priority);
+      if (existing) {
+        if (visible && !existing.running && background.delete(existing)) foreground.add(existing);
         return existing;
       }
       let resolve!: Job["resolve"];
@@ -113,8 +117,9 @@ export function useDiffPreparation(options: Options) {
       const promise = new Promise<string>((yes, no) => { resolve = yes; reject = no; });
       // Prefetch jobs have no consumer until the file becomes visible.
       void promise.catch(() => {});
-      const job: Job = { file, priority, state: "queued", promise, resolve, reject };
+      const job: Job = { file, running: false, promise, resolve, reject };
       jobs.set(fileKey, job);
+      (visible ? foreground : background).add(job);
       return job;
     };
     const wake = () => {
@@ -125,30 +130,30 @@ export function useDiffPreparation(options: Options) {
       if (stopped || !latest.current.active) return;
       if (firstReady) statistics();
       while (running < PARALLEL_FILES) {
-        const values = [...jobs.values()];
-        const foreground = values.find(job => job.state === "queued" && job.priority === 0);
-        const backgroundRunning = values.some(job => job.state === "running" && job.priority > 0);
-        const job = foreground ?? (!backgroundRunning && (firstReady || running === 0)
-          ? values.find(job => job.state === "queued") : undefined);
+        const prefetch = !foreground.size;
+        if (prefetch && (prefetching || (!firstReady && running > 0))) break;
+        const queue = prefetch ? background : foreground;
+        const job = queue.values().next().value;
         if (!job) break;
-        job.state = "running";
+        queue.delete(job);
+        if (prefetch) prefetching = true;
+        job.running = true;
+        const fileKey = diffPreparationFileKey(job.file);
         running++;
         void load(job.file).then(patch => {
           if (stopped) return;
-          const fileKey = diffPreparationFileKey(job.file);
           const bytes = patch.length * 2;
           if (memoryBytes + bytes <= PATCH_MEMORY_BYTES) {
             patches[fileKey] = patch;
             memoryBytes += bytes;
-            setPrepared(current => current.key !== key ? current : {
-              ...current, patches: { ...patches },
-            });
           }
           job.resolve(patch);
         }, reason => {
           job.reject(reason);
         }).finally(() => {
-          job.state = "done";
+          // A settled promise also retains its value, even outside the 8 MiB budget.
+          jobs.delete(fileKey);
+          if (prefetch) prefetching = false;
           running--;
           if (stopped) return;
           firstReady = true;
@@ -164,17 +169,18 @@ export function useDiffPreparation(options: Options) {
           if (index === 0) firstReady = true;
           return;
         }
-        add(file, 2);
+        add(file, false);
       });
       if (jobs.size === 0) firstReady = true;
     }
     const current: Session = {
       key,
+      patches,
       request(file) {
         if (file.patch != null) return Promise.resolve(file.patch);
         const fileKey = diffPreparationFileKey(file);
         if (patches[fileKey] != null) return Promise.resolve(patches[fileKey]);
-        const job = add(file, 0);
+        const job = add(file, true);
         wake();
         return job.promise;
       },
@@ -187,7 +193,7 @@ export function useDiffPreparation(options: Options) {
       clearTimeout(timer);
       if (session.current === current) session.current = null;
       for (const job of jobs.values()) {
-        if (job.state !== "done") job.reject(new Error("Diff preparation cancelled"));
+        job.reject(new Error("Diff preparation cancelled"));
       }
     };
   }, [key, preload]);
@@ -204,7 +210,7 @@ export function useDiffPreparation(options: Options) {
   const ready = prepared.key === key;
   return {
     files: ready ? prepared.files : diff?.files ?? [],
-    patches: ready ? prepared.patches : {},
+    get patches() { return session.current?.key === key ? session.current.patches : {}; },
     statsPending: ready ? prepared.statsPending : Boolean(diff?.statsPending),
     requestPatch,
   };

@@ -87,6 +87,22 @@ describe("repository commit diffs", () => {
     expect(links).toHaveBeenCalledTimes(2);
   });
 
+  it("loads one preceding window of the exact commit in unified mode", async () => {
+    const client = new FakeReviewClient();
+    const data = await client.getReviewCommitDiff("site", request.url);
+    data.diff.files[0].patch = "@@ -3 +3 @@\n-before\n+after";
+    vi.spyOn(client, "getReviewCommitDiff").mockResolvedValue(data);
+    const load = vi.spyOn(client, "getReviewDiffFileContext").mockResolvedValue({
+      oldStart: 1, newStart: 1, lines: ["first", "second"], totalLines: 3,
+    });
+    render(<ReviewCommitDiffPanel request={request} onRouteHandled={vi.fn()} onExit={vi.fn()} />);
+    fireEvent.change(await screen.findByLabelText("Diff view mode"), {target:{value:"unified"}});
+    fireEvent.click(await screen.findByRole("button", { name: "Show 20 lines before this hunk" }));
+    expect(await screen.findByText("first")).toBeVisible();
+    expect(load).toHaveBeenCalledWith("site", data.projectId, data.diff.refs, "src/main.ts",
+      {oldStart:1, newStart:1, direction:"before", length:2});
+  });
+
   it("loads without a merge request, supports whitespace, context and unified rendering", async () => {
     const client = new FakeReviewClient();
     const resolveMr = vi.spyOn(client, "resolveReviewMergeRequest");

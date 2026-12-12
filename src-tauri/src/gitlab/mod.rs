@@ -2621,17 +2621,71 @@ impl GitLabService {
     ) -> AppResult<DiffSnapshot> {
         let started = Instant::now();
         let connection = self.get_connection(connection_id)?;
-        let (mr, latest) = tokio::try_join!(
-            self.diff_merge_request(&connection, project_id, iid),
-            self.latest_diff_refs(&connection, project_id, iid),
-        )?;
-        let (selection, exact_refs, commentable) = self
-            .resolve_diff_selection(&connection, &mr, latest, project_id, iid, selection)
-            .await?;
+        // Resolving a web route already recorded a candidate pair. On a cold
+        // comparison overlap repository discovery with both remote checks.
+        // A stale hint can only cost a lookup, never select the revision.
+        let validate = async {
+            let (mr, latest) = tokio::try_join!(
+                self.diff_merge_request(&connection, project_id, iid),
+                self.latest_diff_refs(&connection, project_id, iid),
+            )?;
+            let resolved = self
+                .resolve_diff_selection(
+                    &connection,
+                    &mr,
+                    latest,
+                    project_id,
+                    iid,
+                    selection.clone(),
+                )
+                .await?;
+            Ok::<_, AppError>((mr, resolved))
+        };
+        let discover = async {
+            let hint = self
+                .db
+                .gitlab_diff_hint(connection_id, project_id, iid)
+                .ok()
+                .flatten()?;
+            if !metadata_only
+                || selection
+                    .as_ref()
+                    .is_some_and(|s| s.mode != "target" || s.commit_sha.is_some())
+                || validate_sha(&hint.base_sha).is_err()
+                || validate_sha(&hint.head_sha).is_err()
+                || self
+                    .git_cache_contains_refs(
+                        &self.cache_path(connection_id, project_id),
+                        &connection,
+                        &hint,
+                    )
+                    .await
+            {
+                return None;
+            }
+            Some(self.diff_project(&connection, project_id).await)
+        };
+        // Drop an unfinished speculative request immediately on error or a
+        // cache hit. Poll the same future to completion only on a real miss.
+        tokio::pin!(validate, discover);
+        let (validated, early) = tokio::select! {
+            result = &mut validate => (result?, None),
+            project = &mut discover => (validate.await?, Some(project)),
+        };
+        let (mr, (selection, exact_refs, commentable)) = validated;
         let remote_ms = started.elapsed().as_millis();
         let git_started = Instant::now();
-        self.prepare_git_cache(&connection, &mr, &exact_refs)
-            .await?;
+        self.prepare_git_cache_with_project(&connection, &mr, &exact_refs, async {
+            let project = match early {
+                Some(value) => value,
+                None => discover.await,
+            };
+            match project {
+                Some(value) => value,
+                None => self.diff_project(&connection, project_id).await,
+            }
+        })
+        .await?;
         let git_ms = git_started.elapsed().as_millis();
         let files_started = Instant::now();
         let (files, stats_pending) = if metadata_only {
@@ -5587,11 +5641,45 @@ impl GitLabService {
         Ok(files)
     }
 
+    async fn diff_project(
+        &self,
+        connection: &Connection,
+        project_id: i64,
+    ) -> AppResult<RemoteProject> {
+        Ok(self
+            .request(
+                connection,
+                Method::GET,
+                &format!("projects/{project_id}"),
+                None,
+            )
+            .await?
+            .json()
+            .await?)
+    }
+
     async fn prepare_git_cache(
         &self,
         connection: &Connection,
         mr: &ReviewRequest,
         refs: &DiffRefs,
+    ) -> AppResult<()> {
+        let project = parse_id(&mr.project_id, "GitLab project id")?;
+        self.prepare_git_cache_with_project(
+            connection,
+            mr,
+            refs,
+            self.diff_project(connection, project),
+        )
+        .await
+    }
+
+    async fn prepare_git_cache_with_project(
+        &self,
+        connection: &Connection,
+        mr: &ReviewRequest,
+        refs: &DiffRefs,
+        project: impl std::future::Future<Output = AppResult<RemoteProject>>,
     ) -> AppResult<()> {
         validate_sha(&refs.base_sha)?;
         validate_sha(&refs.head_sha)?;
@@ -5615,15 +5703,7 @@ impl GitLabService {
             )
             .await?;
         }
-        let project_response = self
-            .request(
-                connection,
-                Method::GET,
-                &format!("projects/{project_id}"),
-                None,
-            )
-            .await?;
-        let project: RemoteProject = project_response.json().await?;
+        let project = project.await?;
         let authentication_target = Url::parse(&connection.base_url)?;
         let transport = self
             .authentication(connection, &authentication_target)

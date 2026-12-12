@@ -3266,12 +3266,13 @@ describe("ReviewPanel", () => {
     const load = vi
       .spyOn(client, "getReviewDiff")
       .mockImplementation(async () => structuredClone(snapshot));
-    const patches = vi
-      .spyOn(client, "getReviewDiffFilePatch")
-      .mockImplementation(
-        async (_connection, _project, _iid, _old, path, context) =>
-          `@@ -1,3 +1,3 @@\n ${context === 23 ? "expanded context" : "context"}\n-old\n+new ${path}`,
-      );
+    const patches = vi.spyOn(client, "getReviewDiffFilePatch").mockImplementation(
+      async (_connection, _project, _iid, _old, path) =>
+        `@@ -1,5 +1,5 @@\n context\n-old\n+new ${path}\n three\n four\n five`,
+    );
+    const context = vi.spyOn(client, "getReviewDiffFileContext").mockResolvedValue({
+      oldStart: 6, newStart: 6, lines: ["expanded context"], totalLines: 6,
+    });
     render(<ReviewPanel />);
     await screen.findByRole("heading", { name: mergeRequest.title });
     await userEvent.click(screen.getByRole("tab", { name: "Changes" }));
@@ -3282,18 +3283,11 @@ describe("ReviewPanel", () => {
     await userEvent.click(
       screen.getByRole("button", { name: "Show 20 lines after this hunk" }),
     );
-    await waitFor(() =>
-      expect(patches).toHaveBeenLastCalledWith(
-        "gitlab-1",
-        "42",
-        "7",
-        "src/second.ts",
-        "src/second.ts",
-        23,
-        { mode: "target" },
-        snapshot.refs,
-      ),
-    );
+    await waitFor(() => expect(context).toHaveBeenLastCalledWith(
+      "gitlab-1", "42", snapshot.refs, "src/second.ts",
+      { oldStart: 6, newStart: 6, length: null, direction: "after" },
+    ));
+    expect(patches).toHaveBeenLastCalledWith("gitlab-1", "42", "7", "src/second.ts", "src/second.ts", 3, { mode: "target" }, snapshot.refs);
     await userEvent.click(
       screen.getByRole("button", { name: "Comment on new line 2" }),
     );
@@ -3312,6 +3306,8 @@ describe("ReviewPanel", () => {
         screen.getByRole("button", { name: "Refresh diff" }),
       ).toBeEnabled(),
     );
+    expect(context).toHaveBeenCalledOnce();
+    expect(screen.getAllByText("expanded context")).toHaveLength(2);
     expect(patches).toHaveBeenCalledTimes(calls);
     expect(screen.getByLabelText("Inline comment")).toHaveValue(
       "Keep this draft",
@@ -3397,42 +3393,30 @@ describe("ReviewPanel", () => {
     );
   });
 
-  it("widens the local patch when a hunk context control is used", async () => {
+  it("reads a pinned context window without requesting another full file patch", async () => {
     const client = configuredClient();
-    const patch = vi
-      .spyOn(client, "getReviewDiffFilePatch")
-      .mockResolvedValue(
-        "@@ -1,4 +1,4 @@\n expanded context only\n context\n-old\n+new",
-      );
+    const source = await client.getReviewDiff();
+    source.files[0].patch = "@@ -1,5 +1,5 @@\n context\n-old\n+new\n three\n four\n five";
+    vi.spyOn(client, "getReviewDiff").mockResolvedValue(source);
+    const patch = vi.spyOn(client, "getReviewDiffFilePatch");
+    const context = vi.spyOn(client, "getReviewDiffFileContext").mockResolvedValue({
+      oldStart: 6, newStart: 6, lines: ["expanded context only"], totalLines: 6,
+    });
     render(<ReviewPanel />);
     await screen.findByRole("heading", { name: "Add local large-MR review" });
-
     await userEvent.click(screen.getByRole("tab", { name: "Changes" }));
-    await userEvent.click(
-      await screen.findByRole("button", {
-        name: "Show 20 lines after this hunk",
-      }),
-    );
-
-    await waitFor(() =>
-      expect(patch).toHaveBeenCalledWith(
-        "gitlab-1",
-        "42",
-        "7",
-        "src/main.ts",
-        "src/main.ts",
-        23,
-        { mode: "target" },
-        {
-          baseSha: "a".repeat(40),
-          startSha: "a".repeat(40),
-          headSha: "b".repeat(40),
-        },
-      ),
-    );
-    expect(
-      (await screen.findAllByText("expanded context only"))[0],
-    ).toBeVisible();
+    await userEvent.click(await screen.findByRole("button", { name: "Show 20 lines after this hunk" }));
+    expect(context).toHaveBeenCalledWith("gitlab-1", "42", {
+      baseSha: "a".repeat(40), startSha: "a".repeat(40), headSha: "b".repeat(40),
+    }, "src/main.ts", { oldStart: 6, newStart: 6, length: null, direction: "after" });
+    expect((await screen.findAllByText("expanded context only"))[0]).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Show 20 lines/ })).toBeNull();
+    expect(patch).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Find in diff" }));
+    const field = screen.getByRole("search").querySelector("input")!;
+    fireEvent.change(field, { target: { value: "expanded context only" } });
+    await waitFor(() => expect(document.querySelector("[data-diff-find-current]"))
+      .toHaveTextContent("expanded context only"));
   });
 
   it("saves a self-hosted OAuth connection without exposing a token", async () => {

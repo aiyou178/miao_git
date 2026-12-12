@@ -42,7 +42,7 @@ export function WebsitePatch({ review: initial, pageId, onExit, onWebsite, activ
   return <Changes active={active} website={{snapshot, historical, links:review.links, open:onWebsite, drafts:drafts.current,requests:requests.current}} continuous detail={review.detail} diff={diff}
     selection={diff.selection} selectedFile={diff.files[0] ?? null} patch={diff.files[0]?.patch ?? ""}
     discussions={threads} commits={[]} versions={review.history.slice(1).map(id => ({id, headCommitSha:id.replace(/^web:/,""), baseCommitSha:"", startCommitSha:"", current:false}))}
-    expandRequestId={null} canExpandContext={false} busy={busy ? "diff" : null} refreshing={busy === "refresh"} refreshEnabled refreshError={error}
+    expandRequestId={null} busy={busy ? "diff" : null} refreshing={busy === "refresh"} refreshEnabled refreshError={error}
     onRefresh={() => void change(diff.selection,true)} onExit={onExit} onSelectionChange={selection => void change(selection)}
-    onExpandContext={() => {}} onSelect={() => {}} onPublished={thread => setThreads(values => [...values.filter(v => v.id !== thread.id), thread])} />;
+    onSelect={() => {}} onPublished={thread => setThreads(values => [...values.filter(v => v.id !== thread.id), thread])} />;
 }
