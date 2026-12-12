@@ -307,6 +307,10 @@ pub enum Resource {
     Files {
         ignore: bool,
     },
+    ContextPage {
+        path: String,
+        gap: crate::review::context::Gap,
+    },
     Context {
         path: String,
         lines: usize,
@@ -394,6 +398,7 @@ pub async fn resource(
     }
     let path = match request {
         Resource::Location { path, .. }
+        | Resource::ContextPage { path, .. }
         | Resource::Context { path, .. }
         | Resource::Markdown { path }
         | Resource::Image { path, .. } => path,
@@ -537,6 +542,13 @@ pub async fn resource(
         return image_response(&bytes, path, side);
     }
     let new = fetch(false).await?;
+    // The post-image has already passed the snapshot's Git blob check.
+    if let Resource::ContextPage { gap, .. } = request {
+        return gap
+            .read(&new)
+            .map(|page| json!(page))
+            .map_err(|e| e.to_string());
+    }
     let new = std::str::from_utf8(&new)
         .map_err(|_| "Not a UTF-8 file")?
         .to_owned();

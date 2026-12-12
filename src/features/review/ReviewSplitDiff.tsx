@@ -11,8 +11,8 @@ import {
   type RefObject,
   type WheelEvent as ReactWheelEvent,
 } from "react";
-import { diffWordsWithSpace } from "diff";
-import { ArrowDown, ArrowUp, Loader2 } from "lucide-react";
+import { diffWordsWithSpace, type Change } from "diff";
+import { ContextBar, contextRows, useContextControls, type ContextProps, type Gap } from "./DiffContext";
 import hljs from "highlight.js/lib/core";
 import bash from "highlight.js/lib/languages/bash";
 import cpp from "highlight.js/lib/languages/cpp";
@@ -69,6 +69,9 @@ export interface SplitDiffRow {
   oldKind: LineKind;
   newKind: LineKind;
   label?: string;
+  range?: { oldStart: number; newStart: number; oldEnd: number; newEnd: number };
+  gap?: Gap;
+  eof?: boolean;
 }
 
 export interface SplitDiffInlineThread {
@@ -100,6 +103,7 @@ export function parseUnifiedDiff(patch: string): SplitDiffRow[] {
   const rows: SplitDiffRow[] = [];
   let oldLine = 0;
   let newLine = 0;
+  let header: SplitDiffRow | undefined;
   let pendingOld: PendingLine[] = [];
   let pendingNew: PendingLine[] = [];
 
@@ -124,12 +128,14 @@ export function parseUnifiedDiff(patch: string): SplitDiffRow[] {
   };
 
   for (const rawLine of patch.replaceAll("\r\n", "\n").split("\n")) {
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(rawLine);
+    const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(rawLine);
     if (hunk) {
       flushChanges();
-      oldLine = Number(hunk[1]);
-      newLine = Number(hunk[2]);
-      rows.push({
+      const oldCount = Number(hunk[2] ?? 1), newCount = Number(hunk[4] ?? 1);
+      oldLine = Number(hunk[1]) + Number(oldCount === 0);
+      newLine = Number(hunk[3]) + Number(newCount === 0);
+      header = {
+        range: { oldStart: oldLine, newStart: newLine, oldEnd: oldLine + oldCount, newEnd: newLine + newCount },
         key: `hunk:${oldLine}:${newLine}:${rows.length}`,
         kind: "hunk",
         oldLine: null,
@@ -139,9 +145,11 @@ export function parseUnifiedDiff(patch: string): SplitDiffRow[] {
         oldKind: "empty",
         newKind: "empty",
         label: rawLine,
-      });
+      };
+      rows.push(header);
       continue;
     }
+    if (header && rawLine.startsWith("\\ No newline")) header.eof = true;
     if (
       !rows.length ||
       rawLine.startsWith("diff --git ") ||
@@ -179,36 +187,75 @@ export function parseUnifiedDiff(patch: string): SplitDiffRow[] {
   return rows;
 }
 
+// Every nearby file moves when an earlier lazy section changes height. Share
+// one set of observations per list instead of observing all siblings per file.
+const sharedLists = new WeakMap<HTMLElement, {
+  listeners: Set<() => void>;
+  dispose: () => void;
+}>();
+function observeList(root: HTMLElement, update: () => void) {
+  let list = sharedLists.get(root);
+  if (!list) {
+    const listeners = new Set<() => void>();
+    const notify = () => listeners.forEach(listener => listener());
+    const sizes = new ResizeObserver(notify);
+    sizes.observe(root);
+    for (const child of Array.from(root.children)) sizes.observe(child);
+    const children = new MutationObserver(records => {
+      for (const record of records) {
+        record.removedNodes.forEach(child => { if (child instanceof Element) sizes.unobserve(child); });
+        record.addedNodes.forEach(child => { if (child instanceof Element) sizes.observe(child); });
+      }
+      notify();
+    });
+    children.observe(root, { childList: true });
+    root.addEventListener("scroll", notify, { passive: true });
+    list = { listeners, dispose() {
+      children.disconnect();
+      sizes.disconnect();
+      root.removeEventListener("scroll", notify);
+      sharedLists.delete(root);
+    } };
+    sharedLists.set(root, list);
+  }
+  list.listeners.add(update);
+  return () => {
+    list.listeners.delete(update);
+    if (!list.listeners.size) list.dispose();
+  };
+}
+
 export function ReviewSplitDiff({
   path,
   patch,
   selection,
   onSelectLine,
-  canExpandContext = false,
-  contextBusy = false,
+  contextPages,
+  contextLines,
   onExpandContext,
   inlineEditor,
   inlineThreads = EMPTY_INLINE_THREADS,
   scrollRoot,
   findQuery = "",
   findMatch,
-}: {
+}: ContextProps & {
   path: string;
   patch: string;
   selection?: SplitDiffLineSelection | null;
   onSelectLine?: (point: SplitDiffLinePoint, extend: boolean) => void;
-  canExpandContext?: boolean;
-  contextBusy?: boolean;
-  onExpandContext?: () => void;
   inlineEditor?: ReactNode;
   inlineThreads?: SplitDiffInlineThread[];
   scrollRoot?: RefObject<HTMLDivElement>;
   findQuery?: string;
   findMatch?: ReviewDiffFindMatch | null;
 }) {
-  const rows = useMemo(() => parseUnifiedDiff(patch), [patch]);
+  const sourceRows = useMemo(() => parseUnifiedDiff(patch), [patch]);
+  const expandable = !!onExpandContext;
+  const rows = useMemo(() => expandable ? contextRows(sourceRows, contextPages, contextLines) : sourceRows,
+    [sourceRows, contextPages, contextLines, expandable]);
   const language = useMemo(() => languageForPath(path), [path]);
   const viewport = useRef<HTMLDivElement>(null);
+  const controls = useContextControls(viewport, rows, onExpandContext);
   useSplitDiffCopy(viewport, rows, scrollRoot);
   const oldHorizontalScroller = useRef<HTMLDivElement>(null);
   const newHorizontalScroller = useRef<HTMLDivElement>(null);
@@ -262,10 +309,16 @@ export function ReviewSplitDiff({
   const canvasWidth = width;
   const codeColumnWidth = Math.max(80, (canvasWidth - GUTTER_WIDTH * 2) / 2);
   const columns = `${GUTTER_WIDTH}px ${codeColumnWidth}px ${GUTTER_WIDTH}px ${codeColumnWidth}px`;
-  const codeWidths = useMemo(() => ({
-    old: maxCodeWidth(rows.map((row) => row.oldText)),
-    new: maxCodeWidth(rows.map((row) => row.newText)),
-  }), [rows]);
+  const codeWidths = useMemo(() => {
+    let old = 0, next = 0;
+    for (const row of rows) {
+      const width = displayColumns(row.oldText);
+      old = Math.max(old, width);
+      next = Math.max(next, row.oldText === row.newText ? width : displayColumns(row.newText));
+    }
+    const pixels = (columns: number) => Math.ceil(columns * MONOSPACE_CHARACTER_WIDTH + CODE_HORIZONTAL_PADDING);
+    return { old: pixels(old), new: pixels(next) };
+  }, [rows]);
   const oldContentWidth = Math.max(
     codeColumnWidth,
     codeWidths.old,
@@ -344,7 +397,7 @@ export function ReviewSplitDiff({
     }> = [];
     const oldRows = new Map<number, number>();
     const newRows = new Map<number, number>();
-    rows.forEach((row, index) => {
+    if (inlineThreads.length) rows.forEach((row, index) => {
       if (row.oldLine != null) oldRows.set(row.oldLine, index);
       if (row.newLine != null) newRows.set(row.newLine, index);
     });
@@ -433,14 +486,7 @@ export function ReviewSplitDiff({
       setHeight(root.clientHeight || 480);
     };
     update();
-    root.addEventListener('scroll', update, { passive: true });
-    const observer = new ResizeObserver(update);
-    observer.observe(root);
-    observer.observe(element);
-    // A preceding lazy file can grow without resizing this viewport or the
-    // scroll root. Its new height still changes our visible row range.
-    Array.from(root.children).forEach((child) => observer.observe(child));
-    return () => { root.removeEventListener('scroll', update); observer.disconnect(); };
+    return observeList(root, update);
   }, [scrollRoot, layout.totalHeight, nearSharedViewport]);
   const renderSharedRows = !scrollRoot || nearSharedViewport;
   const start = renderSharedRows
@@ -509,9 +555,12 @@ export function ReviewSplitDiff({
     setScrollTop(element.scrollTop);
   });
 
+  // Opening or moving a draft should reveal it. Inserting context above an
+  // existing draft must leave the reader at the expanded gap.
+  const editorAnchor = hasEditor && selection ? selection.end : null;
   useLayoutEffect(() => {
     const element = viewport.current;
-    if (!element || !hasEditor) return;
+    if (!element || !editorAnchor) return;
     if (scrollRoot?.current) {
       const root = scrollRoot.current;
       const bottom = element.getBoundingClientRect().top + editorTop + INLINE_EDITOR_HEIGHT;
@@ -527,7 +576,7 @@ export function ReviewSplitDiff({
       );
       setScrollTop(element.scrollTop);
     }
-  }, [editorTop, hasEditor, scrollRoot]);
+  }, [editorAnchor?.side, editorAnchor?.oldLine, editorAnchor?.newLine, scrollRoot]);
 
   if (!rows.length)
     return (
@@ -585,9 +634,7 @@ export function ReviewSplitDiff({
                 newScrollLeft={newScrollLeft}
                 selected={rowInSelection(row, selection)}
                 onSelectLine={onSelectLine}
-                canExpandContext={canExpandContext}
-                contextBusy={contextBusy}
-                onExpandContext={onExpandContext}
+                controls={row.kind === "hunk" ? controls : undefined}
                 findQuery={findQuery}
                 findMatch={findMatch}
               />
@@ -664,16 +711,6 @@ export function ReviewSplitDiff({
   );
 }
 
-function maxCodeWidth(lines: string[]) {
-  const columns = lines.reduce(
-    (maximum, line) => Math.max(maximum, displayColumns(line)),
-    0,
-  );
-  return Math.ceil(
-    columns * MONOSPACE_CHARACTER_WIDTH + CODE_HORIZONTAL_PADDING,
-  );
-}
-
 function displayColumns(value: string) {
   let columns = 0;
   for (const character of value) {
@@ -703,9 +740,7 @@ const SplitRow = memo(function SplitRow({
   newScrollLeft,
   selected,
   onSelectLine,
-  canExpandContext,
-  contextBusy,
-  onExpandContext,
+  controls,
   findQuery,
   findMatch,
 }: {
@@ -717,49 +752,28 @@ const SplitRow = memo(function SplitRow({
   newScrollLeft: number;
   selected: boolean;
   onSelectLine?: (point: SplitDiffLinePoint, extend: boolean) => void;
-  canExpandContext: boolean;
-  contextBusy: boolean;
-  onExpandContext?: () => void;
+  controls?: ReturnType<typeof useContextControls>;
   findQuery: string;
   findMatch?: ReviewDiffFindMatch | null;
 }) {
+  const parts = useMemo(() => {
+    if (row.oldKind !== "removed" || row.newKind !== "added" ||
+        row.oldText.length + row.newText.length > 4096) return;
+    // Compare a pair once. A wholesale replacement should never block scrolling.
+    return diffWordsWithSpace(row.oldText, row.newText, { maxEditLength: 128 });
+  }, [row]);
+  const sharedHighlight = useMemo(() => row.oldKind === "context"
+    ? highlighted(row.oldText, language) : undefined, [row, language]);
   if (row.kind === "hunk") {
     return (
       <div
         className="gitlab-diff-hunk absolute left-0 right-0 flex items-center gap-1 px-2 font-mono text-xs"
         style={{ top, height: ROW_HEIGHT }}
       >
-        {canExpandContext && onExpandContext && (
-          <button
-            className="gitlab-diff-context-button"
-            disabled={contextBusy}
-            aria-label="Show 20 lines before this hunk"
-            onClick={onExpandContext}
-          >
-            {contextBusy ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <ArrowUp className="h-3 w-3" />
-            )}
-            <span>Show lines before</span>
-          </button>
-        )}
-        {canExpandContext && onExpandContext && (
-          <button
-            className="gitlab-diff-context-button"
-            disabled={contextBusy}
-            aria-label="Show 20 lines after this hunk"
-            onClick={onExpandContext}
-          >
-            <ArrowDown className="h-3 w-3" />
-            <span>Show lines after</span>
-          </button>
-        )}
-        <span className="min-w-0 flex-1 truncate px-1">{row.label}</span>
+        {controls && <ContextBar row={row} controls={controls} />}
       </div>
     );
   }
-  const pairedChange = row.oldKind === "removed" && row.newKind === "added";
   const oldPoint =
     row.oldLine == null
       ? null
@@ -800,7 +814,7 @@ const SplitRow = memo(function SplitRow({
         line={row.oldLine}
         kind={row.oldKind}
         language={language}
-        pairedText={pairedChange ? row.newText : undefined}
+        parts={parts} sharedHighlight={sharedHighlight}
         side="old"
         scrollLeft={oldScrollLeft}
         findQuery={findQuery}
@@ -825,7 +839,7 @@ const SplitRow = memo(function SplitRow({
         line={row.newLine}
         kind={row.newKind}
         language={language}
-        pairedText={pairedChange ? row.oldText : undefined}
+        parts={parts} sharedHighlight={sharedHighlight}
         side="new"
         scrollLeft={newScrollLeft}
         findQuery={findQuery}
@@ -879,12 +893,19 @@ function LineNumber({
   );
 }
 
+function highlighted(text: string, language?: string) {
+  if (!text) return "\u00a0";
+  if (!language || text.length > 4096) return text;
+  return <span dangerouslySetInnerHTML={{ __html: hljs.highlight(text, { language, ignoreIllegals: true }).value }} />;
+}
+
 function CodeCell({
   text,
   line,
   kind,
   language,
-  pairedText,
+  parts,
+  sharedHighlight,
   side,
   scrollLeft,
   findQuery,
@@ -894,7 +915,8 @@ function CodeCell({
   line: number | null;
   kind: LineKind;
   language?: string;
-  pairedText?: string;
+  parts?: Change[];
+  sharedHighlight?: ReactNode;
   side: "old" | "new";
   scrollLeft: number;
   findQuery: string;
@@ -921,11 +943,7 @@ function CodeCell({
       if (offset < text.length) fragments.push(text.slice(offset));
       return fragments;
     }
-    if (pairedText != null) {
-      const parts =
-        side === "old"
-          ? diffWordsWithSpace(text, pairedText)
-          : diffWordsWithSpace(pairedText, text);
+    if (parts) {
       return parts
         .filter((part) => (side === "old" ? !part.added : !part.removed))
         .map((part, index) => (
@@ -939,17 +957,8 @@ function CodeCell({
           </span>
         ));
     }
-    if (!text) return "\u00a0";
-    if (!language) return text;
-    return (
-      <span
-        dangerouslySetInnerHTML={{
-          __html: hljs.highlight(text, { language, ignoreIllegals: true })
-            .value,
-        }}
-      />
-    );
-  }, [activeFindStart, findQuery, language, pairedText, side, text]);
+    return sharedHighlight ?? highlighted(text, language);
+  }, [activeFindStart, findQuery, language, parts, sharedHighlight, side, text]);
   const className = `gitlab-diff-code gitlab-diff-${kind}`;
   const renderedContent = (
     <span

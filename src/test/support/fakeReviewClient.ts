@@ -850,6 +850,7 @@ export class FakeReviewClient implements ReviewClient {
       ],
     };
   }
+  getReviewDiffFileContext: ReviewClient["getReviewDiffFileContext"] = async () => { throw new Error("Context not configured"); };
   async getReviewDiffFilePatch(
     _connectionId: string,
     _projectId: string,

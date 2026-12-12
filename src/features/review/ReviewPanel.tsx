@@ -16,7 +16,11 @@ import { ReviewCommentTextarea } from "./ReviewCommentTextarea";
 import { ViewFileButton } from "./ViewFileButton";
 import { ReviewViewedButton } from "./ReviewViewedButton";
 import { useDiffNavigation } from "./useDiffNavigation";
-import { useDiffPreparation, diffPreparationFileKey } from "./useDiffPreparation";
+import { useDiffPreparation } from "./useDiffPreparation";
+import {
+  ContextBar, contextProps, contextRows, useContextControls, useDiffContext,
+  type ContextPages, type ContextProps, type ExpandContext,
+} from "./DiffContext";
 import {
   useCallback,
   useEffect,
@@ -154,8 +158,6 @@ type DetailTab =
   "overview" | "commits" | "pipelines" | "changes" | "discussions";
 type MergeRequestListState = ReviewMergeRequestListStatus;
 const DEFAULT_DIFF_CONTEXT_LINES = 3;
-const DIFF_CONTEXT_STEP = 20;
-const MAX_DIFF_CONTEXT_LINES = 10_000;
 const OPERATION_NOTICE_TIMEOUT_MS = 5_000;
 const OPERATION_ERROR_TIMEOUT_MS = 5_000;
 const ACTIVE_PIPELINE_REFRESH_MS = 10_000;
@@ -366,9 +368,6 @@ export function ReviewPanel({
   const diffRefreshRequest = useRef<number | null>(null);
   const [diffRefreshing, setDiffRefreshing] = useState(false);
   const [diffRefreshError, setDiffRefreshError] = useState<string | null>(null);
-  const [patchContextLines, setPatchContextLines] = useState(
-    DEFAULT_DIFF_CONTEXT_LINES,
-  );
   const [tab, setTab] = useState<DetailTab>(
     restoredWorkspaceLocation?.tab ?? "overview",
   );
@@ -976,7 +975,6 @@ export function ReviewPanel({
     setSelectedFile(null);
     setPatch("");
     setPatchCache({});
-    setPatchContextLines(DEFAULT_DIFF_CONTEXT_LINES);
     const nextTab = routed ? "changes" : (restored?.tab ?? "overview");
     setTab(nextTab);
     pendingRestoredTabLoad.current =
@@ -1238,7 +1236,6 @@ export function ReviewPanel({
       );
       setSelectedFile(first);
       setPatch(first?.patch ?? "");
-      setPatchContextLines(DEFAULT_DIFF_CONTEXT_LINES);
       // Publish the catalog before waiting for a selected file. Continuous
       // views use their visible-first queue and must not fetch it twice here.
       if (!webLayout && first && first.patch == null && !first.binary && !first.tooLarge && !isUnchangedRename(first)) {
@@ -1338,7 +1335,6 @@ export function ReviewPanel({
     const cached = file.patch ?? patchCache[cacheKey];
     setSelectedFile(file);
     setPatch(cached ?? "");
-    setPatchContextLines(DEFAULT_DIFF_CONTEXT_LINES);
     if (cached != null) return;
     if (!detail || file.binary || file.tooLarge) return;
     setBusy("patch");
@@ -1356,50 +1352,6 @@ export function ReviewPanel({
       if (generation !== diffLoadGeneration.current) return;
       setPatch(value);
       setPatchCache((current) => ({ ...current, [cacheKey]: value }));
-    } catch (reason) {
-      if (generation === diffLoadGeneration.current)
-        setError(formatError(reason));
-    } finally {
-      if (generation === diffLoadGeneration.current) setBusy(null);
-    }
-  };
-
-  const expandPatchContext = async () => {
-    const generation = diffLoadGeneration.current;
-    if (
-      !detail ||
-      !selectedFile ||
-      selectedFile.binary ||
-      selectedFile.tooLarge ||
-      !diff
-    )
-      return;
-    const nextContextLines = Math.min(
-      MAX_DIFF_CONTEXT_LINES,
-      patchContextLines + DIFF_CONTEXT_STEP,
-    );
-    if (nextContextLines === patchContextLines) return;
-    const cacheKey = diffPatchCacheKey(selectedFile, nextContextLines, diff);
-    setBusy("patch-context");
-    try {
-      const cached = patchCache[cacheKey];
-      const value =
-        cached ??
-        (await reviewClient.getReviewDiffFilePatch(
-          detail.connectionId,
-          detail.projectId,
-          detail.iid,
-          selectedFile.oldPath,
-          selectedFile.newPath,
-          nextContextLines,
-          diffSelection,
-          diff.refs,
-        ));
-      if (generation !== diffLoadGeneration.current) return;
-      setPatch(value);
-      setPatchContextLines(nextContextLines);
-      if (cached == null)
-        setPatchCache((current) => ({ ...current, [cacheKey]: value }));
     } catch (reason) {
       if (generation === diffLoadGeneration.current)
         setError(formatError(reason));
@@ -2783,10 +2735,6 @@ export function ReviewPanel({
                     patch={patch}
                     busy={busy}
                     expandRequestId={diffExpansionRequestId}
-                    canExpandContext={
-                      patchContextLines < MAX_DIFF_CONTEXT_LINES
-                    }
-                    onExpandContext={() => void expandPatchContext()}
                     onSelectionChange={(selection) =>
                       void loadSelectedDiff(selection).catch((reason) => {
                         setError(formatError(reason));
@@ -6190,8 +6138,6 @@ export function Changes({
   patch,
   busy,
   expandRequestId,
-  canExpandContext,
-  onExpandContext,
   onSelectionChange,
   onSelect,
   onPublished,
@@ -6216,8 +6162,6 @@ export function Changes({
   patch: string;
   busy: string | null;
   expandRequestId: string | null;
-  canExpandContext: boolean;
-  onExpandContext: () => void;
   onSelectionChange: (selection: ReviewDiffSelection) => void;
   onSelect: (file: DiffFile) => void;
   onPublished: (discussion: ReviewThread) => void;
@@ -6229,8 +6173,10 @@ export function Changes({
   });
   const diff = useMemo(() => initialDiff ? { ...initialDiff, files: preparation.files } : null,
     [initialDiff, preparation.files]);
+  const { opened, expand } = useDiffContext(detail.connectionId, detail.projectId, diff, website?.snapshot);
   const selectedFile = initialSelectedFile && (preparation.files.find(file =>
     diffFileKey(file) === diffFileKey(initialSelectedFile)) ?? initialSelectedFile);
+  const singleContext = selectedFile ? contextProps(selectedFile, expand, opened[diffFileKey(selectedFile)]) : {};
   const [expanded, setExpanded] = useState(true);
   const continuousRoot = useRef<HTMLDivElement>(null);
   const continuousFiles = useRef(new Map<string, HTMLElement>());
@@ -6738,9 +6684,9 @@ export function Changes({
   const findIndex = useMemo(
     () =>
       findOpen && findHasQuery && findIndexKey === findDiffKey
-        ? buildDiffFindIndex(filteredFiles, findPatches)
+        ? buildDiffFindIndex(filteredFiles, findPatches, opened)
         : [],
-    [filteredFiles, findDiffKey, findIndexKey, findPatches, findOpen, findHasQuery],
+    [filteredFiles, findDiffKey, findIndexKey, findPatches, findOpen, findHasQuery, opened],
   );
   const findMatches = useMemo(
     () => diffFindMatches(findIndex, findQuery, viewMode),
@@ -7383,10 +7329,9 @@ export function Changes({
                   initial={index === 0}
                   register={registerContinuousFile}
                   loadInitialPatch={website ? undefined : preparation.requestPatch}
-                  indexedPatch={
-                    (findIndexKey === findDiffKey ? findPatches[diffFileKey(file)] : undefined) ??
-                    preparation.patches[diffPreparationFileKey(file)]
-                  }
+                  indexedPatch={findIndexKey === findDiffKey ? findPatches[diffFileKey(file)] : undefined}
+                  expand={expand}
+                  contextPages={opened[diffFileKey(file)]}
                   findQuery={findOpen ? findQuery : ""}
                   findMatch={
                     findOpen &&
@@ -7585,6 +7530,7 @@ export function Changes({
                     </div>
                   ) : viewMode === "side-by-side" ? (
                     <ReviewSplitDiff
+                      key={diffPatchCacheKey(selectedFile, DEFAULT_DIFF_CONTEXT_LINES, diff)}
                       path={selectedFile.newPath}
                       patch={patch}
                       findQuery={findOpen ? findQuery : ""}
@@ -7608,9 +7554,7 @@ export function Changes({
                               )
                           : undefined
                       }
-                      canExpandContext={canExpandContext}
-                      contextBusy={busy === "patch-context"}
-                      onExpandContext={onExpandContext}
+                      {...singleContext}
                       inlineThreads={diff.commentable ? inlineThreads : []}
                       inlineEditor={
                         diff.commentable && commentPosition != null ? (
@@ -7627,6 +7571,8 @@ export function Changes({
                     />
                   ) : (
                     <UnifiedDiff
+                      key={diffPatchCacheKey(selectedFile, DEFAULT_DIFF_CONTEXT_LINES, diff)}
+                      {...singleContext}
                       patch={patch}
                       findQuery={findOpen ? findQuery : ""}
                       findMatch={
@@ -7672,6 +7618,8 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   initial,
   register,
   indexedPatch,
+  expand,
+  contextPages,
   loadInitialPatch,
   findQuery,
   findMatch,
@@ -7693,6 +7641,8 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   initial: boolean;
   register: (file: DiffFile, element: HTMLElement | null) => void;
   indexedPatch?: string;
+  expand: ExpandContext;
+  contextPages?: ContextProps["contextPages"];
   loadInitialPatch?: (file: DiffFile) => Promise<string>;
   findQuery: string;
   findMatch: ReviewDiffFindMatch | null;
@@ -7710,7 +7660,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   const [patch, setPatch] = useState<string | null>(
     file.patch ?? indexedPatch ?? null,
   );
-  const [context, setContext] = useState(DEFAULT_DIFF_CONTEXT_LINES);
+  const fileContext = contextProps(file, expand, contextPages);
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
   const [viewedBusy, setViewedBusy] = useState(false);
@@ -7734,11 +7684,10 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   useEffect(() => {
     if (
       indexedPatch != null &&
-      context === DEFAULT_DIFF_CONTEXT_LINES &&
       revision === 0
     )
       setPatch(indexedPatch);
-  }, [context, indexedPatch, revision]);
+  }, [indexedPatch, revision]);
   useEffect(() => {
     const element = host.current;
     if (!element) return;
@@ -7763,7 +7712,6 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
     if (
       !file.binary && !(renderedImage && isImageDiffFile(file)) &&
       (file.patch != null || indexedPatch != null) &&
-      context === DEFAULT_DIFF_CONTEXT_LINES &&
       revision === 0
     ) {
       setBusy(false);
@@ -7800,13 +7748,13 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
           setBlobs(next);setImageErrors(errors);
         }
       } else {
-        const next = website ? await reviewClient.websiteResource(website.snapshot, "context", {path:file.newPath, lines:context, ignore:!!diff.selection.ignoreWhitespace}) : context === DEFAULT_DIFF_CONTEXT_LINES && revision === 0 && loadInitialPatch ? await loadInitialPatch(file) : await reviewClient.getReviewDiffFilePatch(
+        const next = website ? await reviewClient.websiteResource(website.snapshot, "context", {path:file.newPath, lines:DEFAULT_DIFF_CONTEXT_LINES, ignore:!!diff.selection.ignoreWhitespace}) : loadInitialPatch ? await loadInitialPatch(file) : await reviewClient.getReviewDiffFilePatch(
           detail.connectionId,
           detail.projectId,
           detail.iid,
           file.oldPath,
           file.newPath,
-          context,
+          DEFAULT_DIFF_CONTEXT_LINES,
           diff.selection,
           diff.refs,
         );
@@ -7827,7 +7775,6 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
     visible,
     renderedImage,
     collapsed,
-    context,
     revision,
     detail.connectionId,
     detail.projectId,
@@ -7857,8 +7804,8 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
       })),
     [discussions, file, diff],
   );
-  const selectWebLine = (point: SplitDiffLinePoint, extend: boolean) => setPosition(current =>
-    extend && current?.start.side === point.side ? {start: current.start, end: point} : {start:point,end:point});
+  const selectLine = useCallback((point: SplitDiffLinePoint, extend: boolean) => setPosition(current =>
+    extend && current?.start.side === point.side ? {start: current.start, end: point} : {start:point,end:point}), []);
   const webEditor = website && position && !website.historical && (diff.commentable ? <InlineCommentComposer website={website} detail={detail} diff={diff} file={file} selection={position} onPublished={onPublished} onCancel={() => setPosition(null)} /> : <button className="secondary-button m-2 text-xs" onClick={async () => {
     const [start,end] = orderedDiffSelection(position);
     try { website.open(await reviewClient.websiteResource(website.snapshot, "location", {path:file.newPath, side:start.side, start:diffPointCoordinate(start), end:diffPointCoordinate(end)})); }
@@ -7969,7 +7916,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
           <MarkdownRenderedDiff cacheKey={JSON.stringify([website.snapshot,file.newPath])} oldPath={file.oldPath} newPath={file.newPath}
             loadDiff={() => reviewClient.websiteResource(website.snapshot, "markdown", {path:file.newPath})}
             loadImage={async (path,side) => (await reviewClient.websiteResource(website.snapshot, "image", {path,side})).dataUrl}
-            repoLinkBase={website.links} onOpenLink={website.open} commentable={!website.historical} selection={position} onSelectLine={website.historical ? undefined : selectWebLine} inlineThreads={diff.commentable ? threads : []} inlineEditor={webEditor} />
+            repoLinkBase={website.links} onOpenLink={website.open} commentable={!website.historical} selection={position} onSelectLine={website.historical ? undefined : selectLine} inlineThreads={diff.commentable ? threads : []} inlineEditor={webEditor} />
         ) : renderedMarkdown && isMarkdownDiffFile(file) ? (
           <MergeRequestMarkdownDiff
             detail={detail}
@@ -7977,16 +7924,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
             file={file}
             commentable={diff.commentable}
             selection={position}
-            onSelectLine={
-              diff.commentable
-                ? (point, extend) =>
-                    setPosition((current) =>
-                      extend && current?.start.side === point.side
-                        ? { start: current.start, end: point }
-                        : { start: point, end: point },
-                    )
-                : undefined
-            }
+            onSelectLine={diff.commentable ? selectLine : undefined}
             inlineThreads={diff.commentable ? threads : []}
             inlineEditor={
               diff.commentable && position ? (
@@ -8007,10 +7945,11 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
           </div>
         ) : viewMode === "unified" ? (
           <UnifiedDiff
+            {...fileContext}
             patch={patch}
             findQuery={findQuery}
             findMatch={findMatch}
-            onSelectLine={website && !website.historical ? selectWebLine : undefined}
+            onSelectLine={website && !website.historical ? selectLine : undefined}
             inlineEditor={webEditor}
             inlineThreads={website && diff.commentable ? threads : []}
             selection={position}
@@ -8023,24 +7962,9 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
             selection={position}
             findQuery={findQuery}
             findMatch={findMatch}
-            onSelectLine={
-              diff.commentable
-                ? (point, extend) =>
-                    setPosition((current) =>
-                      extend && current?.start.side === point.side
-                        ? { start: current.start, end: point }
-                        : { start: point, end: point },
-                    )
-                : website && !website.historical ? selectWebLine : undefined
-            }
+            onSelectLine={diff.commentable || (website && !website.historical) ? selectLine : undefined}
             inlineThreads={diff.commentable ? threads : []}
-            canExpandContext={context < MAX_DIFF_CONTEXT_LINES}
-            contextBusy={busy}
-            onExpandContext={() =>
-              setContext((value) =>
-                Math.min(MAX_DIFF_CONTEXT_LINES, value + DIFF_CONTEXT_STEP),
-              )
-            }
+            {...fileContext}
             inlineEditor={
               website ? webEditor : diff.commentable && position ? (
                 <InlineCommentComposer
@@ -8669,13 +8593,16 @@ function NoteActions({
 
 export function UnifiedDiff({
   patch,
+  contextPages,
+  contextLines,
+  onExpandContext,
   findQuery = "",
   findMatch,
   onSelectLine,
   selection,
   inlineEditor,
   inlineThreads,
-}: {
+}: ContextProps & {
   patch: string;
   findQuery?: string;
   findMatch?: ReviewDiffFindMatch | null;
@@ -8684,8 +8611,12 @@ export function UnifiedDiff({
   inlineEditor?: ReactNode;
   inlineThreads?: SplitDiffInlineThread[];
 }) {
-  const rows = useMemo(() => parseUnifiedDiff(patch), [patch]);
+  const source = useMemo(() => parseUnifiedDiff(patch), [patch]);
+  const enabled = !!onExpandContext;
+  const rows = useMemo(() => enabled ? contextRows(source, contextPages, contextLines) : source,
+    [source, contextPages, contextLines, enabled]);
   const root = useRef<HTMLDivElement>(null);
+  const controls = useContextControls(root, rows, onExpandContext);
   useDiffNavigation(root, findMatch?.id ?? null, () => {
     root.current
       ?.querySelector<HTMLElement>("[data-diff-find-current='true']")
@@ -8707,9 +8638,9 @@ export function UnifiedDiff({
           return [
             <div
               key={row.key}
-              className="gitlab-diff-hunk gitlab-unified-hunk px-3"
+              className="gitlab-diff-hunk gitlab-unified-hunk sticky left-0 flex items-center gap-1 px-2"
             >
-              {row.label}
+              <ContextBar row={row} controls={controls} />
             </div>,
           ];
         if (row.oldKind === "removed" && row.newKind === "added")
@@ -10597,9 +10528,12 @@ interface DiffFindFile {
 export function buildDiffFindIndex(
   files: DiffFile[],
   patches: Record<string, string>,
+  opened: ContextPages = {},
 ): DiffFindFile[] {
   return files.map(file => {
-    const rows = parseUnifiedDiff(file.patch ?? patches[diffFileKey(file)] ?? "");
+    const key = diffFileKey(file);
+    const source = parseUnifiedDiff(file.patch ?? patches[key] ?? "");
+    const rows = opened[key] ? contextRows(source, opened[key]) : source;
     const cells: DiffFindFile["cells"] = [];
     rows.forEach((row, rowIndex) => {
       if (row.kind !== "line") return;

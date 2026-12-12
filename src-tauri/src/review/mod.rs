@@ -1,3 +1,4 @@
+pub(crate) mod context;
 pub(crate) mod image;
 pub(crate) mod web_sources;
 

@@ -19,6 +19,8 @@ import type {
   ReviewCommit,
   ReviewDiffSelection,
   DiffRefs,
+  DiffContextGap,
+  DiffContextPage,
   ReviewDiffVersionSummary,
   ReviewLabel,
   ReviewMilestone,
@@ -562,6 +564,9 @@ export const reviewClient = {
   ): Promise<DiffFile[]> => invoke("commit_diff_statistics_get", {
     connectionId, projectId, commitSha, ignoreWhitespace,
   }),
+  getReviewDiffFileContext: (
+    connectionId: string, projectId: string, refs: DiffRefs, path: string, gap: DiffContextGap,
+  ): Promise<DiffContextPage> => invoke("diff_file_context", { connectionId, projectId, refs, path, gap }),
   getReviewDiffFilePatch: (
     connectionId: string,
     projectId: string,

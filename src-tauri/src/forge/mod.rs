@@ -280,11 +280,15 @@ impl ForgeService {
             let (r, s) = self.github.diff_spec(id, repo, n).await?;
             (r, s, true)
         } else {
-            let (r, refs, commentable) = self
-                .gitlab
-                .review_snapshot(id, gitlab_id(repo)?, gitlab_id(n)?, Some(selection.clone()))
-                .await?;
-            let repository = self.repository(id, repo).await?;
+            let ((r, refs, commentable), repository) = tokio::try_join!(
+                self.gitlab.review_snapshot(
+                    id,
+                    gitlab_id(repo)?,
+                    gitlab_id(n)?,
+                    Some(selection.clone())
+                ),
+                self.repository(id, repo),
+            )?;
             let spec = FetchSpec {
                 repository,
                 target_branch: r.target_branch.clone(),
@@ -498,8 +502,10 @@ impl ForgeService {
             };
         }
         let (repo, sha) = github::parse_commit_url(url)?;
-        let commit = self.github.commit(id, &repo, &sha).await?;
-        let repository = self.repository(id, &repo).await?;
+        let (commit, repository) = tokio::try_join!(
+            self.github.commit(id, &repo, &sha),
+            self.repository(id, &repo),
+        )?;
         let branch = repository.default_branch.clone();
         let spec = FetchSpec {
             repository,

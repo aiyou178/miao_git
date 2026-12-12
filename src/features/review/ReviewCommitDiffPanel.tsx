@@ -8,6 +8,8 @@ import { ReviewFileTree } from './ReviewFileTree';
 import { UnifiedDiff, type ReviewPanelRouteResult } from './ReviewPanel';
 import { ImageDiffPreview as BinaryDiffPreview, ImagePreviewToggle, imageDiffSides, isImageDiffFile, type ImageErrors } from "./ImageDiffPreview";
 import { ReviewSplitDiff } from './ReviewSplitDiff';
+import { contextProps, useDiffContext } from "./DiffContext";
+import { diffFindFileKey } from "./reviewDiffFind";
 import { useDiffPreparation } from './useDiffPreparation';
 import { diffFileLabel, FileChangeBadge, isUnchangedRename } from './reviewFileChange';
 import {
@@ -45,6 +47,8 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit, onOpenW
   });
   const selected = initialSelected && (preparation.files.find(file =>
     file.oldPath === initialSelected.oldPath && file.newPath === initialSelected.newPath) ?? initialSelected);
+  const { opened, expand } = useDiffContext(request.connectionId, data?.projectId ?? "", data?.diff ?? null, undefined, context);
+  const fileContext = selected ? contextProps(selected, expand, opened[diffFindFileKey(selected.oldPath, selected.newPath)]) : {};
   const keyFor = (value: ReviewCommitDiff, file: DiffFile, lines: number) => JSON.stringify([
     value.commit.id, value.diff.selection.ignoreWhitespace, file.oldPath, file.newPath, lines,
   ]);
@@ -196,8 +200,8 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit, onOpenW
               />
             </div>
             : busy ? <p className="p-6 text-sm text-muted-foreground" role="status">Loading exact local file…</p>
-            : mode === 'unified' ? <UnifiedDiff patch={patch} />
-            : <ReviewSplitDiff key={`${data.commit.id}:${selected.oldPath}:${selected.newPath}`} path={selected.newPath} patch={patch} />}
+            : mode === 'unified' ? <UnifiedDiff {...fileContext} contextLines={context} patch={patch} />
+            : <ReviewSplitDiff {...fileContext} contextLines={context} key={`${data.commit.id}:${selected.oldPath}:${selected.newPath}`} path={selected.newPath} patch={patch} />}
         </div>
       </main>
     </div>

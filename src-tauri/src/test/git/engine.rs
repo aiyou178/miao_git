@@ -77,6 +77,35 @@ async fn common_engine_handles_markdown_renames_deletions_images_and_cached_read
         start_sha: before,
         head_sha: after,
     };
+    let gap = crate::review::context::Gap {
+        old_start: 2,
+        new_start: 2,
+        length: None,
+        direction: crate::review::context::Direction::After,
+    };
+    let page = engine
+        .context(&cache, &refs, "README.md", gap)
+        .await
+        .unwrap();
+    assert_eq!(page.lines, ["", "After"]);
+    assert_eq!(page.total_lines, 3);
+    assert!(engine
+        .context(&cache, &refs, "guide.md", gap)
+        .await
+        .is_err());
+    assert!(engine
+        .context(&cache, &refs, "../README.md", gap)
+        .await
+        .is_err());
+    let mut old = refs.clone();
+    old.head_sha = refs.base_sha.clone();
+    let page = engine.context(&cache, &old, "guide.md", gap).await.unwrap();
+    assert_eq!(page.lines, ["", "Before"]);
+    old.head_sha = "HEAD".into();
+    assert!(engine
+        .context(&cache, &old, "README.md", gap)
+        .await
+        .is_err());
     let shallow = dir.path().join("shallow.git");
     git(
         dir.path(),
