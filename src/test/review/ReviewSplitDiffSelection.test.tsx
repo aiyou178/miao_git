@@ -198,3 +198,44 @@ describe("split diff clipboard", () => {
     expect(setData).not.toHaveBeenCalled();
   });
 });
+
+
+describe("wrapped code copying", () => {
+  it.each(["old", "new"] as const)("copies the %s source with visual wraps excluded and real blank lines retained", side => {
+    const longLine = "\t" + "long_token_".repeat(100);
+    render(<ReviewSplitDiff path="file.txt" patch={`@@ -1,3 +1,3 @@\n ${longLine}\n \n end`} />);
+    const source = cells(side);
+    expect(getComputedStyle(source[0]).whiteSpace).toBe("pre-wrap");
+    expect(getComputedStyle(source[0]).overflowWrap).toBe("anywhere");
+    const { setData } = copyRange(source[0], source[2]);
+    expect(setData).toHaveBeenCalledExactlyOnceWith("text/plain", `${longLine}\n\nend`);
+  });
+
+  it("copies a partial range across wrapped text in either drag direction", () => {
+    const text = "0123456789".repeat(100);
+    render(<ReviewSplitDiff path="file.txt" patch={`@@ -1 +1 @@\n ${text}`} />);
+    const cell = cells("new")[0];
+    const { setData } = copyRange(cell, cell, 42, 178, true);
+    expect(setData).toHaveBeenCalledExactlyOnceWith("text/plain", text.slice(42, 178));
+  });
+});
+
+
+describe("alignment placeholder selection", () => {
+  it.each(["old", "new"] as const)("keeps %s alignment placeholders empty and unselectable while real blank lines remain selectable", side => {
+    const changes = side === "old" ? "-old\n+new\n+extra" : "-old\n-extra\n+new";
+    render(<ReviewSplitDiff path="file.txt" patch={`@@ -1,4 +1,4 @@\n header\n${changes}\n \n footer`} />);
+    press(cells(side)[0]);
+    const placeholder = cells(side).find(cell => !cell.dataset.diffLine)!;
+    expect(placeholder).toBeDefined();
+    expect(placeholder).toBeEmptyDOMElement();
+    expect(getComputedStyle(placeholder).userSelect).toBe("none");
+    const blank = cells(side).find(cell => cell.dataset.diffLine && cell.textContent === "\u00a0")!;
+    expect(blank).toBeDefined();
+    expect(getComputedStyle(blank).userSelect).toBe("text");
+    const source = cells(side).filter(cell => cell.dataset.diffLine);
+    const { setData } = copyRange(source[0], source.at(-1)!);
+    expect(setData).toHaveBeenCalledExactlyOnceWith("text/plain",
+      side === "old" ? "header\nold\n\nfooter" : "header\nnew\n\nfooter");
+  });
+});

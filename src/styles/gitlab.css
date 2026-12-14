@@ -189,7 +189,7 @@
 
 .gitlab-diff-gutter,
 .gitlab-diff-code {
-  height: var(--diff-row-height);
+  min-height: var(--diff-row-height);
   min-width: 0;
   border: 0;
   border-radius: 0;
@@ -205,6 +205,7 @@
   background: var(--diff-gutter-background);
   color: var(--diff-gutter);
   text-align: right;
+  align-self: stretch;
   user-select: none;
 }
 
@@ -217,24 +218,22 @@
   cursor: text;
   -webkit-user-select: text;
   user-select: text;
-  white-space: pre;
-  text-overflow: ellipsis;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  tab-size: 4;
 }
 
 .gitlab-diff-code-content {
-  display: inline-block;
-  min-width: max-content;
+  display: block;
+  min-width: 0;
 }
 
+.gitlab-diff-code.gitlab-diff-empty,
 [data-diff-text-selection-side="old"] .gitlab-diff-code[data-diff-side="new"],
 [data-diff-text-selection-side="new"] .gitlab-diff-code[data-diff-side="old"] {
   -webkit-user-select: none;
   user-select: none;
-}
-
-.gitlab-diff-horizontal-scroll {
-  scrollbar-gutter: stable;
-  overscroll-behavior-x: contain;
 }
 
 .gitlab-diff-row > :nth-child(2) {
@@ -345,9 +344,9 @@
   height: 18px;
   flex-shrink: 0;
   align-items: center;
-  gap: 0.25rem;
-  border-radius: 0.25rem;
-  padding: 0 0.375rem;
+  width: 36px;
+  justify-content: center;
+  border-radius: 0;
   color: var(--diff-context);
 }
 
@@ -600,4 +599,16 @@
   overflow-x: auto;
   color: var(--diff-code);
   white-space: pre-wrap;
+}
+
+button.gitlab-diff-gutter {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+}
+
+button.gitlab-unified-gutter {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
 }
