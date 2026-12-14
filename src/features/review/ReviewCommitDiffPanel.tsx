@@ -1,3 +1,4 @@
+import { ReviewFileTitle } from "./ReviewFileTitle";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Loader2, X } from 'lucide-react';
 
@@ -11,7 +12,7 @@ import { ReviewSplitDiff } from './ReviewSplitDiff';
 import { contextProps, useDiffContext } from "./DiffContext";
 import { diffFindFileKey } from "./reviewDiffFind";
 import { useDiffPreparation } from './useDiffPreparation';
-import { diffFileLabel, FileChangeBadge, isUnchangedRename } from './reviewFileChange';
+import { FileChangeBadge, isUnchangedRename } from './reviewFileChange';
 import {
   isMarkdownDiffFile, MarkdownRenderedDiff, RenderedMarkdownToggle,
   type RenderedMarkdownSide,
@@ -175,7 +176,7 @@ export function ReviewCommitDiffPanel({ request, onRouteHandled, onExit, onOpenW
       </aside>
       <main className="gitlab-diff-file gitlab-diff-single flex min-h-0 min-w-0 flex-1 flex-col bg-[color:var(--diff-background)] text-[color:var(--diff-code)]">
         {selected && <header className="gitlab-diff-file-header flex min-w-0 shrink-0 items-center gap-2 px-3 py-1.5">
-          <span className="gitlab-diff-file-title min-w-0 flex-1 cursor-text select-text truncate" title={diffFileLabel(selected)}>{diffFileLabel(selected)}</span><FileChangeBadge file={selected} />
+          <ReviewFileTitle file={selected} /><FileChangeBadge file={selected} />
           <ViewFileButton file={selected} connectionId={request.connectionId} projectId={data.projectId} refs={data.diff.refs} links={repoLinks ?? repoLinksRequest}
             onOpen={url => onOpenWebUrl ? onOpenWebUrl(request.connectionId, url, true) : reviewClient.openReviewExternal(request.connectionId, url)} />
           {!selected.binary && !selected.tooLarge && !isUnchangedRename(selected) && <button className="secondary-button h-7 text-xs" disabled={busy || context >= 10_000} onClick={() => setContext((value) => Math.min(10_000, value + 20))}>More context</button>}

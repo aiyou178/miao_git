@@ -1,3 +1,4 @@
+import { ReviewFileTitle } from "./ReviewFileTitle";
 import { schedulePreference, writePreference } from "../../app/persistence";
 import {
   PipelineStatusBadge,
@@ -132,7 +133,6 @@ import {
   type RenderedMarkdownSide,
 } from "./MarkdownDiff";
 import {
-  diffFileLabel,
   FileChangeBadge,
   isUnchangedRename,
   RenameNotice,
@@ -7364,14 +7364,7 @@ export function Changes({
             >
               <div className="gitlab-diff-file-header flex flex-shrink-0 items-center gap-3 px-3">
                 <FileCode2 className="h-4 w-4 text-[color:var(--diff-muted)]" />
-                <span
-                  className="gitlab-diff-file-title min-w-0 flex-1 cursor-text select-text truncate"
-                  title={selectedFile ? diffFileLabel(selectedFile) : undefined}
-                >
-                  {selectedFile
-                    ? diffFileLabel(selectedFile)
-                    : "No file selected"}
-                </span>
+                {selectedFile ? <ReviewFileTitle file={selectedFile} /> : <span className="flex-1">No file selected</span>}
                 {selectedFile && <FileChangeBadge file={selectedFile} />}
                 {selectedFile && !isUnchangedRename(selectedFile) && (
                   <span className="text-xs text-[color:var(--diff-added)]">
@@ -7838,12 +7831,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
             <ChevronDown className="h-4 w-4" aria-hidden="true" />
           )}
         </button>
-        <span
-          className="gitlab-diff-file-title min-w-0 flex-1 cursor-text select-text truncate"
-          title={diffFileLabel(file)}
-        >
-          {diffFileLabel(file)}
-        </span>
+        <ReviewFileTitle file={file} />
         <FileChangeBadge file={file} />
         {!isUnchangedRename(file) && (
           <>
@@ -8630,7 +8618,7 @@ export function UnifiedDiff({
     <div
       ref={root}
       data-diff-viewport
-      className="gitlab-unified-diff scrollbar-thin h-full overflow-auto font-mono"
+      className="gitlab-unified-diff scrollbar-thin h-full overflow-y-auto overflow-x-hidden font-mono"
     >
       <div>
       {rows.flatMap((row) => {
@@ -8745,14 +8733,14 @@ function UnifiedLine({
   return (
     <>
     <div
-      className={`gitlab-unified-row grid min-w-max grid-cols-[3rem_1.25rem_minmax(40rem,1fr)] ${colors}`}
+      className={`gitlab-unified-row grid min-w-0 grid-cols-[3rem_1.25rem_minmax(0,1fr)] ${colors}`}
     >
       {onSelectLine && line ? <button className={`gitlab-unified-gutter select-none border-r border-[color:var(--diff-border)] px-2 text-right ${selected ? "is-selected" : "text-[color:var(--diff-gutter)]"}`} aria-label={`Comment on ${side} line ${line}`} onClick={event => onSelectLine(point,event.shiftKey)}>{line}</button> : <span className="gitlab-unified-gutter select-none border-r border-[color:var(--diff-border)] px-2 text-right text-[color:var(--diff-gutter)]">
         {line ?? ""}
       </span>}
       <span className="select-none text-center">{prefix}</span>
       <code
-        className="whitespace-pre pr-4"
+        className="min-w-0 whitespace-pre-wrap break-all pr-4"
         data-diff-side={kind === "removed" ? "old" : "new"}
         data-diff-line={line ?? undefined}
       >

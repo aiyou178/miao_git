@@ -2,6 +2,7 @@ import { useDiffNavigation } from "./useDiffNavigation";
 import { useSplitDiffCopy } from "./useSplitDiffCopy";
 import {
   memo,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -9,7 +10,6 @@ import {
   useState,
   type ReactNode,
   type RefObject,
-  type WheelEvent as ReactWheelEvent,
 } from "react";
 import { diffWordsWithSpace, type Change } from "diff";
 import { ContextBar, contextRows, useContextControls, type ContextProps, type Gap } from "./DiffContext";
@@ -53,7 +53,6 @@ const INLINE_EDITOR_HEIGHT = 252;
 const INLINE_THREAD_HEIGHT = 164;
 const OVERSCAN = 36;
 const GUTTER_WIDTH = 44;
-const HORIZONTAL_SCROLLBAR_HEIGHT = 12;
 const MONOSPACE_CHARACTER_WIDTH = 7.56;
 const CODE_HORIZONTAL_PADDING = 37.8;
 
@@ -257,11 +256,7 @@ export function ReviewSplitDiff({
   const viewport = useRef<HTMLDivElement>(null);
   const controls = useContextControls(viewport, rows, onExpandContext);
   useSplitDiffCopy(viewport, rows, scrollRoot);
-  const oldHorizontalScroller = useRef<HTMLDivElement>(null);
-  const newHorizontalScroller = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
-  const [oldScrollLeft, setOldScrollLeft] = useState(0);
-  const [newScrollLeft, setNewScrollLeft] = useState(0);
   const [height, setHeight] = useState(480);
   const [width, setWidth] = useState(980);
   const [nearSharedViewport, setNearSharedViewport] = useState(!scrollRoot);
@@ -297,86 +292,29 @@ export function ReviewSplitDiff({
     if (!element) return;
     element.scrollTop = 0;
     element.scrollLeft = 0;
-    if (oldHorizontalScroller.current)
-      oldHorizontalScroller.current.scrollLeft = 0;
-    if (newHorizontalScroller.current)
-      newHorizontalScroller.current.scrollLeft = 0;
     setScrollTop(0);
-    setOldScrollLeft(0);
-    setNewScrollLeft(0);
   }, [path]);
 
   const canvasWidth = width;
   const codeColumnWidth = Math.max(80, (canvasWidth - GUTTER_WIDTH * 2) / 2);
   const columns = `${GUTTER_WIDTH}px ${codeColumnWidth}px ${GUTTER_WIDTH}px ${codeColumnWidth}px`;
-  const codeWidths = useMemo(() => {
-    let old = 0, next = 0;
-    for (const row of rows) {
-      const width = displayColumns(row.oldText);
-      old = Math.max(old, width);
-      next = Math.max(next, row.oldText === row.newText ? width : displayColumns(row.newText));
-    }
-    const pixels = (columns: number) => Math.ceil(columns * MONOSPACE_CHARACTER_WIDTH + CODE_HORIZONTAL_PADDING);
-    return { old: pixels(old), new: pixels(next) };
-  }, [rows]);
-  const oldContentWidth = Math.max(
-    codeColumnWidth,
-    codeWidths.old,
-  );
-  const newContentWidth = Math.max(
-    codeColumnWidth,
-    codeWidths.new,
-  );
-  const hasHorizontalOverflow =
-    oldContentWidth > codeColumnWidth || newContentWidth > codeColumnWidth;
-
-  const handlePaneWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
-    const horizontalDelta =
-      Math.abs(event.deltaX) > 0.5
-        ? event.deltaX
-        : event.shiftKey
-          ? event.deltaY
-          : 0;
-    if (!horizontalDelta) return;
-
-    const target =
-      event.target instanceof Element
-        ? event.target.closest<HTMLElement>("[data-diff-side]")
-        : null;
-    let side = target?.dataset.diffSide as "old" | "new" | undefined;
-    if (!side) {
-      const relativeX =
-        event.clientX - event.currentTarget.getBoundingClientRect().left;
-      if (
-        relativeX >= GUTTER_WIDTH &&
-        relativeX < GUTTER_WIDTH + codeColumnWidth
-      )
-        side = "old";
-      else if (relativeX >= GUTTER_WIDTH * 2 + codeColumnWidth)
-        side = "new";
-    }
-    if (!side) return;
-
-    const scroller =
-      side === "old"
-        ? oldHorizontalScroller.current
-        : newHorizontalScroller.current;
-    const current =
-      scroller?.scrollLeft ??
-      (side === "old" ? oldScrollLeft : newScrollLeft);
-    const maximum = Math.max(
-      0,
-      (side === "old" ? oldContentWidth : newContentWidth) - codeColumnWidth,
-    );
-    const next = Math.max(0, Math.min(maximum, current + horizontalDelta));
-    if (next === current) return;
-
-    if (scroller) scroller.scrollLeft = next;
-    if (side === "old") setOldScrollLeft(next);
-    else setNewScrollLeft(next);
-    if (event.shiftKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY))
-      event.preventDefault();
-  };
+  const [measurements, setMeasurements] = useState<{ width: number; source: SplitDiffRow[]; heights: Map<SplitDiffRow, number> }>({ width: 0, source: sourceRows, heights: new Map() });
+  const measureRow = useCallback((row: SplitDiffRow, height: number) => {
+    if (height <= 0) return;
+    setMeasurements(current => {
+      const heights = current.width === width && current.source === sourceRows ? current.heights : new Map<SplitDiffRow, number>();
+      if (heights.get(row) === height) return current;
+      return { width, source: sourceRows, heights: new Map(heights).set(row, height) };
+    });
+  }, [width, sourceRows]);
+  const rowHeights = useMemo(() => rows.map(row => {
+    if (row.kind === "hunk") return ROW_HEIGHT;
+    const measured = measurements.width === width ? measurements.heights.get(row) : undefined;
+    const columns = Math.max(1, Math.floor((codeColumnWidth - CODE_HORIZONTAL_PADDING) / MONOSPACE_CHARACTER_WIDTH));
+    return measured ?? ROW_HEIGHT * Math.max(1,
+      Math.ceil(displayColumns(row.oldText) / columns),
+      Math.ceil(displayColumns(row.newText) / columns));
+  }), [rows, measurements, width, codeColumnWidth]);
 
   const selectedIndex = useMemo(() => {
     if (!selection) return -1;
@@ -437,26 +375,27 @@ export function ReviewSplitDiff({
     }
     const rowTops: number[] = [];
     const attachmentTops = new Map<string, number>();
-    let extraHeight = 0;
+    let totalHeight = 0;
     for (let index = 0; index < rows.length; index += 1) {
-      rowTops.push(index * ROW_HEIGHT + extraHeight);
+      rowTops.push(totalHeight);
       let withinRow = 0;
       for (const attachment of attachmentsByRow.get(index) ?? []) {
         attachmentTops.set(
           attachment.key,
-          (index + 1) * ROW_HEIGHT + extraHeight + withinRow,
+          totalHeight + rowHeights[index] + withinRow,
         );
         withinRow += attachment.height;
       }
-      extraHeight += withinRow;
+      totalHeight += rowHeights[index] + withinRow;
     }
     return {
       attachments,
       attachmentTops,
       rowTops,
-      totalHeight: rows.length * ROW_HEIGHT + extraHeight,
+      totalHeight,
     };
-  }, [inlineEditor, inlineThreads, rows, selectedIndex]);
+  }, [inlineEditor, inlineThreads, rows, rowHeights, selectedIndex]);
+
   useEffect(() => {
     const root = scrollRoot?.current;
     const element = viewport.current;
@@ -520,24 +459,14 @@ export function ReviewSplitDiff({
   useDiffNavigation(viewport, findMatch?.id ?? null, () => {
     const element = viewport.current;
     if (!element || findRowIndex < 0) return;
-    const rowTop = layout.rowTops[findRowIndex] ?? 0;
     const row = rows[findRowIndex];
-    const matchedText = findMatch?.side === "old" ? row.oldText : row.newText;
-    const horizontalTarget = Math.max(
-      0,
-      displayColumns(matchedText.slice(0, findMatch?.start ?? 0)) *
-        MONOSPACE_CHARACTER_WIDTH -
-        codeColumnWidth / 2 +
-        CODE_HORIZONTAL_PADDING,
-    );
-    if (findMatch?.side === "old") {
-      if (oldHorizontalScroller.current)
-        oldHorizontalScroller.current.scrollLeft = horizontalTarget;
-      setOldScrollLeft(horizontalTarget);
-    } else {
-      if (newHorizontalScroller.current)
-        newHorizontalScroller.current.scrollLeft = horizontalTarget;
-      setNewScrollLeft(horizontalTarget);
+    const text = findMatch?.side === "old" ? row.oldText : row.newText;
+    const columns = Math.max(1, Math.floor((codeColumnWidth - CODE_HORIZONTAL_PADDING) / MONOSPACE_CHARACTER_WIDTH));
+    const wrappedOffset = Math.floor(displayColumns(text.slice(0, findMatch?.start ?? 0)) / columns) * ROW_HEIGHT;
+    let rowTop = (layout.rowTops[findRowIndex] ?? 0) + wrappedOffset;
+    const marker = element.querySelector<HTMLElement>("[data-diff-find-current='true']");
+    if (marker && marker.getBoundingClientRect().height > 0) {
+      rowTop = marker.getBoundingClientRect().top - element.getBoundingClientRect().top + (scrollRoot ? 0 : element.scrollTop);
     }
     const root = scrollRoot?.current;
     if (root) {
@@ -586,7 +515,7 @@ export function ReviewSplitDiff({
     );
 
   return (
-    <div className="relative min-h-0 bg-[color:var(--diff-background)]" style={{ height: scrollRoot ? layout.totalHeight + (hasHorizontalOverflow ? HORIZONTAL_SCROLLBAR_HEIGHT : 0) : '100%' }}>
+    <div className="relative min-h-0 bg-[color:var(--diff-background)]" style={{ height: scrollRoot ? layout.totalHeight : '100%' }}>
       <div
         ref={viewport}
         data-diff-viewport
@@ -608,16 +537,13 @@ export function ReviewSplitDiff({
           else delete root.dataset.diffTextSelectionSide;
         }}
         onScroll={(event) => { if (!scrollRoot) setScrollTop(event.currentTarget.scrollTop); }}
-        onWheel={handlePaneWheel}
       >
         <div
           data-testid="gitlab-split-diff-canvas"
           className="relative"
           style={{
             width: canvasWidth,
-            height:
-              layout.totalHeight +
-              (hasHorizontalOverflow ? HORIZONTAL_SCROLLBAR_HEIGHT : 0),
+            height: layout.totalHeight,
           }}
         >
           {visible.map((row, offset) => {
@@ -630,8 +556,7 @@ export function ReviewSplitDiff({
                 language={language}
                 top={top}
                 columns={columns}
-                oldScrollLeft={oldScrollLeft}
-                newScrollLeft={newScrollLeft}
+                onMeasure={measureRow}
                 selected={rowInSelection(row, selection)}
                 onSelectLine={onSelectLine}
                 controls={row.kind === "hunk" ? controls : undefined}
@@ -671,42 +596,6 @@ export function ReviewSplitDiff({
           )}
         </div>
       </div>
-      {hasHorizontalOverflow && (
-        <div
-          className="absolute bottom-0 left-0 z-20 grid border-t border-[color:var(--diff-border)] bg-[color:var(--diff-background)]"
-          style={{
-            width: canvasWidth,
-            height: HORIZONTAL_SCROLLBAR_HEIGHT,
-            gridTemplateColumns: columns,
-          }}
-        >
-          <span aria-hidden="true" className="bg-[color:var(--diff-background)]" />
-          <div
-            ref={oldHorizontalScroller}
-            className="gitlab-diff-horizontal-scroll scrollbar-thin overflow-x-auto overflow-y-hidden"
-            aria-label="Scroll old code horizontally"
-            onScroll={(event) =>
-              setOldScrollLeft(event.currentTarget.scrollLeft)
-            }
-          >
-            <div style={{ width: oldContentWidth, height: 1 }} />
-          </div>
-          <span
-            aria-hidden="true"
-            className="border-l border-[color:var(--diff-border)] bg-[color:var(--diff-background)]"
-          />
-          <div
-            ref={newHorizontalScroller}
-            className="gitlab-diff-horizontal-scroll scrollbar-thin overflow-x-auto overflow-y-hidden"
-            aria-label="Scroll new code horizontally"
-            onScroll={(event) =>
-              setNewScrollLeft(event.currentTarget.scrollLeft)
-            }
-          >
-            <div style={{ width: newContentWidth, height: 1 }} />
-          </div>
-        </div>
-      )}
     </div>
   );
 }
@@ -736,8 +625,7 @@ const SplitRow = memo(function SplitRow({
   language,
   top,
   columns,
-  oldScrollLeft,
-  newScrollLeft,
+  onMeasure,
   selected,
   onSelectLine,
   controls,
@@ -748,8 +636,7 @@ const SplitRow = memo(function SplitRow({
   language?: string;
   top: number;
   columns: string;
-  oldScrollLeft: number;
-  newScrollLeft: number;
+  onMeasure: (row: SplitDiffRow, height: number) => void;
   selected: boolean;
   onSelectLine?: (point: SplitDiffLinePoint, extend: boolean) => void;
   controls?: ReturnType<typeof useContextControls>;
@@ -764,10 +651,20 @@ const SplitRow = memo(function SplitRow({
   }, [row]);
   const sharedHighlight = useMemo(() => row.oldKind === "context"
     ? highlighted(row.oldText, language) : undefined, [row, language]);
+  const element = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = element.current;
+    if (!node || row.kind === "hunk") return;
+    const update = () => onMeasure(row, node.getBoundingClientRect().height);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [row, onMeasure]);
   if (row.kind === "hunk") {
     return (
       <div
-        className="gitlab-diff-hunk absolute left-0 right-0 flex items-center gap-1 px-2 font-mono text-xs"
+        className="gitlab-diff-hunk absolute left-0 right-0 flex items-center font-mono text-xs"
         style={{ top, height: ROW_HEIGHT }}
       >
         {controls && <ContextBar row={row} controls={controls} />}
@@ -796,8 +693,9 @@ const SplitRow = memo(function SplitRow({
         };
   return (
     <div
+      ref={element}
       className={`gitlab-diff-row absolute left-0 right-0 grid ${selected ? "is-selected" : ""}`}
-      style={{ top, height: ROW_HEIGHT, gridTemplateColumns: columns }}
+      style={{ top, minHeight: ROW_HEIGHT, gridTemplateColumns: columns }}
     >
       <LineNumber
         value={row.oldLine}
@@ -816,7 +714,6 @@ const SplitRow = memo(function SplitRow({
         language={language}
         parts={parts} sharedHighlight={sharedHighlight}
         side="old"
-        scrollLeft={oldScrollLeft}
         findQuery={findQuery}
         activeFindStart={
           findMatch?.side === "old" && findMatch.line === row.oldLine
@@ -841,7 +738,6 @@ const SplitRow = memo(function SplitRow({
         language={language}
         parts={parts} sharedHighlight={sharedHighlight}
         side="new"
-        scrollLeft={newScrollLeft}
         findQuery={findQuery}
         activeFindStart={
           findMatch?.side === "new" && findMatch.line === row.newLine
@@ -907,7 +803,6 @@ function CodeCell({
   parts,
   sharedHighlight,
   side,
-  scrollLeft,
   findQuery,
   activeFindStart,
 }: {
@@ -918,7 +813,6 @@ function CodeCell({
   parts?: Change[];
   sharedHighlight?: ReactNode;
   side: "old" | "new";
-  scrollLeft: number;
   findQuery: string;
   activeFindStart: number | null;
 }) {
@@ -963,7 +857,6 @@ function CodeCell({
   const renderedContent = (
     <span
       className="gitlab-diff-code-content"
-      style={scrollLeft ? { transform: `translateX(-${scrollLeft}px)` } : undefined}
     >
       {content}
     </span>
@@ -974,7 +867,7 @@ function CodeCell({
       data-diff-side={side}
       data-diff-line={line ?? undefined}
     >
-      {renderedContent}
+      {line == null ? null : renderedContent}
     </span>
   );
 }

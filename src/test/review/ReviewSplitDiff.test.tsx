@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import "../../styles/gitlab.css";
 import { describe, expect, it, vi } from "vitest";
 import { useRef, useState } from 'react';
 
@@ -447,70 +448,33 @@ describe("ReviewSplitDiff", () => {
     expect(thread).toHaveStyle({ top: "40.32px", height: "164px" });
   });
 
-  it("scrolls long old and new code panes independently", () => {
-    const oldLine = `old_result = "${"removed-content-".repeat(30)}"`;
-    const newLine = `new_result = "${"added-content-".repeat(30)}"`;
-    render(
-      <ReviewSplitDiff
-        path="src/example.py"
-        patch={`@@ -1 +1 @@\n-${oldLine}\n+${newLine}`}
-      />,
-    );
-
-    const viewport = screen.getByTestId("gitlab-split-diff-viewport");
+  it("wraps long old and new code without horizontal scrolling or repeated line numbers", () => {
+    const longLine = "long content ".repeat(100);
+    render(<ReviewSplitDiff path="example.txt" patch={`@@ -1,2 +1,2 @@\n-old\n+${longLine}\n next`} onSelectLine={vi.fn()} />);
     const canvas = screen.getByTestId("gitlab-split-diff-canvas");
-    const diffRow = canvas.querySelector<HTMLElement>(".gitlab-diff-row");
-    expect(document.querySelector(".gitlab-diff-code-content")).not.toHaveAttribute("style");
-    const oldScroller = screen.getByLabelText("Scroll old code horizontally");
-    const newScroller = screen.getByLabelText("Scroll new code horizontally");
-    const oldContent = canvas.querySelector<HTMLElement>(
-      '[data-diff-side="old"] .gitlab-diff-code-content',
-    );
-    const newContent = canvas.querySelector<HTMLElement>(
-      '[data-diff-side="new"] .gitlab-diff-code-content',
-    );
-    expect(viewport).toHaveClass("overflow-x-hidden");
-    expect(Number.parseFloat(canvas.style.width)).toBe(980);
-    expect(diffRow).toHaveStyle({
-      gridTemplateColumns: "44px 446px 44px 446px",
-    });
-    expect(viewport).toHaveTextContent(oldLine);
-    expect(viewport).toHaveTextContent(newLine);
-    expect(Number.parseFloat(oldScroller.firstElementChild?.getAttribute("style")?.match(/width:\s*([\d.]+)px/)?.[1] ?? "0")).toBeGreaterThan(446);
-    expect(Number.parseFloat(newScroller.firstElementChild?.getAttribute("style")?.match(/width:\s*([\d.]+)px/)?.[1] ?? "0")).toBeGreaterThan(446);
-
-    fireEvent.wheel(oldContent!, { deltaX: 160, deltaY: 0 });
-    expect(oldScroller.scrollLeft).toBe(160);
-    expect(oldContent).toHaveStyle({ transform: "translateX(-160px)" });
-    expect(newContent).not.toHaveAttribute("style");
-
-    fireEvent.wheel(newContent!, {
-      deltaX: 0,
-      deltaY: 220,
-      shiftKey: true,
-    });
-    expect(newScroller.scrollLeft).toBe(220);
-    expect(oldContent).toHaveStyle({ transform: "translateX(-160px)" });
-    expect(newContent).toHaveStyle({ transform: "translateX(-220px)" });
+    expect(screen.queryByLabelText(/Scroll .* code horizontally/)).not.toBeInTheDocument();
+    expect(canvas).toHaveTextContent(longLine);
+    expect(screen.getAllByRole("button", { name: "Comment on new line 1" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Comment on old line 1" })).toHaveLength(1);
+    const content = canvas.querySelector<HTMLElement>('[data-diff-side="new"] .gitlab-diff-code-content')!;
+    expect(content).not.toHaveAttribute("style");
+    fireEvent.wheel(content, { deltaX: 160, deltaY: 0 });
+    expect(content).not.toHaveAttribute("style");
+    const following = document.querySelector<HTMLElement>('[data-diff-side="new"][data-diff-line="2"]')!.parentElement!;
+    expect(parseFloat(following.style.top)).toBeGreaterThan(100);
   });
 
-  it("updates horizontal overflow when an offscreen line changes in the same file", () => {
+  it("accounts for long offscreen lines in virtualized total height", () => {
     const shortPatch = "@@ -1 +1 @@\n-old\n+new";
     const view = render(<ReviewSplitDiff path="example.txt" patch={shortPatch} />);
-    expect(screen.queryByLabelText("Scroll new code horizontally")).not.toBeInTheDocument();
-
     const longLine = "long content ".repeat(100);
     const longPatch = "@@ -1,100 +1,100 @@\n" +
-      Array.from({ length: 99 }, (_, index) => ` line ${index + 1}`).join("\n") +
-      `\n-old\n+${longLine}`;
+      Array.from({ length: 99 }, (_, index) => ` line ${index + 1}`).join("\n") + `\n-old\n+${longLine}`;
     view.rerender(<ReviewSplitDiff path="example.txt" patch={longPatch} />);
-    const oldContent = screen.getByLabelText("Scroll old code horizontally").firstElementChild as HTMLElement;
-    const newContent = screen.getByLabelText("Scroll new code horizontally").firstElementChild as HTMLElement;
-    expect(Number.parseFloat(newContent.style.width)).toBeGreaterThan(Number.parseFloat(oldContent.style.width));
+    expect(screen.queryByLabelText(/Scroll .* code horizontally/)).not.toBeInTheDocument();
+    expect(parseFloat(screen.getByTestId("gitlab-split-diff-canvas").style.height)).toBeGreaterThan(101 * 20.16);
     expect(screen.queryByText(longLine)).not.toBeInTheDocument();
-
     view.rerender(<ReviewSplitDiff path="example.txt" patch={shortPatch} />);
-    expect(screen.queryByLabelText("Scroll new code horizontally")).not.toBeInTheDocument();
     expect(screen.getByTestId("gitlab-split-diff-viewport")).toHaveTextContent("new");
   });
 
@@ -561,5 +525,77 @@ describe("ReviewSplitDiff", () => {
 
     expect(viewport.scrollTop).toBe(120);
     expect(viewport.scrollLeft).toBe(80);
+  });
+});
+
+describe("search retains horizontal position", () => {
+  const text = "a".repeat(30) + "needle" + "b".repeat(70) + "needle" + "c".repeat(80);
+  const patch = `@@ -1 +1 @@\n-${text}\n+${text}`;
+  const match = (side: "old" | "new", start: number) => ({
+    id: `${side}:${start}`, fileKey: "file.txt", oldPath: "file.txt", newPath: "file.txt",
+    side, row: 1, line: 1, start, length: 6,
+  });
+
+  it.each(["old", "new"] as const)("only scrolls vertically for %s matches throughout wrapped lines", async side => {
+    const { rerender } = render(<ReviewSplitDiff path="file.txt" patch={patch} findQuery="needle" findMatch={match(side, 106)} />);
+    await waitFor(() => expect(document.querySelector('[data-diff-find-current="true"]')).toHaveTextContent("needle"));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    expect(screen.queryByLabelText(/Scroll .* code horizontally/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("gitlab-split-diff-viewport").scrollLeft).toBe(0);
+    expect(document.querySelector(`[data-diff-side="${side}"] .gitlab-diff-code-content`)).not.toHaveAttribute("style");
+    rerender(<ReviewSplitDiff path="file.txt" patch={patch} findQuery="needle" findMatch={match(side, 30)} />);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    expect(screen.getByTestId("gitlab-split-diff-viewport").scrollLeft).toBe(0);
+    expect(document.querySelector(`[data-diff-side="${side}"] .gitlab-diff-code-content`)).not.toHaveAttribute("style");
+  });
+});
+
+describe("wrapped row geometry", () => {
+  it("uses measured row heights for following source lines and inline attachments", () => {
+    const rowHeight = 20.16 * 4;
+    const original = HTMLElement.prototype.getBoundingClientRect;
+    const bounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("gitlab-diff-row") ? new DOMRect(0, 0, 980, rowHeight) : original.call(this);
+    });
+    try {
+      render(<ReviewSplitDiff path="file.txt" patch={"@@ -1,2 +1,2 @@\n short\n next"}
+        selection={{ start: { side: "new", newLine: 1 }, end: { side: "new", newLine: 1 } }}
+        inlineEditor={<textarea aria-label="Wrapped line comment" />} onSelectLine={vi.fn()} />);
+      const editor = screen.getByRole("textbox").parentElement!;
+      expect(parseFloat(editor.style.top)).toBeCloseTo(20.16 + rowHeight);
+      const next = document.querySelector<HTMLElement>('[data-diff-side="new"][data-diff-line="2"]')!.parentElement!;
+      expect(parseFloat(next.style.top)).toBeCloseTo(20.16 + rowHeight + 252);
+      const gutter = screen.getByRole("button", { name: "Comment on new line 1" });
+      expect(getComputedStyle(gutter).alignItems).toBe("flex-start");
+    } finally { bounds.mockRestore(); }
+  });
+
+  it("recomputes wrapped heights when the viewport narrows", () => {
+    const observers: Array<() => void> = [];
+    const originalObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor(callback: () => void) { observers.push(callback); }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    } as unknown as typeof ResizeObserver;
+    try {
+      render(<ReviewSplitDiff path="file.txt" patch={`@@ -1,2 +1,2 @@\n ${"x".repeat(180)}\n next`} />);
+      const viewport = screen.getByTestId("gitlab-split-diff-viewport");
+      const following = () => document.querySelector<HTMLElement>('[data-diff-side="new"][data-diff-line="2"]')!.parentElement!;
+      const initialTop = parseFloat(following().style.top);
+      Object.defineProperty(viewport, "clientWidth", { configurable: true, value: 500 });
+      act(() => observers.slice().forEach(update => update()));
+      expect(parseFloat(following().style.top)).toBeGreaterThan(initialTop);
+      expect(parseFloat(screen.getByTestId("gitlab-split-diff-canvas").style.width)).toBe(500);
+    } finally { globalThis.ResizeObserver = originalObserver; }
+  });
+
+  it("wraps unified lines with one top-aligned source line number", () => {
+    render(<UnifiedDiff patch={`@@ -1 +1 @@\n+${"token".repeat(100)}`} onSelectLine={vi.fn()} />);
+    expect(screen.getAllByRole("button", { name: "Comment on new line 1" })).toHaveLength(1);
+    expect(screen.getByRole("button")).toHaveStyle({ alignItems: "flex-start" });
+    expect(document.querySelector(".gitlab-unified-row")).toHaveClass("grid-cols-[3rem_1.25rem_minmax(0,1fr)]");
+    expect(document.querySelector("code")).toHaveClass("whitespace-pre-wrap", "break-all");
   });
 });

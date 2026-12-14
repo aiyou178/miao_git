@@ -138,8 +138,7 @@ export function ContextBar({ row, controls }: { row: SplitDiffRow; controls: Ret
     <button type="button" className="gitlab-diff-context-button" disabled={!!busy}
       aria-label={`Show 20 lines ${direction} this hunk`} title={`Show lines ${direction}`}
       onClick={() => void reveal(row, direction)}>
-      {busy === row.key ? <Loader2 className="h-3 w-3 animate-spin" /> : <Icon className="h-3 w-3" />}
-      <span>Show lines {direction}</span>
+      {busy === row.key ? <Loader2 className="h-4 w-4 animate-spin" /> : <Icon className="h-4 w-4" />}
     </button>
   );
   return <>
