@@ -1,6 +1,7 @@
 mod commands;
 mod crypto;
 mod db;
+mod debug_tools;
 mod diagnostics;
 mod error;
 mod forge;
@@ -79,6 +80,7 @@ pub fn run() {
                 app.manage(state.clone());
                 #[cfg(target_os = "macos")]
                 storage::install_quit_menu(app.handle())?;
+                debug_tools::install(app.handle())?;
                 #[cfg(target_os = "macos")]
                 if let Some(window) = app.get_webview_window("main") {
                     macos_titlebar::install(&window)?;

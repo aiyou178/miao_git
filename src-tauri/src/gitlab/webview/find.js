@@ -131,7 +131,7 @@
       : (previous + (backwards ? -1 : 1) + ranges.length) % ranges.length;
     match = ranges[index] || null;
     status.textContent = match ? `${index + 1}/${ranges.length}` : '未找到匹配项';
-    status.style.color = match ? '#57606a' : '#cf222e';
+    status.toggleAttribute('data-no-match', !match);
     // WebKit shares one Selection between the document and the focused editor.
     // Clearing it while the input event is still inserting text also drops
     // the Find caret, and every later keystroke is discarded. Leave it alone.
@@ -144,7 +144,7 @@
     if (!host) {
       host = document.createElement('div');
       host.id = 'miaogit-page-find';
-      host.style.cssText = 'position:fixed;top:10px;right:16px;z-index:2147483647;';
+      host.style.cssText = 'all:initial;position:fixed;top:12px;right:16px;z-index:2147483647;';
       const layer = document.createElement('div');
       layer.id = 'miaogit-page-find-highlights';
       layer.setAttribute('aria-hidden', 'true');
@@ -157,11 +157,19 @@
       const root = host.attachShadow({ mode: 'open' });
       root.innerHTML = `<style>
         :host([hidden]) { display:none!important }
-        .bar { display:flex;align-items:center;gap:6px;padding:8px;background:#fff;color:#24292f;border:1px solid #d0d7de;border-radius:10px;box-shadow:0 4px 20px #0003;font:13px system-ui;max-width:calc(100vw - 48px) }
-        input { width:180px;min-width:50px;border:1px solid #8c959f;border-radius:5px;padding:6px;font:inherit;outline-color:#0969da }
-        button { border:0;border-radius:5px;background:transparent;color:inherit;cursor:pointer;padding:6px;font:inherit;flex-shrink:0 }
-        button:hover { background:#eaeef2 } button:focus-visible { outline:2px solid #0969da }
-        [role=status] { font-size:12px;color:#cf222e }
+        * { box-sizing:border-box }
+        .bar { display:flex;align-items:center;gap:4px;padding:6px;background:#fff;color:#333238;border:1px solid #bfbfc3;border-radius:6px;box-shadow:0 2px 8px #0002;font:13px/20px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;width:360px;max-width:calc(100vw - 32px) }
+        input { appearance:none;flex:1;width:0;min-width:40px;height:32px;border:1px solid #89888d;border-radius:4px;padding:4px 8px;background:#fff;color:inherit;font:inherit;outline-offset:1px;outline-color:#1f75cb }
+        button { appearance:none;display:grid;place-items:center;width:28px;height:32px;border:0;border-radius:4px;background:transparent;color:inherit;cursor:pointer;padding:0;font:18px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;flex-shrink:0 }
+        button:hover { background:#ececef } button:focus-visible { outline:2px solid #1f75cb;outline-offset:-2px }
+        [role=status] { min-width:38px;padding:0 2px;text-align:center;white-space:nowrap;font-size:12px;font-variant-numeric:tabular-nums;color:#626168 }
+        [role=status][data-no-match] { color:#c91c00 }
+        @media (prefers-color-scheme:dark) {
+          .bar { background:#252529;color:#ececef;border-color:#626168;box-shadow:0 2px 8px #0005 }
+          input { background:#18171d;border-color:#89888d }
+          button:hover { background:#434248 } [role=status] { color:#bfbfc3 }
+          [role=status][data-no-match] { color:#ff9385 }
+        }
       </style><div class="bar" role="search" aria-label="页内查找">
         <input type="text" aria-label="查找页面内容" placeholder="查找页面内容" autocomplete="off">
         <span role="status" aria-live="polite"></span>

@@ -134,7 +134,104 @@ mod macos {
                 "website draft!"
             );
         }
+        debug_capture(&site);
+        file_tree_style(&site);
         storage_cycle(mtm, &home);
+    }
+
+    fn file_tree_style(page: &WKWebView) {
+        let script = include_str!("../../gitlab/webview/file_tree.js");
+        javascript(page, &format!("{script} 'installed'"));
+        assert_eq!(
+            javascript(
+                page,
+                r#"
+          document.body.insertAdjacentHTML('beforeend', '<nav class="repository-tree-list"><ul role="tree"></ul></nav><div id="unrelated"></div>');
+          JSON.stringify([getComputedStyle(document.querySelector('[role=tree]')).overflowAnchor, getComputedStyle(document.getElementById('unrelated')).overflowAnchor])
+        "#
+            ),
+            "[\"none\",\"auto\"]"
+        );
+        assert_eq!(
+            javascript(
+                page,
+                r#"
+          (() => {
+            const list = document.querySelector('[role=tree]');
+            list.style.cssText = 'height:160px;overflow-y:auto;margin:0;padding:0';
+            list.innerHTML = Array.from({length:80}, () => '<li><div style="height:32px"></div></li>').join('');
+            list.scrollTop = 2400;
+            const before = list.scrollTop;
+            for (const row of list.children) row.replaceChildren();
+            const during = list.scrollTop;
+            for (const row of list.children) row.innerHTML = '<div style="height:32px"></div>';
+            return JSON.stringify([before,during,list.scrollTop]);
+          })()
+        "#
+            ),
+            "[2400,2400,2400]"
+        );
+        assert_eq!(
+            javascript(
+                page,
+                r#"
+          (() => {
+            const list = document.querySelector('[role=tree]');
+            const checks = [];
+            for (const rowHeight of [32, 40]) {
+              list.style.setProperty('--file-row-height', `${rowHeight}px`);
+              // Simulate replacement with a fresh list during SPA navigation.
+              list.innerHTML = Array.from({length:80}, () => `<li><div style="height:${rowHeight}px"></div></li>`).join('');
+              for (const target of [0, 1500, 80 * rowHeight - list.clientHeight]) {
+                list.scrollTop = target;
+                for (const row of list.children) row.replaceChildren();
+                checks.push(list.scrollTop === target);
+                for (const row of list.children) row.innerHTML = `<div style="height:${rowHeight}px"></div>`;
+                checks.push(list.scrollTop === target);
+              }
+            }
+            return String(checks.every(Boolean));
+          })()
+        "#
+            ),
+            "true"
+        );
+    }
+
+    fn debug_capture(page: &WKWebView) {
+        let recorder = include_str!("../../debug_tools/recorder.js");
+        assert_eq!(
+            javascript(page, &format!("JSON.stringify({recorder})")),
+            "{\"started\":true}"
+        );
+        let sample = javascript(
+            page,
+            r#"
+          draft.dispatchEvent(new WheelEvent('wheel', {bubbles:true, deltaY:-24}));
+          JSON.stringify(window.__miaogitDebugCapture.drain())
+        "#,
+        );
+        let sample: serde_json::Value = serde_json::from_str(&sample).unwrap();
+        assert!(sample["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| { event["type"] == "wheel" && event["y"] == -24 }));
+        assert!(!sample.to_string().contains("website draft"));
+        assert_eq!(
+            javascript(page, "String(window.__miaogitDebugCapture.stop().stopped)"),
+            "true"
+        );
+        assert_eq!(
+            javascript(
+                page,
+                r#"
+          window.dispatchEvent(new WheelEvent('wheel', {deltaY:1}));
+          String(window.__miaogitDebugCapture.drain().events.length)
+        "#
+            ),
+            "0"
+        );
     }
 
     fn storage_cycle(mtm: MainThreadMarker, home: &NSView) {
