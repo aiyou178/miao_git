@@ -147,10 +147,15 @@ mod macos {
                 page,
                 r#"
           document.body.insertAdjacentHTML('beforeend', '<nav class="repository-tree-list"><ul role="tree"></ul></nav><div id="unrelated"></div>');
-          JSON.stringify([getComputedStyle(document.querySelector('[role=tree]')).overflowAnchor, getComputedStyle(document.getElementById('unrelated')).overflowAnchor])
+          // macOS 15 WebKit does not implement overflow-anchor. Its file rows
+          // still need the minimum-height regression checked below.
+          String(!CSS.supports('overflow-anchor', 'none') || (
+            getComputedStyle(document.querySelector('[role=tree]')).overflowAnchor === 'none' &&
+            getComputedStyle(document.getElementById('unrelated')).overflowAnchor === 'auto'
+          ))
         "#
             ),
-            "[\"none\",\"auto\"]"
+            "true"
         );
         assert_eq!(
             javascript(
