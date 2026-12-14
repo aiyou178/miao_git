@@ -54,6 +54,9 @@ it('handles Ctrl/Cmd+F, match counts, wrapping, missing results and Escape', () 
   expect(root.querySelector('[role=status]')).toHaveTextContent('1/2');
   input.value = 'absent'; input.dispatchEvent(new Event('input'));
   expect(root.querySelector('[role=status]')).toHaveTextContent('未找到匹配项');
+  expect(root.querySelector('[role=status]')).toHaveAttribute('data-no-match');
+  input.value = 'dispatcher'; input.dispatchEvent(new Event('input'));
+  expect(root.querySelector('[role=status]')).not.toHaveAttribute('data-no-match');
   document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   expect(host.hidden).toBe(true);
   document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', metaKey: true, bubbles: true }));
@@ -114,6 +117,9 @@ it('reveals the substring in a long transparent Review chunk and keeps its highl
   input.value = 'absent'; input.dispatchEvent(new Event('input')); paint();
   expect(highlights.childElementCount).toBe(0);
   expect(root.querySelector('[role=status]')).toHaveTextContent('未找到匹配项');
+  expect(root.querySelector('[role=status]')).toHaveAttribute('data-no-match');
+  input.value = 'Postgre'; input.dispatchEvent(new Event('input'));
+  expect(root.querySelector('[role=status]')).not.toHaveAttribute('data-no-match');
   input.value = 'Postgre'; input.dispatchEvent(new Event('input')); paint();
   expect(ranges.at(-1)?.startOffset).toBe(8);
   expect(highlights.childElementCount).toBe(1);

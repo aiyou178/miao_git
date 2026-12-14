@@ -140,7 +140,7 @@ fn safe_error(value: &str) -> String {
         .collect()
 }
 
-fn record(root: &Path, mut entry: Value) {
+pub(crate) fn record(root: &Path, mut entry: Value) {
     let _guard = WRITE.lock();
     let directory = root.join("logs");
     let mut write = || -> std::io::Result<()> {

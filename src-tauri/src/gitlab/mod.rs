@@ -1001,6 +1001,11 @@ impl GitLabService {
                         }
                     }
                 });
+            let builder = if github {
+                builder
+            } else {
+                builder.initialization_script(include_str!("webview/file_tree.js"))
+            };
             // WebKit exposes subframe navigation to our denial handler.
             // WebView2 does not, so other platforms use native URL polling
             // from web_panel_history instead of inserting reporting frames.
@@ -1112,6 +1117,14 @@ impl GitLabService {
             focus_shell_after_hide(app)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn active_web_panel(&self) -> Option<tauri::Webview> {
+        let app = self.app.as_ref()?;
+        self.web_panel_active_pages
+            .lock()
+            .iter()
+            .find_map(|(connection, page)| app.get_webview(&web_panel_label(connection, page)))
     }
 
     pub fn resize_web_panel(
