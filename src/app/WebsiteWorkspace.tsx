@@ -11,6 +11,7 @@ import { ShellHeader } from "./ShellHeader";
 const WebsitePatch = lazy(() => import("../features/review/WebsitePatch").then(m => ({ default: m.WebsitePatch })));
 const ReviewPanel = lazy(() => import("../features/review/ReviewPanel").then(m => ({ default: m.ReviewPanel })));
 const CommitPanel = lazy(() => import("../features/review/ReviewCommitDiffPanel").then(m => ({ default: m.ReviewCommitDiffPanel })));
+const MAX_WARM_INACTIVE_DIFF_TABS = 2;
 export interface WebsiteTarget { id: string; owner: string; url: string; newTab?: boolean }
 
 type PatchView = { url: string; review: WebsiteReview };
@@ -124,6 +125,8 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   const modalOpen = dialog || Boolean(chromeImport);
   const [routes, setRoutes] = useState<Record<string, ReviewLocalDiffRequest | undefined>>({});
   const [patchViews, setPatchViews] = useState<Record<string, PatchView | undefined>>({});
+  const [diffTabOrder, setDiffTabOrder] = useState<string[]>([]);
+  const [dirtyDiffTabs, setDirtyDiffTabs] = useState<Record<string, true>>({});
   const observed = useRef({ page: "", url: "" });
   const bypass = useRef(new Map<string, string>());
   const patch = matchingPatch(patchViews[page], tab.initialUrl);
@@ -155,6 +158,31 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   const report = (reason: unknown) => { if (alive.current) setError(String(reason)); };
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useEffect(() => { if (ownerId) persistTabs(ownerId, tabs); }, [ownerId, tabs]);
+  const touchDiffTab = useCallback((id: string) => {
+    setDiffTabOrder(order => order[0] === id ? order : [id, ...order.filter(item => item !== id)]);
+  }, []);
+  const clearDiffTabState = useCallback((id: string) => {
+    setDiffTabOrder(order => order.includes(id) ? order.filter(item => item !== id) : order);
+    setDirtyDiffTabs(current => {
+      if (!current[id]) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+  }, []);
+  const setDiffTabDirty = useCallback((id: string, dirty: boolean) => {
+    setDirtyDiffTabs(current => {
+      if (Boolean(current[id]) === dirty) return current;
+      if (dirty) return { ...current, [id]: true };
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+  }, []);
+  const activeHasDiff = Boolean(route || patch);
+  useEffect(() => {
+    if (activeHasDiff) touchDiffTab(page);
+  }, [activeHasDiff, page, touchDiffTab]);
 
   const select = (id: string) => {
     setTabs(session => session.activePageId !== id && session.pages.some(item => item.id === id) ? { ...session, activePageId: id } : session);
@@ -178,8 +206,9 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     setPatchViews(values => ({ ...values, [selected]: undefined }));
     pending.current.set(selected, { url: destination, bypass: useWebsite, returnFromDiff });
     setRoutes(values => ({ ...values, [selected]: undefined }));
+    clearDiffTabState(selected);
     setError(""); setDraft(null); setNavigation(versions => ({ ...versions, [selected]: (versions[selected] ?? 0) + 1 }));
-  }, []);
+  }, [clearDiffTabState]);
   useEffect(() => {
     if (!active || modalOpen || !target || target.owner !== ownerId) return;
     if (target.newTab) newTab(target.url);
@@ -353,7 +382,10 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     if (selectedPatch) { navigate(selectedPatch.url, true, true, selected); return; }
     if (!selectedRoute) return;
     if (selectedRoute.committedNavigation) navigate(selectedRoute.url, true, true, selected);
-    else setRoutes(values => ({ ...values, [selected]: undefined }));
+    else {
+      setRoutes(values => ({ ...values, [selected]: undefined }));
+      clearDiffTabState(selected);
+    }
     setDraft(null);
   };
   const result = ({ request, ok }: { request: ReviewLocalDiffRequest; ok: boolean }) => {
@@ -387,11 +419,30 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     if (page === id) setDraft(null);
     setPatchViews(values => ({ ...values, [id]: undefined }));
     setRouteSites(values => ({ ...values, [id]: undefined }));
+    clearDiffTabState(id);
     pending.current.delete(id);
     void enqueue(() => reviewClient.closeReviewWebPanel(ownerId, id)).catch(report);
   };
   const saved = async (connection: Connection) => { await onRefresh(); onOwner(connection.id); setDialog(false); };
   const tabLabel = (item: typeof tab, index: number) => item.title || (item.id === "main" ? owner?.displayName || "Page 1" : item.initialUrl ? new URL(item.initialUrl).pathname.split("/").filter(Boolean).slice(-2).join(" / ") || `Page ${index + 1}` : `Page ${index + 1}`);
+  const mountedDiffTabs = new Set<string>();
+  if (route || patch) mountedDiffTabs.add(page);
+  for (const item of tabs.pages) {
+    if (dirtyDiffTabs[item.id] && (routes[item.id] || matchingPatch(patchViews[item.id], item.initialUrl))) {
+      mountedDiffTabs.add(item.id);
+    }
+  }
+  let warmInactive = 0;
+  for (const id of diffTabOrder) {
+    if (id === page || dirtyDiffTabs[id]) continue;
+    const item = tabs.pages.find(candidate => candidate.id === id);
+    if (!item) continue;
+    if (!routes[id] && !matchingPatch(patchViews[id], item.initialUrl)) continue;
+    if (warmInactive < MAX_WARM_INACTIVE_DIFF_TABS) {
+      mountedDiffTabs.add(id);
+      warmInactive += 1;
+    }
+  }
   return <div className="flex h-full min-h-0 flex-col">
     {active && !tabsOpen && owner && tabRail && createPortal(<>
       <div role="tablist" aria-label="Web pages" aria-orientation="vertical" className="scrollbar-thin flex min-h-0 flex-1 flex-col items-center gap-1 overflow-auto px-1">
@@ -488,14 +539,14 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
           const itemSite = routeSites[item.id];
           const itemPatch = matchingPatch(patchViews[item.id], item.initialUrl);
           const itemActive = active && page === item.id && !modalOpen && panelHidden;
-          if (!itemRoute && !itemPatch) return null;
+          if ((!itemRoute && !itemPatch) || !mountedDiffTabs.has(item.id)) return null;
           return <div key={item.id} hidden={!itemActive} className="relative h-full min-h-0">
             <Suspense fallback={<Loader2 className="animate-spin" />}>
               {itemRoute && itemSite ? itemRoute.commit
                 ? <CommitPanel key={itemRoute.requestId} active={itemActive} request={itemRoute} onOpenWebUrl={openLink} onExit={() => exit(item.id)} onRouteHandled={result} />
                 : <ReviewPanel key={itemRoute.requestId} preferredConnection={connections.find(connection => connection.id === itemRoute.connectionId) ?? itemSite} routeRequest={itemRoute}
-                    webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0, active: itemActive }} onOpenWebUrl={openLink} onRouteHandled={result} onExitLocalDiff={() => exit(item.id)} />
-                : itemPatch && <WebsitePatch key={itemPatch.review.diff.selection.versionId} active={itemActive} review={itemPatch.review} pageId={item.id} onExit={() => exit(item.id)} onWebsite={(target, inNewTab) => inNewTab ? newTab(target) : navigate(target, true, false, item.id)} />}
+                    webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0, active: itemActive }} onOpenWebUrl={openLink} onRouteHandled={result} onExitLocalDiff={() => exit(item.id)} onDraftChange={dirty => setDiffTabDirty(item.id, dirty)} />
+                : itemPatch && <WebsitePatch key={itemPatch.review.diff.selection.versionId} active={itemActive} review={itemPatch.review} pageId={item.id} onExit={() => exit(item.id)} onDraftChange={dirty => setDiffTabDirty(item.id, dirty)} onWebsite={(target, inNewTab) => inNewTab ? newTab(target) : navigate(target, true, false, item.id)} />}
             </Suspense>
           </div>;
         })}

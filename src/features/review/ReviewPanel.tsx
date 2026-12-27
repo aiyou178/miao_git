@@ -17,7 +17,7 @@ import { ReviewCommentTextarea } from "./ReviewCommentTextarea";
 import { ViewFileButton } from "./ViewFileButton";
 import { ReviewViewedButton } from "./ReviewViewedButton";
 import { useDiffNavigation } from "./useDiffNavigation";
-import { useDiffPreparation } from "./useDiffPreparation";
+import { diffPreparationFileKey, useDiffPreparation } from "./useDiffPreparation";
 import {
   ContextBar, contextProps, contextRows, useContextControls, useDiffContext,
   type ContextPages, type ContextProps, type ExpandContext,
@@ -265,6 +265,7 @@ export function ReviewPanel({
   webLayout,
   onOverlayChange,
   onExitLocalDiff,
+  onDraftChange,
 }: {
   active?: boolean;
   unreadCount?: number;
@@ -287,7 +288,9 @@ export function ReviewPanel({
   };
   onOverlayChange?: (open: boolean) => void;
   onExitLocalDiff?: () => void;
+  onDraftChange?: (dirty: boolean) => void;
 }) {
+  const diffOnly = Boolean(webLayout && !webLayout.listVisible);
   const restoredWorkspaceLocation = useRef(
     readReviewWorkspaceLocation(),
   ).current;
@@ -300,9 +303,11 @@ export function ReviewPanel({
   routeHandled.current = onRouteHandled;
   const localDiffActive = useRef(Boolean(webLayout?.localDiffVisible));
   localDiffActive.current = Boolean(webLayout?.localDiffVisible);
-  const [connections, setConnections] = useState<Connection[]>([]);
+  const [connections, setConnections] = useState<Connection[]>(() =>
+    preferredConnection ? [preferredConnection] : [],
+  );
   const [connectionId, setConnectionId] = useState(
-    restoredWorkspaceLocation?.connectionId ?? "",
+    () => preferredConnection?.id ?? restoredWorkspaceLocation?.connectionId ?? "",
   );
   const currentConnectionId = useRef(connectionId);
   currentConnectionId.current = connectionId;
@@ -371,6 +376,14 @@ export function ReviewPanel({
   const [tab, setTab] = useState<DetailTab>(
     restoredWorkspaceLocation?.tab ?? "overview",
   );
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
+  useEffect(() => {
+    if (tab !== "changes") onDraftChangeRef.current?.(false);
+  }, [tab]);
+  useEffect(() => () => {
+    onDraftChangeRef.current?.(false);
+  }, []);
   const [busy, setBusy] = useState<string | null>("startup");
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -553,7 +566,7 @@ export function ReviewPanel({
   useEffect(() => {
     const reactivated = active && !previouslyActive.current;
     previouslyActive.current = active;
-    if (!reactivated) return;
+    if (!reactivated || (diffOnly && preferredConnectionRef.current)) return;
     const generation = ++mergeRequestLoadGeneration.current;
     // Updating the catalog reuses the existing list-loading effect with fresh
     // connection metadata while preserving the user's selected connection.
@@ -562,7 +575,7 @@ export function ReviewPanel({
       setError(formatError(reason));
       setBusy(null);
     });
-  }, [active, refreshConnections]);
+  }, [active, diffOnly, refreshConnections]);
 
   const refreshMergeRequests = useCallback(
     async (id: string, requestedPage = 1, requestedGeneration?: number) => {
@@ -750,6 +763,16 @@ export function ReviewPanel({
   );
 
   useEffect(() => {
+    if (diffOnly) {
+      if (preferredConnectionRef.current) {
+        setBusy((current) => (current === "startup" ? null : current));
+        return;
+      }
+      void refreshConnections()
+        .catch((reason) => setError(formatError(reason)))
+        .finally(() => setBusy((current) => (current === "startup" ? null : current)));
+      return;
+    }
     void Promise.all([
       refreshConnections(),
       reviewClient.getReviewNotificationPreferences(),
@@ -761,7 +784,7 @@ export function ReviewPanel({
       })
       .catch((reason) => setError(formatError(reason)))
       .finally(() => setBusy(null));
-  }, [refreshConnections]);
+  }, [diffOnly, refreshConnections]);
 
   useEffect(() => {
     if (webLayout && !webLayout.listVisible) return;
@@ -791,6 +814,7 @@ export function ReviewPanel({
   }, [connectionId, refreshStatusCounts, webLayout?.listVisible]);
 
   useEffect(() => {
+    if (diffOnly) return;
     let stopped = false;
     let unlisten: (() => void) | undefined;
     void reviewClient
@@ -815,7 +839,7 @@ export function ReviewPanel({
       stopped = true;
       unlisten?.();
     };
-  }, [connectionId]);
+  }, [connectionId, diffOnly]);
 
   const filteredMergeRequests = useMemo(() => {
     const filtered = isGitHub && listFreshness === "live"
@@ -1076,11 +1100,11 @@ export function ReviewPanel({
   }, [operationNotice]);
 
   useEffect(() => {
-    if (!detail || tab !== "pipelines") return;
-    const active = pipelines.some((pipeline) =>
+    if (!detail || tab !== "pipelines" || !active || webLayout?.active === false) return;
+    const activePipeline = pipelines.some((pipeline) =>
       pipelineNeedsRefresh(pipeline.status),
     );
-    if (!active) return;
+    if (!activePipeline) return;
     const refreshInterval = pipelines.some(
       (pipeline) => pipeline.status === "canceling",
     )
@@ -1105,7 +1129,7 @@ export function ReviewPanel({
         });
     }, refreshInterval);
     return () => window.clearInterval(interval);
-  }, [detail, pipelines, tab]);
+  }, [active, detail, pipelines, tab, webLayout?.active]);
 
   useEffect(() => {
     if (!detail || tab !== "overview" || !active || webLayout?.active === false) return;
@@ -2744,6 +2768,7 @@ export function ReviewPanel({
                     onSelect={(file) => diff && void loadPatch(diff, file)}
                     onPublished={recordPublishedDiscussion}
                     onOpenFile={url => openReviewUrl(detail.connectionId, url, true)}
+                    onDraftChange={onDraftChange}
                   />
                 ) : (
                   <Discussions
@@ -6142,6 +6167,7 @@ export function Changes({
   onSelect,
   onPublished,
   onOpenFile,
+  onDraftChange,
 }: {
   onExit?: () => void;
   website?: WebsiteDiffSession;
@@ -6166,6 +6192,7 @@ export function Changes({
   onSelect: (file: DiffFile) => void;
   onPublished: (discussion: ReviewThread) => void;
   onOpenFile?: (url: string) => Promise<void> | void;
+  onDraftChange?: (dirty: boolean) => void;
 }) {
   const preparation = useDiffPreparation({
     connectionId: detail.connectionId, projectId: detail.projectId,
@@ -6173,6 +6200,26 @@ export function Changes({
   });
   const diff = useMemo(() => initialDiff ? { ...initialDiff, files: preparation.files } : null,
     [initialDiff, preparation.files]);
+  const preparationRef = useRef(preparation);
+  preparationRef.current = preparation;
+  const diffRef = useRef(diff);
+  diffRef.current = diff;
+  const dirtyFiles = useRef(new Set<string>());
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
+  const handleFileDraftChange = useCallback((key: string, dirty: boolean) => {
+    const before = dirtyFiles.current.size > 0;
+    if (dirty) dirtyFiles.current.add(key);
+    else dirtyFiles.current.delete(key);
+    const after = dirtyFiles.current.size > 0;
+    if (before !== after) onDraftChangeRef.current?.(after);
+  }, []);
+  useEffect(() => () => {
+    if (dirtyFiles.current.size > 0) {
+      dirtyFiles.current.clear();
+      onDraftChangeRef.current?.(false);
+    }
+  }, []);
   const { opened, expand } = useDiffContext(detail.connectionId, detail.projectId, diff, website?.snapshot);
   const selectedFile = initialSelectedFile && (preparation.files.find(file =>
     diffFileKey(file) === diffFileKey(initialSelectedFile)) ?? initialSelectedFile);
@@ -6626,38 +6673,91 @@ export function Changes({
     [diff],
   );
   useEffect(() => {
-    if (!findOpen || !diff || !findDiffKey || findIndexKey === findDiffKey)
+    if (!findOpen) {
+      setFindPatches({});
+      setFindIndexKey("");
+      setFindIndexing(false);
+      setFindIndexError(null);
+      return;
+    }
+    const currentDiff = diffRef.current;
+    if (!currentDiff || !findDiffKey || findIndexKey === findDiffKey)
       return;
     let stopped = false;
-    let nextIndex = 0;
     let failures = 0;
     const patches: Record<string, string> = {};
-    const files = diff.files.filter((file) => !file.binary && !file.tooLarge);
+    const files = currentDiff.files.filter((file) => !file.binary && !file.tooLarge);
+    const prepared = preparationRef.current.patches;
+    const missing: DiffFile[] = [];
+    for (const file of files) {
+      const key = diffFindFileKey(file.oldPath, file.newPath);
+      const cached = file.patch ?? prepared[diffPreparationFileKey(file)];
+      if (cached != null) patches[key] = cached;
+      else missing.push(file);
+    }
+    if (!missing.length) {
+      setFindPatches(patches);
+      setFindIndexKey(findDiffKey);
+      setFindIndexing(false);
+      setFindIndexError(null);
+      return;
+    }
     setFindIndexing(true);
     setFindIndexError(null);
-    const worker = async () => {
-      while (!stopped) {
-        const index = nextIndex++;
-        if (index >= files.length) return;
-        const file = files[index];
-        const key = diffFindFileKey(file.oldPath, file.newPath);
-        try {
-          patches[key] =
-            file.patch ??
-            (website
-              ? await reviewClient.websiteResource(website.snapshot, "context", {
-                  path: file.newPath, lines: DEFAULT_DIFF_CONTEXT_LINES,
-                  ignore: !!diff.selection.ignoreWhitespace,
-                })
-              : await preparation.requestPatch(file));
-        } catch {
-          failures += 1;
+    const loadMissing = async () => {
+      if (website) {
+        let nextIndex = 0;
+        const worker = async () => {
+          while (!stopped) {
+            const index = nextIndex++;
+            if (index >= missing.length) return;
+            const file = missing[index];
+            const key = diffFindFileKey(file.oldPath, file.newPath);
+            try {
+              patches[key] = await reviewClient.websiteResource(website.snapshot, "context", {
+                path: file.newPath, lines: DEFAULT_DIFF_CONTEXT_LINES,
+                ignore: !!currentDiff.selection.ignoreWhitespace,
+              });
+            } catch {
+              failures += 1;
+            }
+          }
+        };
+        await Promise.all(
+          Array.from({ length: Math.min(6, Math.max(1, missing.length)) }, worker),
+        );
+      } else {
+        const chunkSize = 32;
+        for (let offset = 0; offset < missing.length && !stopped; offset += chunkSize) {
+          const chunk = missing.slice(offset, offset + chunkSize);
+          try {
+            const results = await reviewClient.getReviewDiffFilePatches(
+              detail.connectionId,
+              detail.projectId,
+              detail.iid,
+              chunk.map((file) => ({ oldPath: file.oldPath, newPath: file.newPath })),
+              DEFAULT_DIFF_CONTEXT_LINES,
+              currentDiff.selection,
+              currentDiff.refs,
+            );
+            const matched = new Set<string>();
+            for (const result of results) {
+              const key = diffFindFileKey(result.oldPath, result.newPath);
+              matched.add(key);
+              if (result.patch != null) patches[key] = result.patch;
+              else failures += 1;
+            }
+            for (const file of chunk) {
+              const key = diffFindFileKey(file.oldPath, file.newPath);
+              if (!matched.has(key)) failures += 1;
+            }
+          } catch {
+            failures += chunk.length;
+          }
         }
       }
     };
-    void Promise.all(
-      Array.from({ length: Math.min(6, Math.max(1, files.length)) }, worker),
-    ).then(() => {
+    void loadMissing().then(() => {
       if (stopped) return;
       setFindPatches(patches);
       setFindIndexKey(findDiffKey);
@@ -7348,6 +7448,7 @@ export function Changes({
                   collapsed={collapsedPaths.has(file.newPath)}
                   onCollapsed={setFileCollapsed}
                   onOpenFile={openDiffFile}
+                  onDraftChange={handleFileDraftChange}
                 />
               ))}
               {!filteredFiles.length && (
@@ -7516,6 +7617,7 @@ export function Changes({
                               selection={commentPosition}
                               onPublished={onPublished}
                               onCancel={() => setCommentPosition(null)}
+                              onDraftChange={(dirty) => handleFileDraftChange(diffFileKey(selectedFile), dirty)}
                             />
                           ) : undefined
                         }
@@ -7558,6 +7660,7 @@ export function Changes({
                             selection={commentPosition}
                             onPublished={onPublished}
                             onCancel={() => setCommentPosition(null)}
+                            onDraftChange={(dirty) => handleFileDraftChange(diffFileKey(selectedFile), dirty)}
                           />
                         ) : undefined
                       }
@@ -7601,6 +7704,56 @@ export function Changes({
   );
 }
 
+interface SharedFileObserver {
+  observer: IntersectionObserver;
+  callbacks: Map<Element, (intersecting: boolean) => void>;
+}
+const continuousFileObservers = new WeakMap<Element, SharedFileObserver>();
+function observeContinuousFile(
+  root: Element | null,
+  element: Element,
+  onChange: (intersecting: boolean) => void,
+): () => void {
+  if (typeof IntersectionObserver === "undefined") {
+    onChange(true);
+    return () => {};
+  }
+  if (!root) {
+    const observer = new IntersectionObserver(
+      (entries) => onChange(entries.some((entry) => entry.isIntersecting)),
+      { root: null, rootMargin: "1200px 0px" },
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }
+  let entry = continuousFileObservers.get(root);
+  if (!entry) {
+    const callbacks = new Map<Element, (intersecting: boolean) => void>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const item of entries) {
+          callbacks.get(item.target)?.(item.isIntersecting);
+        }
+      },
+      { root, rootMargin: "1200px 0px" },
+    );
+    entry = { observer, callbacks };
+    continuousFileObservers.set(root, entry);
+  }
+  entry.callbacks.set(element, onChange);
+  entry.observer.observe(element);
+  return () => {
+    const current = continuousFileObservers.get(root);
+    if (!current) return;
+    current.callbacks.delete(element);
+    current.observer.unobserve(element);
+    if (!current.callbacks.size) {
+      current.observer.disconnect();
+      continuousFileObservers.delete(root);
+    }
+  };
+}
+
 const ContinuousDiffFile = memo(function ContinuousDiffFile({
   website,
   detail,
@@ -7624,6 +7777,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   collapsed,
   onCollapsed,
   onOpenFile,
+  onDraftChange,
 }: {
   website?: WebsiteDiffSession;
   detail: ReviewRequest;
@@ -7647,8 +7801,11 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   collapsed: boolean;
   onCollapsed: (path: string, collapsed: boolean) => void;
   onOpenFile?: (url: string) => Promise<void> | void;
+  onDraftChange?: (fileKey: string, dirty: boolean) => void;
 }) {
   const host = useRef<HTMLElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const savedHeight = useRef(0);
   const [visible, setVisible] = useState(initial);
   const [patch, setPatch] = useState<string | null>(
     file.patch ?? indexedPatch ?? null,
@@ -7667,6 +7824,17 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
     new?: ReviewDiffBlob;
   }>({});
   const [position, setPosition] = useState<SplitDiffLineSelection | null>(null);
+  const keepMounted = visible || position != null || findMatch != null;
+  const draftFileKey = diffFileKey(file);
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
+  const reportDraft = useCallback(
+    (dirty: boolean) => onDraftChangeRef.current?.(draftFileKey, dirty),
+    [draftFileKey],
+  );
+  useEffect(() => () => {
+    onDraftChangeRef.current?.(draftFileKey, false);
+  }, [draftFileKey]);
   useEffect(() => {
     if (!findMatch) return;
     setVisible(true);
@@ -7684,24 +7852,21 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   useEffect(() => {
     const element = host.current;
     if (!element) return;
-    if (typeof IntersectionObserver === "undefined") {
-      setVisible(true);
-      return;
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setVisible(true);
-          observer.disconnect();
-        }
-      },
-      { root: root.current, rootMargin: "600px" },
-    );
-    observer.observe(element);
-    return () => observer.disconnect();
+    return observeContinuousFile(root.current, element, (intersecting) => {
+      if (!intersecting && bodyRef.current) {
+        const height = bodyRef.current.getBoundingClientRect().height;
+        if (height > 0) savedHeight.current = height;
+      }
+      setVisible(intersecting);
+    });
   }, [root]);
   useEffect(() => {
-    if (!visible || collapsed || file.tooLarge) return;
+    if (keepMounted || busy || collapsed || indexedPatch != null) return;
+    if (file.patch == null && patch != null) setPatch(null);
+    if (blobs.old || blobs.new) setBlobs({});
+  }, [keepMounted, busy, collapsed, indexedPatch, file.patch, patch, blobs.old, blobs.new]);
+  useEffect(() => {
+    if (!keepMounted || collapsed || file.tooLarge) return;
     if (
       !file.binary && !(renderedImage && isImageDiffFile(file)) &&
       (file.patch != null || indexedPatch != null) &&
@@ -7765,7 +7930,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
       stopped = true;
     };
   }, [
-    visible,
+    keepMounted,
     renderedImage,
     collapsed,
     revision,
@@ -7799,7 +7964,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   );
   const selectLine = useCallback((point: SplitDiffLinePoint, extend: boolean) => setPosition(current =>
     extend && current?.start.side === point.side ? {start: current.start, end: point} : {start:point,end:point}), []);
-  const webEditor = website && position && !website.historical && (diff.commentable ? <InlineCommentComposer website={website} detail={detail} diff={diff} file={file} selection={position} onPublished={onPublished} onCancel={() => setPosition(null)} /> : <button className="secondary-button m-2 text-xs" onClick={async () => {
+  const webEditor = website && position && !website.historical && (diff.commentable ? <InlineCommentComposer website={website} detail={detail} diff={diff} file={file} selection={position} onPublished={onPublished} onCancel={() => setPosition(null)} onDraftChange={reportDraft} /> : <button className="secondary-button m-2 text-xs" onClick={async () => {
     const [start,end] = orderedDiffSelection(position);
     try { website.open(await reviewClient.websiteResource(website.snapshot, "location", {path:file.newPath, side:start.side, start:diffPointCoordinate(start), end:diffPointCoordinate(end)})); }
     catch (reason) { setError(formatError(reason)); }
@@ -7814,10 +7979,13 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
       data-diff-old-path={file.oldPath}
       data-diff-new-path={file.newPath}
       data-collapsed={collapsed}
+      data-mounted={keepMounted ? "true" : "false"}
       className="gitlab-diff-file"
       aria-label={`Diff for ${file.newPath}`}
     >
-      <header className="gitlab-diff-file-header sticky top-0 z-20 flex items-center gap-2 px-3 py-1.5">
+      <header
+        className={`gitlab-diff-file-header flex items-center gap-2 px-3 py-1.5 ${keepMounted && !collapsed ? "sticky top-0 z-20" : ""}`}
+      >
         <button
           className="flex h-7 w-7 shrink-0 select-none items-center justify-center rounded text-[color:var(--diff-strong)] hover:bg-[color:var(--diff-hover)]"
           aria-label={`${collapsed ? "Expand" : "Collapse"} diff for ${file.newPath}`}
@@ -7873,7 +8041,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
         )}
       </header>
       {viewedError && <div role="alert" className="p-3 text-sm text-[color:var(--diff-removed)]">{viewedError}</div>}
-      <div hidden={collapsed}>
+      <div ref={bodyRef} hidden={collapsed}>
         {error && (
           <div
             role="alert"
@@ -7890,8 +8058,11 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
         )}
         {isUnchangedRename(file) && !(renderedImage && isImageDiffFile(file)) ? (
           <RenameNotice file={file} />
-        ) : !visible ? (
-          <div className="h-48 p-4 text-xs text-[color:var(--diff-muted)]">
+        ) : !keepMounted ? (
+          <div
+            className="min-h-48 p-4 text-xs text-[color:var(--diff-muted)]"
+            style={savedHeight.current ? { minHeight: savedHeight.current } : undefined}
+          >
             Scroll to load this file…
           </div>
         ) : file.tooLarge ? (
@@ -7923,6 +8094,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
                   selection={position}
                   onPublished={onPublished}
                   onCancel={() => setPosition(null)}
+                  onDraftChange={reportDraft}
                 />
               ) : undefined
             }
@@ -7962,6 +8134,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
                   selection={position}
                   onPublished={onPublished}
                   onCancel={() => setPosition(null)}
+                  onDraftChange={reportDraft}
                 />
               ) : webEditor
             }
@@ -8875,6 +9048,7 @@ function InlineCommentComposer({
   onPublished,
   onCancel,
   website,
+  onDraftChange,
 }: {
   detail: ReviewRequest;
   diff: DiffSnapshot;
@@ -8883,10 +9057,20 @@ function InlineCommentComposer({
   onPublished: (discussion: ReviewThread) => void;
   onCancel?: () => void;
   website?: WebsiteDiffSession;
+  onDraftChange?: (dirty: boolean) => void;
 }) {
   const draftKey = JSON.stringify([detail.connectionId, detail.projectId, detail.iid, file.newPath]);
   const [body, setBody] = useState(() => website?.drafts.get(draftKey) ?? "");
   const request = useRef({ key:"", id:"" });
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
+  const dirty = body.length > 0;
+  useEffect(() => {
+    onDraftChangeRef.current?.(dirty);
+  }, [dirty]);
+  useEffect(() => () => {
+    onDraftChangeRef.current?.(false);
+  }, []);
   useEffect(() => {
     if (website) {
       if (body) website.drafts.set(draftKey, body);

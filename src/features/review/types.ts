@@ -374,6 +374,18 @@ export interface DiffFile {
   reviewKey?: string | null;
 }
 
+export interface DiffFilePatchRequest {
+  oldPath: string;
+  newPath: string;
+}
+
+export interface ReviewFilePatchResult {
+  oldPath: string;
+  newPath: string;
+  patch?: string;
+  error?: string;
+}
+
 export interface DiffSnapshot {
   source: "local_git" | "github_website";
   completeness: "complete";

@@ -597,3 +597,168 @@ async fn a_cold_route_discovers_the_repository_while_validating_refs_and_ignores
     assert_eq!(result.files[0].new_path, "file.txt");
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn diff_project_caches_successes_without_caching_errors() {
+    let (service, _directory, mut connection, _source, _refs) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    connection.base_url = format!("http://{}", listener.local_addr().unwrap());
+    connection.api_base_url = format!("{}/api/v4/", connection.base_url);
+    service.db.gitlab_connection_upsert(&connection).unwrap();
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    let server = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            while !buf.windows(4).any(|chunk| chunk == b"\r\n\r\n") {
+                let mut chunk = [0_u8; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (status, body) = if attempt == 0 {
+                ("500 Internal Server Error", "{}".to_string())
+            } else {
+                (
+                    "200 OK",
+                    json!({
+                        "http_url_to_repo": "https://gitlab.example.test/team/repo.git",
+                        "ssh_url_to_repo": "git@gitlab.example.test:team/repo.git"
+                    })
+                    .to_string(),
+                )
+            };
+            let _ = stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+
+    assert!(service.diff_project(&connection, 42).await.is_err());
+    let first = service.diff_project(&connection, 42).await.unwrap();
+    assert_eq!(
+        first.http_url_to_repo,
+        "https://gitlab.example.test/team/repo.git"
+    );
+    let second = service.diff_project(&connection, 42).await.unwrap();
+    assert_eq!(second.http_url_to_repo, first.http_url_to_repo);
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
+    server.await.unwrap();
+
+    service.invalidate_connection_caches(&connection.id);
+    assert!(service.recent_projects.lock().is_empty());
+}
+
+#[tokio::test]
+async fn file_patches_batches_same_path_files_and_populates_local_cache() {
+    let (service, _directory, connection, _source, refs) = fixture();
+    let results = service
+        .file_patches(
+            &connection.id,
+            42,
+            7,
+            &[DiffFilePatchRequest {
+                old_path: "file.txt".into(),
+                new_path: "file.txt".into(),
+            }],
+            Some(3),
+            None,
+            Some(refs.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].error.is_none());
+    assert!(results[0].patch.as_deref().unwrap().contains("+after"));
+}
+
+#[tokio::test]
+async fn resolved_mr_handoff_skips_duplicate_mr_fetch_once_and_falls_back_on_stale_head() {
+    let (service, _directory, mut connection, _source, refs) = fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    connection.base_url = format!("http://{}", listener.local_addr().unwrap());
+    connection.api_base_url = format!("{}/api/v4/", connection.base_url);
+    service.db.gitlab_connection_upsert(&connection).unwrap();
+    let mr_json = json!({
+        "id": 7, "iid": 7, "target_project_id": 42, "title": "MR", "state": "opened",
+        "source_branch": "feature", "target_branch": "main", "author": {},
+        "web_url": "http://example.test/mr/7", "created_at": "2026-11-14T00:00:00Z", "updated_at": "2026-11-14T00:00:00Z",
+        "diff_refs": {"base_sha": refs.base_sha, "start_sha": refs.start_sha, "head_sha": refs.head_sha},
+    });
+    let handoff_mr = serde_json::from_value::<RemoteMergeRequest>(mr_json.clone())
+        .unwrap()
+        .into_dto(&connection.id, &[]);
+    let mut stale_mr = handoff_mr.clone();
+    stale_mr.diff_refs.as_mut().unwrap().head_sha = "f".repeat(40);
+    let versions = json!([{"id": 1, "base_commit_sha": refs.base_sha, "start_commit_sha": refs.start_sha, "head_commit_sha": refs.head_sha}]);
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded_paths = Arc::clone(&seen_paths);
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|chunk| chunk == b"\r\n\r\n") {
+                let mut bytes = [0_u8; 4096];
+                let count = stream.read(&mut bytes).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&bytes[..count]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            let path = request.split_whitespace().nth(1).unwrap().to_owned();
+            recorded_paths.lock().push(path.clone());
+            let body = match path.as_str() {
+                "/api/v4/projects/42/merge_requests/7/versions?per_page=1" => versions.to_string(),
+                "/api/v4/projects/42/merge_requests/7" => mr_json.to_string(),
+                other => panic!("unexpected {other}"),
+            };
+            let _ = stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+
+    service
+        .resolved_mr_handoff
+        .lock()
+        .insert((connection.id.clone(), 42, 7), (Instant::now(), handoff_mr));
+    let first = service
+        .diff_catalog(&connection.id, 42, 7, None)
+        .await
+        .unwrap();
+    assert_eq!(first.refs, refs);
+    assert!(service.resolved_mr_handoff.lock().is_empty());
+
+    service
+        .resolved_mr_handoff
+        .lock()
+        .insert((connection.id.clone(), 42, 7), (Instant::now(), stale_mr));
+    let second = service
+        .diff_catalog(&connection.id, 42, 7, None)
+        .await
+        .unwrap();
+    assert_eq!(second.refs, refs);
+    server.await.unwrap();
+    let paths = seen_paths.lock().clone();
+    assert_eq!(
+        paths,
+        vec![
+            "/api/v4/projects/42/merge_requests/7/versions?per_page=1",
+            "/api/v4/projects/42/merge_requests/7/versions?per_page=1",
+            "/api/v4/projects/42/merge_requests/7",
+        ]
+    );
+}

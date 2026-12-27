@@ -198,6 +198,46 @@ pub(crate) fn is_rotating(app: &AppHandle, label: &str) -> bool {
         .is_some_and(|budget| budget.state.lock().cycling_pages.contains(label))
 }
 
+pub(crate) fn has_active_operation(app: &AppHandle, store: &str) -> bool {
+    let Some(budget) = app.try_state::<Arc<StorageBudget>>() else {
+        return false;
+    };
+    let profile = physical_profile(store);
+    let state = budget.state.lock();
+    state.rotating.contains(&profile) || state.operations.get(&profile).copied().unwrap_or(0) > 0
+}
+
+pub(crate) fn unregister_webview(app: &AppHandle, label: &str) {
+    if let Some(budget) = app.try_state::<Arc<StorageBudget>>() {
+        let mut state = budget.state.lock();
+        state.webviews.remove(label);
+        state.cycling_pages.remove(label);
+    }
+}
+
+pub(crate) async fn evict_memory_cache(app: &AppHandle, label: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = rotation::evict_memory_cache(app, label).await;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, label);
+    }
+}
+
+pub(crate) async fn can_hibernate_webview(app: &AppHandle, label: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        rotation::can_hibernate(app, label).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, label);
+        true
+    }
+}
+
 /// Only the page being replaced has special navigation rules. During restore
 /// the site's redirects and subframes need the normal website policy.
 pub(crate) fn rotation_navigation(label: &str, url: &url::Url, allowed_website: bool) -> bool {

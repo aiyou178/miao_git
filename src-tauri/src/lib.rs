@@ -43,7 +43,8 @@ pub fn run() {
             let result = (|| -> Result<(), Box<dyn std::error::Error>> {
                 let db = db::Database::open(&data.join("miaogit.sqlite"))?;
                 storage::start(app.handle(), &data, db.clone());
-                let secrets: Arc<dyn crypto::SecretStore> = Arc::new(crypto::KeyringSecretStore);
+                let secrets: Arc<dyn crypto::SecretStore> =
+                    Arc::new(crypto::KeyringSecretStore::default());
                 let oauth = Arc::new(forge::oauth::OAuthManager::new(
                     db.clone(),
                     secrets.clone(),
@@ -87,6 +88,10 @@ pub fn run() {
                     macos_shortcuts::install(&window)?;
                 }
                 let handle = app.handle().clone();
+                tauri::async_runtime::spawn(run_web_panel_maintenance(
+                    state.clone(),
+                    handle.clone(),
+                ));
                 tauri::async_runtime::spawn(run_gitlab_poll(state, handle));
                 Ok(())
             })();
@@ -255,7 +260,24 @@ async fn run_gitlab_poll(state: Arc<AppState>, app: tauri::AppHandle) {
         } else {
             "review updates"
         };
-        let _ = app.notification().builder().title(title).body(body).show();
+        #[cfg(target_os = "macos")]
+        objc2::rc::autoreleasepool(|_| {
+            let _ = app.notification().builder().title(title).body(body).show();
+        });
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = app.notification().builder().title(title).body(body).show();
+        }
+    }
+}
+
+async fn run_web_panel_maintenance(state: Arc<AppState>, app: tauri::AppHandle) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        if storage::is_stopping(&app) {
+            break;
+        }
+        state.gitlab.maintain_web_panels().await;
     }
 }
 

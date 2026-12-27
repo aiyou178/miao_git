@@ -2467,3 +2467,77 @@ fn restores_the_native_diff_destination_before_the_previous_website_location() {
         );
     }
 }
+
+#[test]
+fn web_panel_label_parsing_and_hibernation_selection_preserve_active_and_store_owners() {
+    assert_eq!(
+        parse_web_panel_label("gitlab-panel-site-1--page-2"),
+        Some(("site-1", "page-2"))
+    );
+    assert_eq!(parse_web_panel_label("other-site--page"), None);
+    assert_eq!(parse_web_panel_label("gitlab-panel-missingsep"), None);
+    assert_eq!(parse_web_panel_label("gitlab-panel---page"), None);
+    assert_eq!(parse_web_panel_label("gitlab-panel-site--"), None);
+
+    let now = Instant::now();
+    let panels = vec![
+        WebPanelSnapshot {
+            label: "gitlab-panel-a--active".into(),
+            last_used: now - Duration::from_secs(900),
+            store_owner: Some("store-a".into()),
+            active: true,
+        },
+        WebPanelSnapshot {
+            label: "gitlab-panel-a--warm1".into(),
+            last_used: now - Duration::from_secs(30),
+            store_owner: Some("store-a".into()),
+            active: false,
+        },
+        WebPanelSnapshot {
+            label: "gitlab-panel-a--warm2".into(),
+            last_used: now - Duration::from_secs(60),
+            store_owner: Some("store-a".into()),
+            active: false,
+        },
+        WebPanelSnapshot {
+            label: "gitlab-panel-a--excess".into(),
+            last_used: now - Duration::from_secs(120),
+            store_owner: Some("store-a".into()),
+            active: false,
+        },
+        WebPanelSnapshot {
+            label: "gitlab-panel-a--idle".into(),
+            last_used: now - Duration::from_secs(700),
+            store_owner: Some("store-a".into()),
+            active: false,
+        },
+        WebPanelSnapshot {
+            label: "gitlab-panel-b--pinned".into(),
+            last_used: now - Duration::from_secs(1200),
+            store_owner: Some("store-b".into()),
+            active: false,
+        },
+        WebPanelSnapshot {
+            label: "gitlab-panel-c--idle".into(),
+            last_used: now - Duration::from_secs(800),
+            store_owner: Some("store-c".into()),
+            active: false,
+        },
+    ];
+    let stores_with_login_host = HashSet::from(["store-c".to_owned()]);
+    let selected = select_web_panels_to_hibernate(
+        &panels,
+        &stores_with_login_host,
+        now,
+        2,
+        Duration::from_secs(600),
+    );
+    assert_eq!(
+        selected,
+        vec![
+            "gitlab-panel-c--idle",
+            "gitlab-panel-a--idle",
+            "gitlab-panel-a--excess",
+        ]
+    );
+}

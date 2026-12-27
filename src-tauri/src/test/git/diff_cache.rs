@@ -111,3 +111,36 @@ async fn separate_adapters_share_repository_locks_and_gc_respects_active_reads()
             .is_ok()
     );
 }
+
+#[test]
+fn memory_cache_serves_hits_detects_external_writes_and_invalidates_by_prefix() {
+    let directory = tempfile::tempdir().unwrap();
+    let repo_a = directory.path().join("repo-a.git");
+    let repo_b = directory.path().join("repo-b.git");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+    let cache = DiffCache::default();
+    let key = serde_json::json!(["patch", "base", "head", "a.rs"]);
+
+    cache.put(&repo_a, key.clone(), &"initial-a".to_owned());
+    cache.put(&repo_b, key.clone(), &"initial-b".to_owned());
+    assert_eq!(
+        cache.get::<String>(&repo_a, key.clone()).as_deref(),
+        Some("initial-a")
+    );
+
+    let path_a = entry_path(&repo_a, &key);
+    let path_b = entry_path(&repo_b, &key);
+    assert!(MEMORY_CACHE.lock().entries.contains_key(&path_a));
+    assert!(MEMORY_CACHE.lock().entries.contains_key(&path_b));
+
+    std::fs::write(&path_a, serde_json::to_vec("externally-updated-a").unwrap()).unwrap();
+    assert_eq!(
+        cache.get::<String>(&repo_a, key.clone()).as_deref(),
+        Some("externally-updated-a")
+    );
+
+    cache.invalidate_prefix(&repo_a);
+    assert!(!MEMORY_CACHE.lock().entries.contains_key(&path_a));
+    assert!(MEMORY_CACHE.lock().entries.contains_key(&path_b));
+}

@@ -1,10 +1,10 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
-    time::SystemTime,
+    sync::{Arc, LazyLock, Weak},
+    time::{Duration, SystemTime},
 };
 
 use parking_lot::Mutex;
@@ -17,6 +17,103 @@ use crate::error::AppResult;
 
 const MAX_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+const TOUCH_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const PRUNE_EVERY_WRITES: usize = 64;
+const PRUNE_EVERY_BYTES: u64 = 4 * 1024 * 1024;
+
+struct MemoryEntry {
+    len: u64,
+    modified: Option<SystemTime>,
+    bytes: Arc<[u8]>,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct MemoryCache {
+    entries: HashMap<PathBuf, MemoryEntry>,
+    order: BTreeMap<u64, PathBuf>,
+    bytes: usize,
+    seq: u64,
+}
+
+impl MemoryCache {
+    fn get(&mut self, path: &Path, len: u64, modified: Option<SystemTime>) -> Option<Arc<[u8]>> {
+        let matched = self
+            .entries
+            .get(path)
+            .is_some_and(|entry| entry.len == len && entry.modified == modified);
+        if !matched {
+            self.remove(path);
+            return None;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let next_seq = self.seq;
+        let entry = self.entries.get_mut(path)?;
+        self.order.remove(&entry.seq);
+        entry.seq = next_seq;
+        self.order.insert(next_seq, path.to_owned());
+        Some(entry.bytes.clone())
+    }
+
+    fn insert(&mut self, path: PathBuf, len: u64, modified: Option<SystemTime>, bytes: Arc<[u8]>) {
+        if bytes.len() > MAX_MEMORY_BYTES {
+            return;
+        }
+        self.remove(&path);
+        while self.bytes.saturating_add(bytes.len()) > MAX_MEMORY_BYTES {
+            let Some((&oldest_seq, oldest_path)) = self.order.iter().next() else {
+                break;
+            };
+            let oldest_path = oldest_path.clone();
+            self.order.remove(&oldest_seq);
+            if let Some(removed) = self.entries.remove(&oldest_path) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes.len());
+            }
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        self.bytes = self.bytes.saturating_add(bytes.len());
+        self.order.insert(seq, path.clone());
+        self.entries.insert(
+            path,
+            MemoryEntry {
+                len,
+                modified,
+                bytes,
+                seq,
+            },
+        );
+    }
+
+    fn remove(&mut self, path: &Path) {
+        if let Some(removed) = self.entries.remove(path) {
+            self.order.remove(&removed.seq);
+            self.bytes = self.bytes.saturating_sub(removed.bytes.len());
+        }
+    }
+
+    fn remove_prefix(&mut self, prefix: &Path) {
+        let keys: Vec<PathBuf> = self
+            .entries
+            .keys()
+            .filter(|path| path.starts_with(prefix))
+            .cloned()
+            .collect();
+        for key in keys {
+            self.remove(&key);
+        }
+    }
+}
+
+#[derive(Default)]
+struct PruneTracker {
+    pending: HashMap<PathBuf, (usize, u64)>,
+    in_flight: HashSet<PathBuf>,
+}
+
+static MEMORY_CACHE: LazyLock<Mutex<MemoryCache>> = LazyLock::new(Default::default);
+static PRUNE_TRACKER: LazyLock<Mutex<PruneTracker>> = LazyLock::new(Default::default);
 
 #[derive(Clone)]
 pub(crate) struct DiffCache {
@@ -35,6 +132,20 @@ impl Default for DiffCache {
 impl DiffCache {
     pub(crate) fn get<T: DeserializeOwned>(&self, repository: &Path, key: Value) -> Option<T> {
         read(&entry_path(repository, &key))
+    }
+    pub(crate) fn put<T: Serialize>(&self, repository: &Path, key: Value, value: &T) {
+        let path = entry_path(repository, &key);
+        let Some(directory) = path.parent() else {
+            return;
+        };
+        if let Ok(bytes) = serde_json::to_vec(value) {
+            if bytes.len() as u64 <= MAX_ENTRY_BYTES {
+                let _ = write(directory, &path, &bytes);
+            }
+        }
+    }
+    pub(crate) fn invalidate_prefix(&self, prefix: &Path) {
+        MEMORY_CACHE.lock().remove_prefix(prefix);
     }
     pub(crate) fn busy(&self, repository: &Path) -> bool {
         self.locks.lock().iter().any(|(path, weak)| {
@@ -97,13 +208,35 @@ fn entry_path(repository: &Path, key: &Value) -> PathBuf {
 }
 
 fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    if std::fs::metadata(path).ok()?.len() > MAX_ENTRY_BYTES {
+    let metadata = std::fs::metadata(path).ok()?;
+    let len = metadata.len();
+    if len > MAX_ENTRY_BYTES {
         return None;
     }
-    let value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    if let Ok(file) = std::fs::File::open(path) {
-        let _ = file.set_modified(SystemTime::now());
+    let mut modified = metadata.modified().ok();
+    if let Some(cached) = MEMORY_CACHE.lock().get(path, len, modified) {
+        if let Ok(value) = serde_json::from_slice(&cached) {
+            return Some(value);
+        }
+        MEMORY_CACHE.lock().remove(path);
     }
+    let raw = std::fs::read(path).ok()?;
+    let value = serde_json::from_slice(&raw).ok()?;
+    let should_touch = modified.is_none_or(|stamp| {
+        SystemTime::now().duration_since(stamp).unwrap_or_default() >= TOUCH_INTERVAL
+    });
+    if should_touch {
+        if let Ok(file) = std::fs::File::open(path) {
+            if file.set_modified(SystemTime::now()).is_ok() {
+                modified = std::fs::metadata(path)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok());
+            }
+        }
+    }
+    MEMORY_CACHE
+        .lock()
+        .insert(path.to_owned(), len, modified, Arc::from(raw));
     Some(value)
 }
 
@@ -112,7 +245,55 @@ fn write(directory: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     temporary.write_all(bytes)?;
     temporary.persist(path)?;
-    prune(directory, MAX_CACHE_BYTES)
+    if let Ok(metadata) = std::fs::metadata(path) {
+        MEMORY_CACHE.lock().insert(
+            path.to_owned(),
+            metadata.len(),
+            metadata.modified().ok(),
+            Arc::from(bytes),
+        );
+    }
+    schedule_prune(directory, bytes.len() as u64);
+    Ok(())
+}
+
+fn schedule_prune(directory: &Path, written: u64) {
+    let dir = {
+        let mut tracker = PRUNE_TRACKER.lock();
+        let busy = tracker.in_flight.contains(directory);
+        let should_prune = {
+            let entry = tracker
+                .pending
+                .entry(directory.to_owned())
+                .or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.saturating_add(written);
+            if !busy && (entry.0 >= PRUNE_EVERY_WRITES || entry.1 >= PRUNE_EVERY_BYTES) {
+                *entry = (0, 0);
+                true
+            } else {
+                false
+            }
+        };
+        if should_prune {
+            tracker.in_flight.insert(directory.to_owned());
+            Some(directory.to_owned())
+        } else {
+            None
+        }
+    };
+    let Some(dir) = dir else {
+        return;
+    };
+    let task = move || {
+        let _ = prune(&dir, MAX_CACHE_BYTES);
+        PRUNE_TRACKER.lock().in_flight.remove(&dir);
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(task);
+    } else {
+        std::thread::spawn(task);
+    }
 }
 
 fn prune(directory: &Path, limit: u64) -> std::io::Result<()> {
@@ -136,7 +317,8 @@ fn prune(directory: &Path, limit: u64) -> std::io::Result<()> {
         if total <= limit {
             break;
         }
-        if std::fs::remove_file(path).is_ok() {
+        if std::fs::remove_file(&path).is_ok() {
+            MEMORY_CACHE.lock().remove(&path);
             total = total.saturating_sub(size);
         }
     }

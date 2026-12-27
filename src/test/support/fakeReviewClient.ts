@@ -16,6 +16,8 @@ import type {
   ReviewUser,
   DiffSnapshot,
   DiffFile,
+  DiffFilePatchRequest,
+  ReviewFilePatchResult,
   MarkdownDiff,
   ReviewThread,
   ReviewApprovalState,
@@ -242,6 +244,37 @@ export class FakeReviewClient implements ReviewClient {
       newPath,
       contextLines,
     );
+  }
+  async getReviewCommitFilePatches(
+    connectionId: string,
+    projectId: string,
+    commitSha: string,
+    files: DiffFilePatchRequest[],
+    contextLines?: number,
+    ignoreWhitespace?: boolean,
+  ): Promise<ReviewFilePatchResult[]> {
+    const results: ReviewFilePatchResult[] = [];
+    for (const file of files) {
+      try {
+        const patch = await this.getReviewCommitFilePatch(
+          connectionId,
+          projectId,
+          commitSha,
+          file.oldPath,
+          file.newPath,
+          contextLines,
+        );
+        results.push({ oldPath: file.oldPath, newPath: file.newPath, patch });
+      } catch (reason) {
+        results.push({
+          oldPath: file.oldPath,
+          newPath: file.newPath,
+          error: String(reason),
+        });
+      }
+    }
+    void ignoreWhitespace;
+    return results;
   }
   async getReviewCommitFileBlob(
     connectionId: string,
@@ -862,6 +895,39 @@ export class FakeReviewClient implements ReviewClient {
     _refs?: DiffRefs,
   ) {
     return "@@ -1 +1 @@\n-old\n+new";
+  }
+  async getReviewDiffFilePatches(
+    connectionId: string,
+    projectId: string,
+    mergeRequestIid: string,
+    files: DiffFilePatchRequest[],
+    contextLines?: number,
+    selection?: ReviewDiffSelection,
+    refs?: DiffRefs,
+  ): Promise<ReviewFilePatchResult[]> {
+    const results: ReviewFilePatchResult[] = [];
+    for (const file of files) {
+      try {
+        const patch = await this.getReviewDiffFilePatch(
+          connectionId,
+          projectId,
+          mergeRequestIid,
+          file.oldPath,
+          file.newPath,
+          contextLines,
+          selection,
+          refs,
+        );
+        results.push({ oldPath: file.oldPath, newPath: file.newPath, patch });
+      } catch (reason) {
+        results.push({
+          oldPath: file.oldPath,
+          newPath: file.newPath,
+          error: String(reason),
+        });
+      }
+    }
+    return results;
   }
   async getReviewDiffStatistics(
     _connectionId: string, _projectId: string, _iid: string, selection: ReviewDiffSelection,

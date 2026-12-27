@@ -70,13 +70,13 @@ use crate::{
         website,
     },
     models::{
-        CiRun, Connection, ConnectionInput, DiffFile, DiffRefs, DiffSnapshot,
+        CiRun, Connection, ConnectionInput, DiffFile, DiffFilePatchRequest, DiffRefs, DiffSnapshot,
         ReviewApprovalRuleInput, ReviewApprovalState, ReviewApprovalUser,
         ReviewArtifactDownloadInput, ReviewAssignmentInput, ReviewAttachment,
         ReviewAttachmentUploadInput, ReviewAwardEmoji, ReviewBranch, ReviewBranchPage,
         ReviewCiActionInput, ReviewCommentInput, ReviewCommit, ReviewCommitRevertInput,
         ReviewDeploymentSummary, ReviewDiffBlob, ReviewDiffSelection, ReviewDiffVersionSummary,
-        ReviewJob, ReviewJobPage, ReviewLabel, ReviewLocalDiffRequest,
+        ReviewFilePatchResult, ReviewJob, ReviewJobPage, ReviewLabel, ReviewLocalDiffRequest,
         ReviewMergeRequestCreateInput, ReviewMergeRequestOperationInput, ReviewMergeRequestPage,
         ReviewMergeRequestQuery, ReviewMergeRequestUpdateInput, ReviewMilestone,
         ReviewNoteUpdateInput, ReviewNotificationPreferences, ReviewPageInfo,
@@ -101,6 +101,13 @@ const MAX_GITLAB_CSRF_PAGE_BYTES: usize = 2 * 1024 * 1024;
 const GITLAB_WEB_PANEL_LABEL_PREFIX: &str = "gitlab-panel-";
 const GITLAB_WEB_PANEL_INTERCEPTION_DURATION: Duration = Duration::from_secs(3);
 const GITLAB_DIFF_NAVIGATION_SCRIPT: &str = include_str!("webview/review_navigation.js");
+const MAX_WARM_BACKGROUND_WEB_PANELS: usize = 2;
+const IDLE_WEB_PANEL_HIBERNATE_AFTER: Duration = Duration::from_secs(600);
+const WEB_PANEL_CACHE_EVICT_COOLDOWN: Duration = Duration::from_secs(60);
+const RECENT_PROJECT_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_RECENT_PROJECTS: usize = 128;
+const RESOLVED_MR_HANDOFF_TTL: Duration = Duration::from_secs(5);
+const MAX_RESOLVED_MR_HANDOFFS: usize = 32;
 
 pub struct GitLabPollResult {
     pub events: Vec<ReviewPollEvent>,
@@ -128,6 +135,12 @@ pub struct GitLabService {
     // Actual persistent store used when a panel was created. A discovered site
     // may later change its mapping, but existing WKWebViews never move stores.
     web_panel_store_owners: Arc<Mutex<HashMap<String, String>>>,
+    web_panel_last_used: Arc<Mutex<HashMap<String, Instant>>>,
+    web_panel_last_cache_evict: Arc<Mutex<HashMap<String, Instant>>>,
+    recent_projects: Arc<Mutex<HashMap<(String, i64), (Instant, RemoteProject)>>>,
+    recent_project_summaries:
+        Arc<Mutex<HashMap<(String, String), (Instant, RemoteProjectSummary)>>>,
+    resolved_mr_handoff: Arc<Mutex<HashMap<(String, i64, i64), (Instant, ReviewRequest)>>>,
     web_session_auth_cache: Arc<Mutex<HashMap<String, Zeroizing<String>>>>,
     web_session_csrf_cache: Arc<Mutex<HashMap<String, Zeroizing<String>>>>,
     web_session_auth_load: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -327,6 +340,11 @@ impl GitLabService {
             web_panel_locations: Arc::new(Mutex::new(HashMap::new())),
             web_panel_active_pages: Arc::new(Mutex::new(HashMap::new())),
             web_panel_store_owners: Arc::new(Mutex::new(HashMap::new())),
+            web_panel_last_used: Arc::new(Mutex::new(HashMap::new())),
+            web_panel_last_cache_evict: Arc::new(Mutex::new(HashMap::new())),
+            recent_projects: Arc::new(Mutex::new(HashMap::new())),
+            recent_project_summaries: Arc::new(Mutex::new(HashMap::new())),
+            resolved_mr_handoff: Arc::new(Mutex::new(HashMap::new())),
             web_session_auth_cache: Arc::new(Mutex::new(HashMap::new())),
             web_session_csrf_cache: Arc::new(Mutex::new(HashMap::new())),
             web_session_auth_load: Arc::new(Mutex::new(HashMap::new())),
@@ -457,6 +475,7 @@ impl GitLabService {
         if replacing_authentication {
             self.web_session_auth_cache.lock().remove(&id);
             self.web_session_csrf_cache.lock().remove(&id);
+            self.invalidate_connection_caches(&id);
         }
         let mut saved = saved;
         saved.has_token = self.secrets.get(&token_account(&id))?.is_some();
@@ -467,6 +486,7 @@ impl GitLabService {
             self.close_web_panel(&id);
         }
         if origin_changed {
+            self.invalidate_connection_caches(&id);
             let previous_store_id = self.db.gitlab_web_session_store_id(&id).ok();
             self.db.gitlab_web_session_store_clear(&id)?;
             if let (Some(previous_store_id), Some(previous_url)) = (
@@ -482,8 +502,10 @@ impl GitLabService {
             }
             let cache = self.cache_root.join(&id);
             if cache.exists() {
-                std::fs::remove_dir_all(cache)?;
+                std::fs::remove_dir_all(&cache)?;
             }
+            crate::git::process::invalidate_known_commits(&cache);
+            self.diff_cache.invalidate_prefix(&cache);
         }
         Ok(saved)
     }
@@ -492,6 +514,7 @@ impl GitLabService {
         let previous = self.db.gitlab_connection_get(id).ok();
         let previous_store_id = self.db.gitlab_web_session_store_id(id).ok();
         self.close_web_panel(id);
+        self.invalidate_connection_caches(id);
         self.web_session_auth_cache.lock().remove(id);
         self.web_session_csrf_cache.lock().remove(id);
         let account = token_account(id);
@@ -508,9 +531,204 @@ impl GitLabService {
         }
         let cache = self.cache_root.join(id);
         if cache.exists() {
-            std::fs::remove_dir_all(cache)?;
+            std::fs::remove_dir_all(&cache)?;
         }
+        crate::git::process::invalidate_known_commits(&cache);
+        self.diff_cache.invalidate_prefix(&cache);
         Ok(())
+    }
+
+    fn invalidate_connection_caches(&self, connection_id: &str) {
+        self.recent_projects
+            .lock()
+            .retain(|(conn, _), _| conn != connection_id);
+        self.recent_project_summaries
+            .lock()
+            .retain(|(conn, _), _| conn != connection_id);
+        self.resolved_mr_handoff
+            .lock()
+            .retain(|(conn, _, _), _| conn != connection_id);
+    }
+
+    fn invalidate_mr_handoff(&self, connection_id: &str, project_id: i64, iid: i64) {
+        self.resolved_mr_handoff
+            .lock()
+            .remove(&(connection_id.to_owned(), project_id, iid));
+    }
+
+    fn spawn_evict_memory_cache(&self, label: &str) {
+        let Some(app) = self.app.clone() else {
+            return;
+        };
+        if crate::storage::is_stopping(&app) || crate::storage::is_rotating(&app, label) {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut evicted = self.web_panel_last_cache_evict.lock();
+            if evicted.get(label).is_some_and(|last| {
+                now.saturating_duration_since(*last) < WEB_PANEL_CACHE_EVICT_COOLDOWN
+            }) {
+                return;
+            }
+            evicted.insert(label.to_owned(), now);
+        }
+        let label = label.to_owned();
+        tauri::async_runtime::spawn(async move {
+            crate::storage::evict_memory_cache(&app, &label).await;
+        });
+    }
+
+    pub async fn maintain_web_panels(&self) {
+        let now = Instant::now();
+        self.recent_projects.lock().retain(|_, (recorded, _)| {
+            now.saturating_duration_since(*recorded) < RECENT_PROJECT_TTL
+        });
+        self.recent_project_summaries
+            .lock()
+            .retain(|_, (recorded, _)| {
+                now.saturating_duration_since(*recorded) < RECENT_PROJECT_TTL
+            });
+        self.resolved_mr_handoff.lock().retain(|_, (recorded, _)| {
+            now.saturating_duration_since(*recorded) < RESOLVED_MR_HANDOFF_TTL
+        });
+
+        let Some(app) = self.app.as_ref() else {
+            return;
+        };
+        if crate::storage::is_stopping(app) {
+            return;
+        }
+
+        let webviews = app.webviews();
+        let live_labels: HashSet<String> = webviews.keys().cloned().collect();
+        self.web_panel_last_used
+            .lock()
+            .retain(|label, _| live_labels.contains(label));
+        self.web_panel_last_cache_evict
+            .lock()
+            .retain(|label, _| live_labels.contains(label));
+
+        let stores_with_login_host: HashSet<String> = webviews
+            .keys()
+            .filter_map(|label| label.strip_prefix("gitlab-login-").map(str::to_owned))
+            .collect();
+        let active_labels: HashSet<String> = self
+            .web_panel_active_pages
+            .lock()
+            .iter()
+            .map(|(conn, page)| web_panel_label(conn, page))
+            .collect();
+        let store_owners = self.web_panel_store_owners.lock().clone();
+        let snapshots = {
+            let mut last_used = self.web_panel_last_used.lock();
+            let mut snapshots = Vec::new();
+            for label in webviews.keys() {
+                if parse_web_panel_label(label).is_none() {
+                    continue;
+                }
+                let used = *last_used.entry(label.clone()).or_insert(now);
+                snapshots.push(WebPanelSnapshot {
+                    label: label.clone(),
+                    last_used: used,
+                    store_owner: store_owners.get(label).cloned(),
+                    active: active_labels.contains(label),
+                });
+            }
+            snapshots
+        };
+
+        let candidates = select_web_panels_to_hibernate(
+            &snapshots,
+            &stores_with_login_host,
+            now,
+            MAX_WARM_BACKGROUND_WEB_PANELS,
+            IDLE_WEB_PANEL_HIBERNATE_AFTER,
+        );
+        for label in candidates {
+            let Some((conn_id, page_id)) = parse_web_panel_label(&label) else {
+                continue;
+            };
+            let is_active = || {
+                self.web_panel_active_pages
+                    .lock()
+                    .get(conn_id)
+                    .is_some_and(|page| page == page_id)
+            };
+            if crate::storage::is_stopping(app)
+                || is_active()
+                || crate::storage::is_rotating(app, &label)
+            {
+                continue;
+            }
+            let store_owner = self.web_panel_store_owners.lock().get(&label).cloned();
+            let effective_store = store_owner
+                .clone()
+                .or_else(|| self.web_panel_store_id(conn_id).ok());
+            if effective_store
+                .as_deref()
+                .is_some_and(|store| crate::storage::has_active_operation(app, store))
+            {
+                continue;
+            }
+            if !crate::storage::can_hibernate_webview(app, &label).await {
+                continue;
+            }
+            if crate::storage::is_stopping(app)
+                || is_active()
+                || crate::storage::is_rotating(app, &label)
+                || effective_store
+                    .as_deref()
+                    .is_some_and(|store| crate::storage::has_active_operation(app, store))
+            {
+                continue;
+            }
+            if let Some(webview) = app.get_webview(&label) {
+                self.persist_web_panel_url_direct(conn_id, page_id, &webview);
+            } else {
+                continue;
+            }
+            if let Some(store_id) = store_owner.as_deref() {
+                self.persist_web_session_cookies(app, store_id).await;
+            }
+            if crate::storage::is_stopping(app)
+                || is_active()
+                || crate::storage::is_rotating(app, &label)
+                || effective_store
+                    .as_deref()
+                    .is_some_and(|store| crate::storage::has_active_operation(app, store))
+            {
+                continue;
+            }
+            if let Some(store_id) = store_owner.as_deref() {
+                let has_other_host = app.get_webview(&web_login_window_label(store_id)).is_some()
+                    || self
+                        .web_panel_store_owners
+                        .lock()
+                        .iter()
+                        .any(|(other_label, owner)| {
+                            other_label != &label
+                                && owner == store_id
+                                && app.get_webview(other_label).is_some()
+                        });
+                if !has_other_host {
+                    continue;
+                }
+            }
+            self.web_panel_locations.lock().remove(&label);
+            self.web_panel_navigation_bypass.lock().remove(&label);
+            self.web_panel_diff_navigation_requests
+                .lock()
+                .remove(&label);
+            self.web_panel_diff_interceptions.lock().remove(&label);
+            self.web_panel_store_owners.lock().remove(&label);
+            self.web_panel_last_used.lock().remove(&label);
+            self.web_panel_last_cache_evict.lock().remove(&label);
+            crate::storage::unregister_webview(app, &label);
+            if let Some(webview) = app.get_webview(&label) {
+                let _ = webview.close();
+            }
+        }
     }
 
     pub(crate) fn close_web_panel(&self, id: &str) {
@@ -528,6 +746,9 @@ impl GitLabService {
                     .remove(&label);
                 self.web_panel_diff_interceptions.lock().remove(&label);
                 self.web_panel_store_owners.lock().remove(&label);
+                self.web_panel_last_used.lock().remove(&label);
+                self.web_panel_last_cache_evict.lock().remove(&label);
+                crate::storage::unregister_webview(app, &label);
                 let _ = webview.close();
             }
         }
@@ -547,6 +768,8 @@ impl GitLabService {
             .lock()
             .remove(&label);
         self.web_panel_diff_interceptions.lock().remove(&label);
+        self.web_panel_last_used.lock().remove(&label);
+        self.web_panel_last_cache_evict.lock().remove(&label);
         if let Some(store_id) = store_id {
             self.spawn_persist_web_session_cookies(&store_id);
         }
@@ -560,6 +783,9 @@ impl GitLabService {
                 self.persist_web_panel_url(id, page_id, &webview);
             }
             self.web_panel_active_pages.lock().remove(id);
+        }
+        if let Some(app) = self.app.as_ref() {
+            crate::storage::unregister_webview(app, &label);
         }
         if let Some(webview) = self.app.as_ref().and_then(|app| app.get_webview(&label)) {
             webview
@@ -656,17 +882,30 @@ impl GitLabService {
         let _navigation = crate::storage::website_navigation(app, &store_id).await?;
         let (panel_position, panel_size) = web_panel_layout(app, &bounds)?;
         let sibling_prefix = web_panel_connection_prefix(id);
+        let previous_active_label = self
+            .web_panel_active_pages
+            .lock()
+            .get(id)
+            .map(|page| web_panel_label(id, page));
+        let now = Instant::now();
         for (sibling_label, sibling) in app.webviews() {
             if sibling_label.starts_with(&sibling_prefix) && sibling_label != label {
                 if let Some(sibling_page_id) = sibling_label.strip_prefix(&sibling_prefix) {
                     self.persist_web_panel_url(id, sibling_page_id, &sibling);
                 }
                 prepare_panel_host(&sibling, false)?;
+                if previous_active_label.as_deref() == Some(sibling_label.as_str()) {
+                    self.web_panel_last_used
+                        .lock()
+                        .insert(sibling_label.clone(), now);
+                    self.spawn_evict_memory_cache(&sibling_label);
+                }
             }
         }
         self.web_panel_active_pages
             .lock()
             .insert(id.to_owned(), page_id.to_owned());
+        self.web_panel_last_used.lock().insert(label.clone(), now);
         let mut initial_diff_url = None;
         let webview = if let Some(webview) = app.get_webview(&label) {
             webview
@@ -1061,11 +1300,22 @@ impl GitLabService {
             if let Ok(store_id) = self.db.gitlab_web_session_store_id(id) {
                 self.spawn_persist_web_session_cookies(&store_id);
             }
+            let previous_active_label = self
+                .web_panel_active_pages
+                .lock()
+                .get(id)
+                .map(|page| web_panel_label(id, page));
+            let now = Instant::now();
             if let Some(page_id) = page_id {
                 validate_web_page_id(page_id)?;
-                if let Some(webview) = app.get_webview(&web_panel_label(id, page_id)) {
+                let label = web_panel_label(id, page_id);
+                if let Some(webview) = app.get_webview(&label) {
                     self.persist_web_panel_url(id, page_id, &webview);
                     prepare_panel_host(&webview, false)?;
+                    if previous_active_label.as_deref() == Some(label.as_str()) {
+                        self.web_panel_last_used.lock().insert(label.clone(), now);
+                    }
+                    self.spawn_evict_memory_cache(&label);
                 }
             } else {
                 let prefix = web_panel_connection_prefix(id);
@@ -1075,6 +1325,10 @@ impl GitLabService {
                             self.persist_web_panel_url(id, sibling_page_id, &webview);
                         }
                         prepare_panel_host(&webview, false)?;
+                        if previous_active_label.as_deref() == Some(label.as_str()) {
+                            self.web_panel_last_used.lock().insert(label.clone(), now);
+                            self.spawn_evict_memory_cache(&label);
+                        }
                     }
                 }
             }
@@ -1099,10 +1353,14 @@ impl GitLabService {
         }
         let active_pages = self.web_panel_active_pages.lock().clone();
         let return_to_native = !active_pages.is_empty();
+        let now = Instant::now();
         for (connection_id, page_id) in active_pages {
-            if let Some(webview) = app.get_webview(&web_panel_label(&connection_id, &page_id)) {
+            let label = web_panel_label(&connection_id, &page_id);
+            if let Some(webview) = app.get_webview(&label) {
                 self.persist_web_panel_url(&connection_id, &page_id, &webview);
             }
+            self.web_panel_last_used.lock().insert(label.clone(), now);
+            self.spawn_evict_memory_cache(&label);
             if let Ok(store_id) = self.db.gitlab_web_session_store_id(&connection_id) {
                 self.spawn_persist_web_session_cookies(&store_id);
             }
@@ -1310,6 +1568,10 @@ impl GitLabService {
         {
             return;
         }
+        self.persist_web_panel_url_direct(id, page_id, webview);
+    }
+
+    fn persist_web_panel_url_direct(&self, id: &str, page_id: &str, webview: &tauri::Webview) {
         if self.web_panel_connection(id).is_err() {
             return;
         }
@@ -1810,6 +2072,46 @@ impl GitLabService {
             .await?
             .into_dto(connection_id, &watched);
         self.db.gitlab_merge_request_upsert(&mr)?;
+        if let (Ok(project_id), Ok(mr_iid)) = (
+            parse_id(&mr.project_id, "GitLab project id"),
+            parse_id(&mr.iid, "GitLab merge request iid"),
+        ) {
+            let now = Instant::now();
+            {
+                let mut handoffs = self.resolved_mr_handoff.lock();
+                handoffs.retain(|_, (recorded, _)| {
+                    now.saturating_duration_since(*recorded) < RESOLVED_MR_HANDOFF_TTL
+                });
+                if handoffs.len() >= MAX_RESOLVED_MR_HANDOFFS {
+                    if let Some(oldest) = handoffs
+                        .iter()
+                        .min_by_key(|(_, (recorded, _))| *recorded)
+                        .map(|(key, _)| key.clone())
+                    {
+                        handoffs.remove(&oldest);
+                    }
+                }
+                handoffs.insert(
+                    (connection_id.to_owned(), project_id, mr_iid),
+                    (now, mr.clone()),
+                );
+            }
+            if self.app.is_some() {
+                if let Some(refs) = mr.diff_refs.clone() {
+                    if validate_sha(&refs.base_sha).is_ok() && validate_sha(&refs.head_sha).is_ok()
+                    {
+                        let service = self.clone();
+                        let warm_connection = connection.clone();
+                        let warm_mr = mr.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = service
+                                .prepare_git_cache(&warm_connection, &warm_mr, &refs)
+                                .await;
+                        });
+                    }
+                }
+            }
+        }
         Ok(mr)
     }
 
@@ -2326,19 +2628,8 @@ impl GitLabService {
         let started = Instant::now();
         let connection = self.get_connection(connection_id)?;
         let (project_path, reference) = parse_commit_url(&connection, &Url::parse(url)?)?;
-        let project: RemoteProjectSummary = self
-            .request(
-                &connection,
-                Method::GET,
-                &format!(
-                    "projects/{}",
-                    url::form_urlencoded::byte_serialize(project_path.as_bytes())
-                        .collect::<String>()
-                ),
-                None,
-            )
-            .await?
-            .json()
+        let project = self
+            .diff_project_summary(&connection, &project_path)
             .await?;
         let commit: RemoteCommit = self
             .request(
@@ -2436,6 +2727,40 @@ impl GitLabService {
         .await
     }
 
+    pub async fn commit_file_patches(
+        &self,
+        connection_id: &str,
+        project_id: i64,
+        commit_sha: &str,
+        files: &[DiffFilePatchRequest],
+        context_lines: Option<u32>,
+        ignore_whitespace: bool,
+    ) -> AppResult<Vec<ReviewFilePatchResult>> {
+        if files.len() > crate::git::MAX_PATCH_BATCH_REQUEST {
+            return Err(AppError::InvalidInput(
+                "Too many diff files requested".into(),
+            ));
+        }
+        let context_lines = validate_diff_context_lines(context_lines)?;
+        for file in files {
+            validate_diff_path(&file.old_path)?;
+            validate_diff_path(&file.new_path)?;
+        }
+        let connection = self.db.gitlab_connection_get(connection_id)?;
+        let refs = self
+            .local_commit_refs(&connection, project_id, commit_sha)
+            .await?;
+        self.cached_file_patches(
+            &connection,
+            project_id,
+            &refs,
+            files,
+            Some(context_lines),
+            ignore_whitespace,
+        )
+        .await
+    }
+
     pub async fn commit_file_blob(
         &self,
         connection_id: &str,
@@ -2480,15 +2805,7 @@ impl GitLabService {
         // Read the actual object: rev-list can hide a parent at a shallow boundary.
         let parent = first_commit_parent(&bytes)?;
         let base = if let Some(parent) = parent {
-            if self
-                .git_output(
-                    &cache,
-                    connection,
-                    ["cat-file", "-e", &format!("{parent}^{{commit}}")],
-                )
-                .await
-                .is_err()
-            {
+            if !crate::git::process::contains_commits(&cache, &[parent.as_str()]).await {
                 self.fetch_commit_objects(connection, project_id, &parent)
                     .await?;
             }
@@ -2522,15 +2839,7 @@ impl GitLabService {
         validate_sha(sha)?;
         let cache = self.cache_path(&connection.id, project_id);
         let _guard = self.diff_cache.lock(&cache).await;
-        if self
-            .git_output(
-                &cache,
-                connection,
-                ["cat-file", "-e", &format!("{sha}^{{commit}}")],
-            )
-            .await
-            .is_ok()
-        {
+        if crate::git::process::contains_commits(&cache, &[sha]).await {
             return Ok(());
         }
         if !cache.join("HEAD").exists() {
@@ -2542,16 +2851,7 @@ impl GitLabService {
             )
             .await?;
         }
-        let project: RemoteProject = self
-            .request(
-                connection,
-                Method::GET,
-                &format!("projects/{project_id}"),
-                None,
-            )
-            .await?
-            .json()
-            .await?;
+        let project = self.diff_project(connection, project_id).await?;
         let target = Url::parse(&connection.base_url)?;
         let transport = self
             .authentication(connection, &target)
@@ -2637,11 +2937,30 @@ impl GitLabService {
         // Resolving a web route already recorded a candidate pair. On a cold
         // comparison overlap repository discovery with both remote checks.
         // A stale hint can only cost a lookup, never select the revision.
+        let handoff_mr = {
+            let mut handoffs = self.resolved_mr_handoff.lock();
+            handoffs
+                .remove(&(connection_id.to_owned(), project_id, iid))
+                .filter(|(recorded, _)| recorded.elapsed() < RESOLVED_MR_HANDOFF_TTL)
+                .map(|(_, mr)| mr)
+        };
         let validate = async {
-            let (mr, latest) = tokio::try_join!(
-                self.diff_merge_request(&connection, project_id, iid),
-                self.latest_diff_refs(&connection, project_id, iid),
-            )?;
+            let (mr, latest) = if let Some(cached_mr) = handoff_mr {
+                let latest = self.latest_diff_refs(&connection, project_id, iid).await?;
+                if cached_mr.diff_refs.as_ref() == Some(&latest) {
+                    (cached_mr, latest)
+                } else {
+                    let fresh = self
+                        .diff_merge_request(&connection, project_id, iid)
+                        .await?;
+                    (fresh, latest)
+                }
+            } else {
+                tokio::try_join!(
+                    self.diff_merge_request(&connection, project_id, iid),
+                    self.latest_diff_refs(&connection, project_id, iid),
+                )?
+            };
             let resolved = self
                 .resolve_diff_selection(
                     &connection,
@@ -2819,6 +3138,200 @@ impl GitLabService {
                 .await;
         }
         result
+    }
+
+    pub async fn file_patches(
+        &self,
+        connection_id: &str,
+        project_id: i64,
+        iid: i64,
+        files: &[DiffFilePatchRequest],
+        context_lines: Option<u32>,
+        selection: Option<ReviewDiffSelection>,
+        refs: Option<DiffRefs>,
+    ) -> AppResult<Vec<ReviewFilePatchResult>> {
+        if files.len() > crate::git::MAX_PATCH_BATCH_REQUEST {
+            return Err(AppError::InvalidInput(
+                "Too many diff files requested".into(),
+            ));
+        }
+        let context_lines = validate_diff_context_lines(context_lines)?;
+        for file in files {
+            validate_diff_path(&file.old_path)?;
+            validate_diff_path(&file.new_path)?;
+        }
+        let connection = self.db.gitlab_connection_get(connection_id)?;
+        let (refs, ignore_whitespace) = self
+            .file_snapshot(&connection, project_id, iid, selection, refs)
+            .await?;
+        let mut results = self
+            .cached_file_patches(
+                &connection,
+                project_id,
+                &refs,
+                files,
+                Some(context_lines),
+                ignore_whitespace,
+            )
+            .await?;
+        if results.iter().any(|item| item.error.is_some())
+            && self
+                .restore_file_objects(&connection, project_id, iid, &refs)
+                .await?
+        {
+            let failed_indices: Vec<usize> = results
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| item.error.is_some().then_some(index))
+                .collect();
+            let retry_files: Vec<DiffFilePatchRequest> = failed_indices
+                .iter()
+                .map(|&index| files[index].clone())
+                .collect();
+            let retried = self
+                .cached_file_patches(
+                    &connection,
+                    project_id,
+                    &refs,
+                    &retry_files,
+                    Some(context_lines),
+                    ignore_whitespace,
+                )
+                .await?;
+            for (index, item) in failed_indices.into_iter().zip(retried) {
+                results[index] = item;
+            }
+        }
+        Ok(results)
+    }
+
+    async fn cached_file_patches(
+        &self,
+        connection: &Connection,
+        project_id: i64,
+        refs: &DiffRefs,
+        files: &[DiffFilePatchRequest],
+        context_lines: Option<u32>,
+        ignore_whitespace: bool,
+    ) -> AppResult<Vec<ReviewFilePatchResult>> {
+        let context_lines = validate_diff_context_lines(context_lines)?;
+        let cache = self.cache_path(&connection.id, project_id);
+        let mut results: Vec<Option<ReviewFilePatchResult>> = vec![None; files.len()];
+        let mut batch_positions: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut batch_order: Vec<String> = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            let key = json!([
+                "patch",
+                connection.base_url,
+                refs.base_sha,
+                refs.head_sha,
+                file.old_path,
+                file.new_path,
+                context_lines,
+                ignore_whitespace
+            ]);
+            if let Some(cached) = self.diff_cache.get::<String>(&cache, key) {
+                results[index] = Some(ReviewFilePatchResult {
+                    old_path: file.old_path.clone(),
+                    new_path: file.new_path.clone(),
+                    patch: Some(cached),
+                    error: None,
+                });
+            } else if file.old_path == file.new_path {
+                let entry = batch_positions
+                    .entry(file.new_path.clone())
+                    .or_insert_with(|| {
+                        batch_order.push(file.new_path.clone());
+                        Vec::new()
+                    });
+                entry.push(index);
+            }
+        }
+        let unified_arg = format!("--unified={context_lines}");
+        for chunk in batch_order.chunks(crate::git::MAX_PATCH_BATCH_FILES) {
+            let literals: Vec<String> = chunk
+                .iter()
+                .map(|file_path| format!(":(literal){file_path}"))
+                .collect();
+            let mut args = vec![
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                unified_arg.as_str(),
+            ];
+            if ignore_whitespace {
+                args.push("--ignore-all-space");
+            }
+            args.extend([refs.base_sha.as_str(), refs.head_sha.as_str(), "--"]);
+            args.extend(literals.iter().map(String::as_str));
+            if let Ok(bytes) = crate::git::process::output_with_limit(
+                &cache,
+                &args,
+                None,
+                crate::git::MAX_BATCH_DIFF_BYTES,
+            )
+            .await
+            {
+                let sections = crate::git::split_multi_file_patch(&bytes, MAX_FILE_PATCH_BYTES);
+                for (file_path, section) in sections {
+                    let key = json!([
+                        "patch",
+                        connection.base_url,
+                        refs.base_sha,
+                        refs.head_sha,
+                        file_path,
+                        file_path,
+                        context_lines,
+                        ignore_whitespace
+                    ]);
+                    self.diff_cache.put(&cache, key, &section);
+                    if let Some(indices) = batch_positions.get(&file_path) {
+                        for &index in indices {
+                            results[index] = Some(ReviewFilePatchResult {
+                                old_path: file_path.clone(),
+                                new_path: file_path.clone(),
+                                patch: Some(section.clone()),
+                                error: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut output = Vec::with_capacity(files.len());
+        for (index, file) in files.iter().enumerate() {
+            if let Some(result) = results[index].take() {
+                output.push(result);
+                continue;
+            }
+            match self
+                .cached_file_patch(
+                    connection,
+                    project_id,
+                    refs,
+                    &file.old_path,
+                    &file.new_path,
+                    Some(context_lines),
+                    ignore_whitespace,
+                )
+                .await
+            {
+                Ok(patch) => output.push(ReviewFilePatchResult {
+                    old_path: file.old_path.clone(),
+                    new_path: file.new_path.clone(),
+                    patch: Some(patch),
+                    error: None,
+                }),
+                Err(error) => output.push(ReviewFilePatchResult {
+                    old_path: file.old_path.clone(),
+                    new_path: file.new_path.clone(),
+                    patch: None,
+                    error: Some(error.to_string()),
+                }),
+            }
+        }
+        Ok(output)
     }
 
     async fn cached_file_patch(
@@ -3525,6 +4038,7 @@ impl GitLabService {
         };
         self.db
             .gitlab_discussion_upsert(&input.connection_id, project_id, iid, &discussion)?;
+        self.invalidate_mr_handoff(&input.connection_id, project_id, iid);
         Ok(discussion)
     }
 
@@ -3841,6 +4355,7 @@ impl GitLabService {
                 return Err(error);
             }
         }
+        self.invalidate_mr_handoff(&input.connection_id, project_id, iid);
         self.get_merge_request(&input.connection_id, project_id, iid)
             .await
     }
@@ -4355,6 +4870,7 @@ impl GitLabService {
             Some(Value::Object(payload)),
         )
         .await?;
+        self.invalidate_mr_handoff(&input.connection_id, project_id, iid);
         self.get_merge_request(&input.connection_id, project_id, iid)
             .await
     }
@@ -4747,6 +5263,7 @@ impl GitLabService {
             Some(Value::Object(payload)),
         )
         .await?;
+        self.invalidate_mr_handoff(&input.connection_id, project_id, iid);
         self.get_merge_request(&input.connection_id, project_id, iid)
             .await
     }
@@ -4765,6 +5282,7 @@ impl GitLabService {
             None,
         )
         .await?;
+        self.invalidate_mr_handoff(connection_id, project_id, iid);
         self.db
             .gitlab_merge_request_mark_deleted(connection_id, project_id, iid)
     }
@@ -5659,7 +6177,17 @@ impl GitLabService {
         connection: &Connection,
         project_id: i64,
     ) -> AppResult<RemoteProject> {
-        Ok(self
+        let key = (connection.id.clone(), project_id);
+        if let Some(cached) = self
+            .recent_projects
+            .lock()
+            .get(&key)
+            .filter(|(recorded, _)| recorded.elapsed() < RECENT_PROJECT_TTL)
+            .map(|(_, value)| value.clone())
+        {
+            return Ok(cached);
+        }
+        let project: RemoteProject = self
             .request(
                 connection,
                 Method::GET,
@@ -5668,7 +6196,70 @@ impl GitLabService {
             )
             .await?
             .json()
-            .await?)
+            .await?;
+        let now = Instant::now();
+        let mut cache = self.recent_projects.lock();
+        cache.retain(|_, (recorded, _)| {
+            now.saturating_duration_since(*recorded) < RECENT_PROJECT_TTL
+        });
+        if cache.len() >= MAX_RECENT_PROJECTS {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, (recorded, _))| *recorded)
+                .map(|(entry_key, _)| entry_key.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, (now, project.clone()));
+        Ok(project)
+    }
+
+    async fn diff_project_summary(
+        &self,
+        connection: &Connection,
+        project_path: &str,
+    ) -> AppResult<RemoteProjectSummary> {
+        let key = (connection.id.clone(), project_path.to_owned());
+        if let Some(cached) = self
+            .recent_project_summaries
+            .lock()
+            .get(&key)
+            .filter(|(recorded, _)| recorded.elapsed() < RECENT_PROJECT_TTL)
+            .map(|(_, value)| value.clone())
+        {
+            return Ok(cached);
+        }
+        let project: RemoteProjectSummary = self
+            .request(
+                connection,
+                Method::GET,
+                &format!(
+                    "projects/{}",
+                    url::form_urlencoded::byte_serialize(project_path.as_bytes())
+                        .collect::<String>()
+                ),
+                None,
+            )
+            .await?
+            .json()
+            .await?;
+        let now = Instant::now();
+        let mut cache = self.recent_project_summaries.lock();
+        cache.retain(|_, (recorded, _)| {
+            now.saturating_duration_since(*recorded) < RECENT_PROJECT_TTL
+        });
+        if cache.len() >= MAX_RECENT_PROJECTS {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, (recorded, _))| *recorded)
+                .map(|(entry_key, _)| entry_key.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, (now, project.clone()));
+        Ok(project)
     }
 
     async fn prepare_git_cache(
@@ -5809,26 +6400,14 @@ impl GitLabService {
     async fn git_cache_contains_refs(
         &self,
         cache: &Path,
-        connection: &Connection,
+        _connection: &Connection,
         refs: &DiffRefs,
     ) -> bool {
-        if !cache.join("HEAD").exists() {
-            return false;
-        }
-        for sha in [&refs.base_sha, &refs.head_sha] {
-            if self
-                .git_output(
-                    cache,
-                    connection,
-                    ["cat-file", "-e", &format!("{sha}^{{commit}}")],
-                )
-                .await
-                .is_err()
-            {
-                return false;
-            }
-        }
-        true
+        crate::git::process::contains_commits(
+            cache,
+            &[refs.base_sha.as_str(), refs.head_sha.as_str()],
+        )
+        .await
     }
 
     fn prune_git_cache(&self, keep: &Path) -> AppResult<()> {
@@ -5866,6 +6445,8 @@ impl GitLabService {
                 continue;
             }
             std::fs::remove_dir_all(&path)?;
+            crate::git::process::invalidate_known_commits(&path);
+            self.diff_cache.invalidate_prefix(&path);
             total = total.saturating_sub(size);
         }
         Ok(())
@@ -5882,8 +6463,7 @@ impl GitLabService {
         if args.first() != Some(&"fetch") {
             return crate::git::process::output(cache, &args, None).await;
         }
-        let git = which::which("git")
-            .map_err(|_| AppError::Runtime("Git executable is unavailable".into()))?;
+        let git = crate::git::process::git_binary()?;
         let repository_url = Url::parse(&connection.base_url)?;
         let authentication = self.authentication(connection, &repository_url).await?;
         let transport = authentication.git_repository_transport();
@@ -6545,13 +7125,13 @@ impl From<RemoteAwardEmoji> for ReviewAwardEmoji {
         }
     }
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct RemoteProject {
     http_url_to_repo: String,
     ssh_url_to_repo: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct RemoteProjectSummary {
     id: i64,
     name: String,
@@ -7287,6 +7867,86 @@ fn web_panel_connection_prefix(id: &str) -> String {
 
 fn web_panel_label(id: &str, page_id: &str) -> String {
     format!("{}{page_id}", web_panel_connection_prefix(id))
+}
+
+fn parse_web_panel_label(label: &str) -> Option<(&str, &str)> {
+    let rest = label.strip_prefix(GITLAB_WEB_PANEL_LABEL_PREFIX)?;
+    let (connection_id, page_id) = rest.split_once("--")?;
+    if connection_id.is_empty() || page_id.is_empty() {
+        return None;
+    }
+    Some((connection_id, page_id))
+}
+
+#[derive(Clone, Debug)]
+struct WebPanelSnapshot {
+    label: String,
+    last_used: Instant,
+    store_owner: Option<String>,
+    active: bool,
+}
+
+fn select_web_panels_to_hibernate(
+    panels: &[WebPanelSnapshot],
+    stores_with_login_host: &HashSet<String>,
+    now: Instant,
+    max_warm_background: usize,
+    idle_after: Duration,
+) -> Vec<String> {
+    let active_stores: HashSet<&str> = panels
+        .iter()
+        .filter(|panel| panel.active)
+        .filter_map(|panel| panel.store_owner.as_deref())
+        .collect();
+
+    let mut inactive: Vec<&WebPanelSnapshot> =
+        panels.iter().filter(|panel| !panel.active).collect();
+    inactive.sort_by(|left, right| {
+        right
+            .last_used
+            .cmp(&left.last_used)
+            .then_with(|| right.label.cmp(&left.label))
+    });
+
+    let mut pinned_stores: HashSet<&str> = HashSet::new();
+    let mut pinned_labels: HashSet<&str> = HashSet::new();
+    for panel in &inactive {
+        let Some(store) = panel.store_owner.as_deref() else {
+            continue;
+        };
+        if stores_with_login_host.contains(store) || active_stores.contains(store) {
+            continue;
+        }
+        if pinned_stores.insert(store) {
+            pinned_labels.insert(panel.label.as_str());
+        }
+    }
+
+    let mut kept_warm = 0_usize;
+    let mut candidates: Vec<&WebPanelSnapshot> = Vec::new();
+    for panel in inactive {
+        let fresh = now.saturating_duration_since(panel.last_used) < idle_after;
+        if pinned_labels.contains(panel.label.as_str()) {
+            if fresh {
+                kept_warm += 1;
+            }
+            continue;
+        }
+        if fresh && kept_warm < max_warm_background {
+            kept_warm += 1;
+        } else {
+            candidates.push(panel);
+        }
+    }
+    candidates.sort_by(|left, right| {
+        left.last_used
+            .cmp(&right.last_used)
+            .then_with(|| left.label.cmp(&right.label))
+    });
+    candidates
+        .into_iter()
+        .map(|panel| panel.label.clone())
+        .collect()
 }
 
 fn validate_web_page_id(page_id: &str) -> AppResult<()> {

@@ -97,6 +97,10 @@
   background: var(--diff-background);
 }
 
+.gitlab-diff-file[data-mounted="false"] {
+  contain: layout style;
+}
+
 .gitlab-diff-files > .gitlab-diff-file + .gitlab-diff-file {
   margin-top: 16px;
 }

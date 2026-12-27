@@ -5,6 +5,7 @@ import { isUnchangedRename } from "./reviewFileChange";
 import type { DiffFile, DiffSnapshot } from "./types";
 
 const PARALLEL_FILES = 2;
+const BATCH_FILES = 16;
 const PATCH_MEMORY_BYTES = 8 * 1024 * 1024;
 export const diffPreparationFileKey = (file: DiffFile) =>
   JSON.stringify([file.oldPath, file.newPath]);
@@ -63,8 +64,17 @@ export function useDiffPreparation(options: Options) {
     const foreground = new Set<Job>();
     const background = new Set<Job>();
     let prefetching = false;
+    let prefetchBudgetExhausted = false;
     const patches: Record<string, string> = {};
     const files = diff.files;
+    const stopBackgroundPrefetch = () => {
+      if (prefetchBudgetExhausted) return;
+      prefetchBudgetExhausted = true;
+      for (const item of background) {
+        jobs.delete(diffPreparationFileKey(item.file));
+      }
+      background.clear();
+    };
     // This lookup table is a session cache, not a render signal. Visible files
     // subscribe via requestPatch, so prefetches never repaint the entire list.
     setPrepared({ key, files, statsPending: Boolean(diff.statsPending) });
@@ -78,6 +88,18 @@ export function useDiffPreparation(options: Options) {
           connectionId, projectId, mergeRequestIid!, file.oldPath, file.newPath,
           3, diff.selection, diff.refs,
         );
+    const loadBatch = (batch: DiffFile[]) => {
+      const requests = batch.map(file => ({ oldPath: file.oldPath, newPath: file.newPath }));
+      return commitSha
+        ? reviewClient.getReviewCommitFilePatches(
+            connectionId, projectId, commitSha, requests,
+            3, Boolean(diff.selection.ignoreWhitespace),
+          )
+        : reviewClient.getReviewDiffFilePatches(
+            connectionId, projectId, mergeRequestIid!, requests,
+            3, diff.selection, diff.refs,
+          );
+    };
     const statistics = () => {
       if (statisticsStarted || !diff.statsPending || stopped || !latest.current.active) return;
       statisticsStarted = true;
@@ -131,8 +153,60 @@ export function useDiffPreparation(options: Options) {
       if (firstReady) statistics();
       while (running < PARALLEL_FILES) {
         const prefetch = !foreground.size;
-        if (prefetch && (prefetching || (!firstReady && running > 0))) break;
+        if (prefetch && (prefetching || prefetchBudgetExhausted || (!firstReady && running > 0))) break;
         const queue = prefetch ? background : foreground;
+        if (prefetch && firstReady) {
+          const batch: Job[] = [];
+          for (const candidate of queue) {
+            batch.push(candidate);
+            if (batch.length >= BATCH_FILES) break;
+          }
+          if (!batch.length) break;
+          for (const item of batch) {
+            queue.delete(item);
+            item.running = true;
+          }
+          prefetching = true;
+          running++;
+          const byKey = new Map(batch.map(item => [diffPreparationFileKey(item.file), item]));
+          void loadBatch(batch.map(item => item.file)).then(results => {
+            if (stopped) return;
+            const settled = new Set<string>();
+            for (const result of results) {
+              const fileKey = JSON.stringify([result.oldPath, result.newPath]);
+              const item = byKey.get(fileKey);
+              if (!item || settled.has(fileKey)) continue;
+              settled.add(fileKey);
+              if (result.patch != null) {
+                const bytes = result.patch.length * 2;
+                if (memoryBytes + bytes <= PATCH_MEMORY_BYTES) {
+                  patches[fileKey] = result.patch;
+                  memoryBytes += bytes;
+                } else {
+                  stopBackgroundPrefetch();
+                }
+                item.resolve(result.patch);
+              } else {
+                item.reject(new Error(result.error || "File patch unavailable."));
+              }
+            }
+            for (const [fileKey, item] of byKey) {
+              if (!settled.has(fileKey)) {
+                item.reject(new Error("File patch unavailable."));
+              }
+            }
+          }, reason => {
+            for (const item of batch) item.reject(reason);
+          }).finally(() => {
+            for (const fileKey of byKey.keys()) jobs.delete(fileKey);
+            prefetching = false;
+            running--;
+            if (stopped) return;
+            firstReady = true;
+            wake();
+          });
+          continue;
+        }
         const job = queue.values().next().value;
         if (!job) break;
         queue.delete(job);
@@ -146,6 +220,8 @@ export function useDiffPreparation(options: Options) {
           if (memoryBytes + bytes <= PATCH_MEMORY_BYTES) {
             patches[fileKey] = patch;
             memoryBytes += bytes;
+          } else if (prefetch) {
+            stopBackgroundPrefetch();
           }
           job.resolve(patch);
         }, reason => {

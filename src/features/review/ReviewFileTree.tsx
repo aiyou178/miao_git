@@ -2,7 +2,6 @@ import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
   ChevronsDown,
   ChevronsUp,
-  Circle,
   Folder,
   FolderOpen,
 } from "lucide-react";
@@ -204,8 +203,9 @@ const FlatFileRow = memo(function FlatFileRow({
       className={`group flex h-8 w-full items-center gap-2 px-2 text-left text-[13px] hover:bg-accent/70 ${selected ? "bg-primary/10 text-foreground shadow-[inset_3px_0_hsl(var(--primary))]" : "text-muted-foreground"}`}
       onClick={() => onSelect(file)}
     >
-      <Circle
-        className={`h-4 w-4 flex-shrink-0 stroke-[2.5] ${selected ? "text-primary" : "text-muted-foreground/70 group-hover:text-muted-foreground"}`}
+      <span
+        aria-hidden="true"
+        className={`h-3.5 w-3.5 flex-shrink-0 rounded-full border-2 border-current ${selected ? "text-primary" : "text-muted-foreground/70 group-hover:text-muted-foreground"}`}
       />
       <span className="min-w-0 flex-1 truncate font-semibold">
         {diffFileLabel(file)}
@@ -254,8 +254,9 @@ const TreeRow = memo(function TreeRow({
         style={{ paddingLeft }}
         onClick={() => onSelect(node.file)}
       >
-        <Circle
-          className={`h-4 w-4 flex-shrink-0 stroke-[2.5] ${selected ? "text-primary" : "text-muted-foreground/70 group-hover:text-muted-foreground"}`}
+        <span
+          aria-hidden="true"
+          className={`h-3.5 w-3.5 flex-shrink-0 rounded-full border-2 border-current ${selected ? "text-primary" : "text-muted-foreground/70 group-hover:text-muted-foreground"}`}
         />
         <span className="min-w-0 flex-1 truncate font-semibold">
           {node.name}
