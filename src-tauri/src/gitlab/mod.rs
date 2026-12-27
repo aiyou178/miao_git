@@ -108,6 +108,8 @@ const RECENT_PROJECT_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_RECENT_PROJECTS: usize = 128;
 const RESOLVED_MR_HANDOFF_TTL: Duration = Duration::from_secs(5);
 const MAX_RESOLVED_MR_HANDOFFS: usize = 32;
+const RECENT_COMMITS_TTL: Duration = Duration::from_secs(30);
+const MAX_RECENT_COMMITS: usize = 32;
 
 pub struct GitLabPollResult {
     pub events: Vec<ReviewPollEvent>,
@@ -115,6 +117,8 @@ pub struct GitLabPollResult {
 }
 
 type VersionRequest = tokio::sync::OnceCell<Vec<ReviewDiffVersionSummary>>;
+type CommitRequest = tokio::sync::OnceCell<Vec<ReviewCommit>>;
+type CommitCacheKey = (String, String, Option<String>, i64, i64);
 
 #[derive(Clone)]
 pub struct GitLabService {
@@ -126,6 +130,8 @@ pub struct GitLabService {
     web_sessions_root: PathBuf,
     diff_cache: DiffCache,
     version_requests: Arc<Mutex<HashMap<String, Weak<VersionRequest>>>>,
+    commit_requests: Arc<Mutex<HashMap<CommitCacheKey, Weak<CommitRequest>>>>,
+    recent_commits: Arc<Mutex<HashMap<CommitCacheKey, (Instant, Vec<ReviewCommit>)>>>,
     app: Option<AppHandle>,
     web_panel_navigation_bypass: Arc<Mutex<HashMap<String, WebPanelNavigationBypass>>>,
     web_panel_diff_navigation_requests: Arc<Mutex<HashMap<String, WebPanelDiffNavigationRequest>>>,
@@ -333,6 +339,8 @@ impl GitLabService {
             web_sessions_root,
             diff_cache: DiffCache::default(),
             version_requests: Arc::default(),
+            commit_requests: Arc::default(),
+            recent_commits: Arc::new(Mutex::new(HashMap::new())),
             app: None,
             web_panel_navigation_bypass: Arc::new(Mutex::new(HashMap::new())),
             web_panel_diff_navigation_requests: Arc::new(Mutex::new(HashMap::new())),
@@ -548,12 +556,52 @@ impl GitLabService {
         self.resolved_mr_handoff
             .lock()
             .retain(|(conn, _, _), _| conn != connection_id);
+        self.recent_commits
+            .lock()
+            .retain(|key, _| key.0 != connection_id);
+        self.commit_requests
+            .lock()
+            .retain(|key, _| key.0 != connection_id);
     }
 
     fn invalidate_mr_handoff(&self, connection_id: &str, project_id: i64, iid: i64) {
         self.resolved_mr_handoff
             .lock()
             .remove(&(connection_id.to_owned(), project_id, iid));
+        self.recent_commits
+            .lock()
+            .retain(|key, _| !(key.0 == connection_id && key.3 == project_id && key.4 == iid));
+        self.commit_requests
+            .lock()
+            .retain(|key, _| !(key.0 == connection_id && key.3 == project_id && key.4 == iid));
+    }
+
+    fn invalidate_mr_commits_if_head_changed(
+        &self,
+        connection_id: &str,
+        project_id: i64,
+        iid: i64,
+        head_sha: Option<&str>,
+    ) {
+        let Some(head_sha) = head_sha.filter(|sha| !sha.is_empty()) else {
+            return;
+        };
+        let mut changed = false;
+        self.recent_commits.lock().retain(|key, (_, commits)| {
+            let stale = key.0 == connection_id
+                && key.3 == project_id
+                && key.4 == iid
+                && commits.first().map(|commit| commit.id.as_str()) != Some(head_sha);
+            if stale {
+                changed = true;
+            }
+            !stale
+        });
+        if changed {
+            self.commit_requests
+                .lock()
+                .retain(|key, _| !(key.0 == connection_id && key.3 == project_id && key.4 == iid));
+        }
     }
 
     fn spawn_evict_memory_cache(&self, label: &str) {
@@ -592,6 +640,15 @@ impl GitLabService {
         self.resolved_mr_handoff.lock().retain(|_, (recorded, _)| {
             now.saturating_duration_since(*recorded) < RESOLVED_MR_HANDOFF_TTL
         });
+        self.recent_commits.lock().retain(|_, (recorded, _)| {
+            now.saturating_duration_since(*recorded) < RECENT_COMMITS_TTL
+        });
+        self.commit_requests
+            .lock()
+            .retain(|_, request| request.strong_count() > 0);
+        self.version_requests
+            .lock()
+            .retain(|_, request| request.strong_count() > 0);
 
         let Some(app) = self.app.as_ref() else {
             return;
@@ -2043,6 +2100,12 @@ impl GitLabService {
                 );
             }
         }
+        self.invalidate_mr_commits_if_head_changed(
+            connection_id,
+            project_id,
+            iid,
+            mr.diff_refs.as_ref().map(|refs| refs.head_sha.as_str()),
+        );
         self.db.gitlab_merge_request_upsert(&mr)?;
         self.db.gitlab_mark_read(connection_id, project_id, iid)?;
         mr.unread = false;
@@ -2076,6 +2139,12 @@ impl GitLabService {
             parse_id(&mr.project_id, "GitLab project id"),
             parse_id(&mr.iid, "GitLab merge request iid"),
         ) {
+            self.invalidate_mr_commits_if_head_changed(
+                connection_id,
+                project_id,
+                mr_iid,
+                mr.diff_refs.as_ref().map(|refs| refs.head_sha.as_str()),
+            );
             let now = Instant::now();
             {
                 let mut handoffs = self.resolved_mr_handoff.lock();
@@ -2122,12 +2191,51 @@ impl GitLabService {
         iid: i64,
     ) -> AppResult<Vec<ReviewCommit>> {
         let connection = self.get_connection(connection_id)?;
+        let key: CommitCacheKey = (
+            connection.id.clone(),
+            connection.base_url.clone(),
+            connection.remote_user_id.clone(),
+            project_id,
+            iid,
+        );
+        if let Some(cached) = self
+            .recent_commits
+            .lock()
+            .get(&key)
+            .filter(|(recorded, _)| recorded.elapsed() < RECENT_COMMITS_TTL)
+            .map(|(_, commits)| commits.clone())
+        {
+            return Ok(cached);
+        }
+        let pending = {
+            let mut requests = self.commit_requests.lock();
+            requests.retain(|_, request| request.strong_count() > 0);
+            let pending = requests
+                .get(&key)
+                .and_then(Weak::upgrade)
+                .unwrap_or_default();
+            requests.insert(key.clone(), Arc::downgrade(&pending));
+            pending
+        };
+        pending
+            .get_or_try_init(|| self.fetch_commits(&connection, key.clone(), project_id, iid))
+            .await
+            .cloned()
+    }
+
+    async fn fetch_commits(
+        &self,
+        connection: &Connection,
+        key: CommitCacheKey,
+        project_id: i64,
+        iid: i64,
+    ) -> AppResult<Vec<ReviewCommit>> {
         let mut page = 1_u32;
         let mut commits = Vec::new();
         loop {
             let response = self
                 .request(
-                    &connection,
+                    connection,
                     Method::GET,
                     &format!("projects/{project_id}/merge_requests/{iid}/commits?per_page=100&page={page}"),
                     None,
@@ -2148,6 +2256,23 @@ impl GitLabService {
                 ));
             }
             page = next_page;
+        }
+        let now = Instant::now();
+        {
+            let mut cache = self.recent_commits.lock();
+            cache.retain(|_, (recorded, _)| {
+                now.saturating_duration_since(*recorded) < RECENT_COMMITS_TTL
+            });
+            if cache.len() >= MAX_RECENT_COMMITS && !cache.contains_key(&key) {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, (recorded, _))| *recorded)
+                    .map(|(entry_key, _)| entry_key.clone())
+                {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(key, (now, commits.clone()));
         }
         Ok(commits)
     }
@@ -2275,15 +2400,12 @@ impl GitLabService {
                 value.into_dto(current)
             })
             .collect::<Vec<_>>();
-        for version in &versions {
-            self.db.review_snapshot_put(
-                connection_id,
-                &project_id.to_string(),
-                &iid.to_string(),
-                &version.id,
-                version,
-            )?;
-        }
+        self.db.review_snapshots_put_batch(
+            connection_id,
+            &project_id.to_string(),
+            &iid.to_string(),
+            &versions,
+        )?;
         Ok(versions)
     }
 
@@ -3005,6 +3127,18 @@ impl GitLabService {
             project = &mut discover => (validate.await?, Some(project)),
         };
         let (mr, (selection, exact_refs, commentable)) = validated;
+        self.invalidate_mr_commits_if_head_changed(
+            connection_id,
+            project_id,
+            iid,
+            mr.diff_refs
+                .as_ref()
+                .map(|refs| refs.head_sha.as_str())
+                .or_else(|| {
+                    (selection.mode == "target" && selection.commit_sha.is_none())
+                        .then_some(exact_refs.head_sha.as_str())
+                }),
+        );
         let remote_ms = started.elapsed().as_millis();
         let git_started = Instant::now();
         self.prepare_git_cache_with_project(&connection, &mr, &exact_refs, async {

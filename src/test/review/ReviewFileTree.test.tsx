@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
@@ -221,6 +221,84 @@ describe("ReviewFileTree", () => {
       "aria-selected",
       "true",
     );
+  });
+
+  it.each(["tree", "list"] as const)(
+    "virtualizes large %s file lists, reveals deeper rows on scroll, and supports search and selection",
+    async (mode) => {
+      const largeFiles = Array.from({ length: 300 }, (_, index) => {
+        const group = String(Math.floor(index / 10)).padStart(2, "0");
+        const item = String(index).padStart(3, "0");
+        return changedFile(`pkg${group}/file_${item}.ts`, index % 5, 1);
+      });
+      const onSelect = vi.fn();
+      const { container, rerender } = render(
+        <div data-testid="tree-scroll" style={{ height: 320, overflow: "auto" }}>
+          <ReviewFileTree
+            files={largeFiles}
+            selectedFile={largeFiles[0]}
+            query=""
+            mode={mode}
+            onSelect={onSelect}
+          />
+        </div>,
+      );
+      const scrollContainer = screen.getByTestId("tree-scroll");
+      Object.defineProperty(scrollContainer, "clientHeight", {
+        configurable: true,
+        value: 320,
+      });
+      fireEvent.scroll(scrollContainer);
+
+      const initialItems = screen.getAllByRole("treeitem");
+      expect(initialItems.length).toBeLessThan(80);
+      expect(screen.queryByTitle("pkg29/file_299.ts")).not.toBeInTheDocument();
+
+      scrollContainer.scrollTop = 10_000;
+      fireEvent.scroll(scrollContainer);
+      const deepRow = await screen.findByTitle("pkg29/file_299.ts");
+      await userEvent.click(deepRow);
+      expect(onSelect).toHaveBeenCalledWith(largeFiles[299]);
+      expect(screen.getAllByRole("treeitem").length).toBeLessThan(80);
+
+      rerender(
+        <div data-testid="tree-scroll" style={{ height: 320, overflow: "auto" }}>
+          <ReviewFileTree
+            files={largeFiles}
+            selectedFile={largeFiles[299]}
+            query="file_299"
+            mode={mode}
+            onSelect={onSelect}
+          />
+        </div>,
+      );
+      expect(screen.getByTitle("pkg29/file_299.ts")).toBeVisible();
+      expect(screen.getByTitle("pkg29/file_299.ts")).toHaveAttribute("aria-selected", "true");
+      expect(container.querySelectorAll('[role="treeitem"]').length).toBeLessThanOrEqual(2);
+    },
+  );
+
+  it("keeps folders expanded when switching from flat list mode to tree mode", () => {
+    const view = render(
+      <ReviewFileTree
+        files={files}
+        selectedFile={files[0]}
+        query=""
+        mode="list"
+        onSelect={vi.fn()}
+      />,
+    );
+    view.rerender(
+      <ReviewFileTree
+        files={files}
+        selectedFile={files[0]}
+        query=""
+        mode="tree"
+        onSelect={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Collapse src" })).toBeVisible();
+    expect(screen.getByTitle("src/lib/deep.ts")).toBeVisible();
   });
 });
 

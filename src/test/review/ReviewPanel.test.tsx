@@ -4132,4 +4132,103 @@ describe("ReviewPanel", () => {
       globalThis.IntersectionObserver = OriginalObserver;
     }
   });
+
+  it("virtualizes large continuous diffs, jumps deeply without mounting all files, and pins open inline editors with focus", async () => {
+    const client = configuredClient();
+    const snapshot = await client.getReviewDiff();
+    const template = snapshot.files[0];
+    snapshot.files = Array.from({ length: 120 }, (_, index) => {
+      const dir = String(Math.floor(index / 10)).padStart(2, "0");
+      const num = String(index).padStart(3, "0");
+      const path = `dir${dir}/file_${num}.ts`;
+      return {
+        ...template,
+        oldPath: path,
+        newPath: path,
+        additions: 1,
+        deletions: 1,
+        patch: null,
+      };
+    });
+    vi.spyOn(client, "getReviewDiff").mockResolvedValue(snapshot);
+    vi.spyOn(client, "getReviewDiffFilePatch").mockImplementation(
+      async (_c, _p, _i, oldPath) => `@@ -1 +1 @@\n-removed_placeholder\n+new:${oldPath}`,
+    );
+    vi.spyOn(client, "getReviewDiffFilePatches").mockImplementation(
+      async (_c, _p, _i, files) =>
+        files.map((item) => ({
+          oldPath: item.oldPath,
+          newPath: item.newPath,
+          patch: `@@ -1 +1 @@\n-removed_placeholder\n+new:${item.oldPath}`,
+        })),
+    );
+
+    render(
+      <ReviewPanel
+        preferredConnection={connection}
+        routeRequest={{
+          requestId: "virtual-continuous-large",
+          connectionId: connection.id,
+          pageId: "main",
+          url: `${mergeRequest.webUrl}/diffs`,
+        }}
+        webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0, active: true }}
+      />,
+    );
+
+    await screen.findByRole("region", { name: "Expanded side-by-side diff" });
+    const continuous = screen.getByLabelText("Continuous file diffs");
+    Object.defineProperty(continuous, "clientHeight", {
+      configurable: true,
+      value: 600,
+    });
+    const mountedSections = () =>
+      continuous.querySelectorAll("section.gitlab-diff-file");
+
+    expect(mountedSections().length).toBeGreaterThan(0);
+    expect(mountedSections().length).toBeLessThan(25);
+    expect(continuous.querySelectorAll("[data-diff-spacer]").length).toBeGreaterThan(0);
+    expect(screen.queryByLabelText("Diff for dir09/file_095.ts")).not.toBeInTheDocument();
+
+    // Open an inline comment composer on file 0 and verify focus + draft survive scrolling far away and back.
+    const firstSection = await screen.findByLabelText("Diff for dir00/file_000.ts");
+    expect(await within(firstSection).findByText("new:dir00/file_000.ts")).toBeVisible();
+    await userEvent.click(
+      within(firstSection).getByRole("button", { name: "Comment on new line 1" }),
+    );
+    const editor = within(firstSection).getByRole("textbox", { name: "Inline comment" });
+    await userEvent.type(editor, "Pinned draft across virtual scroll");
+    expect(editor).toHaveFocus();
+
+    continuous.scrollTop = 12_000;
+    fireEvent.scroll(continuous);
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Diff for dir00/file_001.ts")).not.toBeInTheDocument();
+    });
+    expect(mountedSections().length).toBeLessThan(25);
+    expect(screen.getByLabelText("Diff for dir00/file_000.ts")).toBeInTheDocument();
+    expect(within(firstSection).getByRole("textbox", { name: "Inline comment" })).toHaveValue(
+      "Pinned draft across virtual scroll",
+    );
+    expect(within(firstSection).getByRole("textbox", { name: "Inline comment" })).toHaveFocus();
+
+    continuous.scrollTop = 0;
+    fireEvent.scroll(continuous);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Diff for dir00/file_001.ts")).toBeInTheDocument();
+    });
+    expect(within(firstSection).getByRole("textbox", { name: "Inline comment" })).toHaveValue(
+      "Pinned draft across virtual scroll",
+    );
+    expect(within(firstSection).getByRole("textbox", { name: "Inline comment" })).toHaveFocus();
+
+    // Jump deeply via file search without mounting the whole 120-file list.
+    const searchInput = screen.getByPlaceholderText("Search files");
+    await userEvent.type(searchInput, "file_095");
+    const targetRow = await screen.findByTitle("dir09/file_095.ts");
+    await userEvent.click(targetRow);
+    const targetSection = await screen.findByLabelText("Diff for dir09/file_095.ts");
+    expect(await within(targetSection).findByText("new:dir09/file_095.ts")).toBeVisible();
+    expect(mountedSections().length).toBeLessThan(25);
+  });
 });

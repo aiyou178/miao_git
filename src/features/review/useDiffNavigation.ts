@@ -29,7 +29,11 @@ export function useDiffNavigation(
     const observer = new ResizeObserver(schedule);
     observer.observe(root);
     observer.observe(element);
-    Array.from(root.children).forEach(child => observer.observe(child));
+    Array.from(root.children).forEach(child => {
+      if (!(child instanceof HTMLElement && "diffSpacer" in child.dataset)) {
+        observer.observe(child);
+      }
+    });
     const events = ["wheel", "touchstart", "pointerdown", "keydown"];
     const cancel = () => {
       pending.current = false;

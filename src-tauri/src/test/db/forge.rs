@@ -71,6 +71,71 @@ fn observed_snapshots_keep_one_current_revision_even_when_a_head_is_restored() {
     assert_eq!(current[0].created_at.as_deref(), Some("first-observed"));
 }
 #[test]
+fn batched_snapshots_persist_all_versions_and_update_current_in_one_transaction() {
+    let db = Database::in_memory().unwrap();
+    let version =
+        |id: &str, head: char, created_at: &str, current: bool| ReviewDiffVersionSummary {
+            id: id.into(),
+            base_commit_sha: "a".repeat(40),
+            start_commit_sha: "b".repeat(40),
+            head_commit_sha: head.to_string().repeat(40),
+            created_at: Some(created_at.into()),
+            state: Some("collected".into()),
+            real_size: Some("10".into()),
+            patch_id_sha: None,
+            commit_count: None,
+            current,
+        };
+    db.review_snapshots_put_batch(
+        "site",
+        "42",
+        "7",
+        &[
+            version("v2", 'd', "first-v2", true),
+            version("v1", 'c', "first-v1", false),
+        ],
+    )
+    .unwrap();
+    let initial = db.review_snapshots("site", "42", "7").unwrap();
+    assert_eq!(initial.len(), 2);
+    assert_eq!(
+        initial
+            .iter()
+            .filter(|v| v.current)
+            .map(|v| v.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["v2"]
+    );
+
+    db.review_snapshots_put_batch(
+        "site",
+        "42",
+        "7",
+        &[
+            version("v3", 'e', "first-v3", true),
+            version("v2", 'd', "overwritten-v2", false),
+            version("v1", 'c', "overwritten-v1", false),
+        ],
+    )
+    .unwrap();
+    let updated = db.review_snapshots("site", "42", "7").unwrap();
+    assert_eq!(updated.len(), 3);
+    assert_eq!(
+        updated
+            .iter()
+            .filter(|v| v.current)
+            .map(|v| v.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["v3"]
+    );
+    let v2 = updated.iter().find(|v| v.id == "v2").unwrap();
+    assert_eq!(v2.created_at.as_deref(), Some("first-v2"));
+
+    db.review_snapshots_put_batch("site", "42", "7", &[])
+        .unwrap();
+    assert_eq!(db.review_snapshots("site", "42", "7").unwrap().len(), 3);
+}
+#[test]
 fn ambiguous_outbox_is_never_automatically_resubmitted() {
     let db = Database::in_memory().unwrap();
     let item = ReviewOutboxItem {

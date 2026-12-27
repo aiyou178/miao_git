@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronsDown,
   ChevronsUp,
@@ -28,7 +28,29 @@ interface FileNode {
 
 type TreeNode = DirectoryNode | FileNode;
 
+type FlatTreeEntry =
+  | {
+      kind: "directory";
+      key: string;
+      path: string;
+      label: string;
+      depth: number;
+      expanded: boolean;
+      guides: number[];
+    }
+  | {
+      kind: "file";
+      key: string;
+      name: string;
+      file: DiffFile;
+      depth: number;
+      guides: number[];
+    };
+
 const fileNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const VIRTUALIZE_TREE_ROWS_THRESHOLD = 60;
+const TREE_ROW_HEIGHT = 32;
+const TREE_OVERSCAN = 12;
 
 export function orderedDiffFiles(files: DiffFile[], mode: "tree" | "list"): DiffFile[] {
   if (mode === "list") return [...files].sort((left, right) =>
@@ -56,6 +78,7 @@ export const ReviewFileTree = memo(function ReviewFileTree({
   mode?: "tree" | "list";
   onSelect: (file: DiffFile) => void;
 }) {
+  const hostRef = useRef<HTMLDivElement>(null);
   const normalizedQuery = query.trim().toLowerCase();
   const totals = useMemo(() => totalFiles.reduce((sum, file) => ({
     additions: sum.additions + (file.additions ?? 0),
@@ -73,12 +96,19 @@ export const ReviewFileTree = memo(function ReviewFileTree({
         : files,
     [files, normalizedQuery],
   );
-  const tree = useMemo(() => buildFileTree(visibleFiles), [visibleFiles]);
-  const flatFiles = useMemo(() => mode === "list" ? orderedDiffFiles(visibleFiles, "list") : [], [visibleFiles, mode]);
-  const expandablePaths = useMemo(() => collectExpandablePaths(tree), [tree]);
-  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(
-    () => new Set(expandablePaths),
+  const tree = useMemo(
+    () => (mode === "tree" ? buildFileTree(visibleFiles) : null),
+    [mode, visibleFiles],
   );
+  const flatFiles = useMemo(
+    () => (mode === "list" ? orderedDiffFiles(visibleFiles, "list") : []),
+    [visibleFiles, mode],
+  );
+  const expandablePaths = useMemo(
+    () => (tree ? collectExpandablePaths(tree) : []),
+    [tree],
+  );
+  const [collapsedPaths, setCollapsedPaths] = useState<Set<string>>(new Set());
   const [collapsedSearchPaths, setCollapsedSearchPaths] = useState<Set<string>>(
     new Set(),
   );
@@ -86,12 +116,13 @@ export const ReviewFileTree = memo(function ReviewFileTree({
   // Selection follows diff navigation; folder expansion remains user-controlled.
   useEffect(() => setCollapsedSearchPaths(new Set()), [normalizedQuery]);
   const searching = normalizedQuery.length > 0;
-  const isExpanded = useCallback((path: string) =>
-    searching ? !collapsedSearchPaths.has(path) : expandedPaths.has(path),
-    [searching, collapsedSearchPaths, expandedPaths],
+  const isExpanded = useCallback(
+    (path: string) =>
+      searching ? !collapsedSearchPaths.has(path) : !collapsedPaths.has(path),
+    [searching, collapsedSearchPaths, collapsedPaths],
   );
   const toggle = useCallback((path: string) => {
-    const update = searching ? setCollapsedSearchPaths : setExpandedPaths;
+    const update = searching ? setCollapsedSearchPaths : setCollapsedPaths;
     update((current) => {
       const next = new Set(current);
       if (next.has(path)) next.delete(path);
@@ -99,6 +130,62 @@ export const ReviewFileTree = memo(function ReviewFileTree({
       return next;
     });
   }, [searching]);
+  const treeEntries = useMemo(
+    () => (tree ? flattenTreeEntries(tree, isExpanded) : []),
+    [tree, isExpanded],
+  );
+  const rowCount = mode === "list" ? flatFiles.length : treeEntries.length;
+  const virtualized = rowCount > VIRTUALIZE_TREE_ROWS_THRESHOLD;
+  const stickyHeaderOffset = mode === "tree" && expandablePaths.length > 0 ? 36 : 4;
+  const [scrollWindow, setScrollWindow] = useState<{ start: number; end: number }>({
+    start: 0,
+    end: Math.min(rowCount, Math.ceil(640 / TREE_ROW_HEIGHT) + TREE_OVERSCAN),
+  });
+  useEffect(() => {
+    if (!virtualized) return;
+    const container = findScrollContainer(hostRef.current);
+    const computeRange = () => {
+      const viewportHeight = container?.clientHeight || 640;
+      const maxScrollTop = Math.max(0, rowCount * TREE_ROW_HEIGHT - viewportHeight);
+      const scrollTop = Math.min(
+        maxScrollTop,
+        Math.max(0, (container?.scrollTop ?? 0) - stickyHeaderOffset),
+      );
+      const first = Math.floor(scrollTop / TREE_ROW_HEIGHT);
+      const last = Math.ceil((scrollTop + viewportHeight) / TREE_ROW_HEIGHT);
+      const start = Math.max(0, first - TREE_OVERSCAN);
+      const end = Math.min(rowCount, last + TREE_OVERSCAN);
+      setScrollWindow((current) =>
+        current.start === start && current.end === end ? current : { start, end },
+      );
+    };
+    computeRange();
+    if (!container) return;
+    container.addEventListener("scroll", computeRange, { passive: true });
+    const observer =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(computeRange)
+        : null;
+    observer?.observe(container);
+    return () => {
+      container.removeEventListener("scroll", computeRange);
+      observer?.disconnect();
+    };
+  }, [virtualized, rowCount, stickyHeaderOffset]);
+
+  const visibleStart = virtualized
+    ? Math.min(scrollWindow.start, Math.max(0, rowCount - 1))
+    : 0;
+  const visibleEnd = virtualized
+    ? Math.min(
+        rowCount,
+        Math.max(visibleStart + 1, scrollWindow.end),
+      )
+    : rowCount;
+  const topSpacerHeight = virtualized ? visibleStart * TREE_ROW_HEIGHT : 0;
+  const bottomSpacerHeight = virtualized
+    ? Math.max(0, rowCount - visibleEnd) * TREE_ROW_HEIGHT
+    : 0;
 
   if (!visibleFiles.length)
     return (
@@ -108,17 +195,21 @@ export const ReviewFileTree = memo(function ReviewFileTree({
     );
 
   if (mode === "list") {
+    const renderedFiles = virtualized
+      ? flatFiles.slice(visibleStart, visibleEnd)
+      : flatFiles;
     return (
-      <div role="tree" aria-label="Changed files" className="py-1">
-        {flatFiles
-          .map((file) => (
-            <FlatFileRow
-              key={fileTreePath(file)}
-              file={file}
-              selected={selectedFile === file}
-              onSelect={onSelect}
-            />
-          ))}
+      <div ref={hostRef} role="tree" aria-label="Changed files" className="py-1">
+        {topSpacerHeight > 0 && <div aria-hidden="true" style={{ height: topSpacerHeight }} />}
+        {renderedFiles.map((file) => (
+          <FlatFileRow
+            key={fileTreePath(file)}
+            file={file}
+            selected={selectedFile === file}
+            onSelect={onSelect}
+          />
+        ))}
+        {bottomSpacerHeight > 0 && <div aria-hidden="true" style={{ height: bottomSpacerHeight }} />}
       </div>
     );
   }
@@ -131,12 +222,16 @@ export const ReviewFileTree = memo(function ReviewFileTree({
         allExpanded ? new Set(expandablePaths) : new Set(),
       );
     } else {
-      setExpandedPaths(allExpanded ? new Set() : new Set(expandablePaths));
+      setCollapsedPaths(allExpanded ? new Set(expandablePaths) : new Set());
     }
   };
 
+  const renderedEntries = virtualized
+    ? treeEntries.slice(visibleStart, visibleEnd)
+    : treeEntries;
+
   return (
-    <div className="py-1">
+    <div ref={hostRef} className="py-1">
       {expandablePaths.length > 0 && (
         <div className="sticky top-0 z-10 flex h-8 items-center justify-end gap-2 border-b bg-card/95 px-2 backdrop-blur-sm">
           <span
@@ -167,17 +262,17 @@ export const ReviewFileTree = memo(function ReviewFileTree({
         </div>
       )}
       <div role="tree" aria-label="Changed files">
-        {tree.children.map((node) => (
-          <TreeRow
-            key={`${node.kind}:${node.path}`}
-            node={node}
-            depth={0}
-            selectedFile={selectedFileInNode(node, selectedFile)}
-            isExpanded={isExpanded}
+        {topSpacerHeight > 0 && <div aria-hidden="true" style={{ height: topSpacerHeight }} />}
+        {renderedEntries.map((entry) => (
+          <FlatTreeRow
+            key={entry.key}
+            entry={entry}
+            selected={entry.kind === "file" && selectedFile === entry.file}
             onToggle={toggle}
             onSelect={onSelect}
           />
         ))}
+        {bottomSpacerHeight > 0 && <div aria-hidden="true" style={{ height: bottomSpacerHeight }} />}
       </div>
     </div>
   );
@@ -192,7 +287,6 @@ const FlatFileRow = memo(function FlatFileRow({
   selected: boolean;
   onSelect: (file: DiffFile) => void;
 }) {
-  const path = fileTreePath(file);
   const hasStats = file.additions != null || file.deletions != null;
   return (
     <button
@@ -225,111 +319,152 @@ const FlatFileRow = memo(function FlatFileRow({
   );
 });
 
-const TreeRow = memo(function TreeRow({
-  node,
-  depth,
-  selectedFile,
-  isExpanded,
+const FlatTreeRow = memo(function FlatTreeRow({
+  entry,
+  selected,
   onToggle,
   onSelect,
 }: {
-  node: TreeNode;
-  depth: number;
-  selectedFile: DiffFile | null;
-  isExpanded: (path: string) => boolean;
+  entry: FlatTreeEntry;
+  selected: boolean;
   onToggle: (path: string) => void;
   onSelect: (file: DiffFile) => void;
 }) {
-  const paddingLeft = 10 + depth * 20;
-  if (node.kind === "file") {
-    const selected = selectedFile === node.file;
-    const hasStats = node.file.additions != null || node.file.deletions != null;
+  const paddingLeft = 10 + entry.depth * 20;
+  if (entry.kind === "file") {
+    const hasStats = entry.file.additions != null || entry.file.deletions != null;
     return (
       <button
         type="button"
         role="treeitem"
         aria-selected={selected}
-        title={diffFileLabel(node.file)}
-        className={`group flex h-8 w-full items-center gap-2 pr-2 text-left text-[13px] hover:bg-accent/70 ${selected ? "bg-primary/10 text-foreground shadow-[inset_3px_0_hsl(var(--primary))]" : "text-muted-foreground"}`}
+        aria-level={entry.depth + 1}
+        title={diffFileLabel(entry.file)}
+        className={`group relative flex h-8 w-full items-center gap-2 pr-2 text-left text-[13px] hover:bg-accent/70 ${selected ? "bg-primary/10 text-foreground shadow-[inset_3px_0_hsl(var(--primary))]" : "text-muted-foreground"}`}
         style={{ paddingLeft }}
-        onClick={() => onSelect(node.file)}
+        onClick={() => onSelect(entry.file)}
       >
+        {entry.guides.map((left) => (
+          <span
+            key={left}
+            aria-hidden="true"
+            className="pointer-events-none absolute bottom-0 top-0 w-px bg-border"
+            style={{ left }}
+          />
+        ))}
         <span
           aria-hidden="true"
           className={`h-3.5 w-3.5 flex-shrink-0 rounded-full border-2 border-current ${selected ? "text-primary" : "text-muted-foreground/70 group-hover:text-muted-foreground"}`}
         />
         <span className="min-w-0 flex-1 truncate font-semibold">
-          {node.name}
+          {entry.name}
         </span>
-        <FileChangeBadge file={node.file} />
-        {isUnchangedRename(node.file) ? null : hasStats ? (
+        <FileChangeBadge file={entry.file} />
+        {isUnchangedRename(entry.file) ? null : hasStats ? (
           <span className="flex flex-shrink-0 items-center gap-1 text-[11px] tabular-nums">
             <span className="text-emerald-600">
-              +{node.file.additions ?? 0}
+              +{entry.file.additions ?? 0}
             </span>
-            <span className="text-red-500">−{node.file.deletions ?? 0}</span>
+            <span className="text-red-500">−{entry.file.deletions ?? 0}</span>
           </span>
         ) : (
           <span
-            className={`text-[10px] ${changeKindColor(node.file.changeKind)}`}
+            className={`text-[10px] ${changeKindColor(entry.file.changeKind)}`}
           >
-            {node.file.changeKind.slice(0, 1).toUpperCase()}
+            {entry.file.changeKind.slice(0, 1).toUpperCase()}
           </span>
         )}
       </button>
     );
   }
 
-  const compacted = compactDirectory(node);
-  const expanded = isExpanded(compacted.node.path);
   return (
-    <div role="treeitem" aria-expanded={expanded} aria-label={compacted.label}>
+    <div
+      role="treeitem"
+      aria-expanded={entry.expanded}
+      aria-label={entry.label}
+      aria-level={entry.depth + 1}
+      className="relative h-8"
+    >
+      {entry.guides.map((left) => (
+        <span
+          key={left}
+          aria-hidden="true"
+          className="pointer-events-none absolute bottom-0 top-0 w-px bg-border"
+          style={{ left }}
+        />
+      ))}
       <button
         type="button"
         className="flex h-8 w-full items-center gap-2 pr-2 text-left text-[13px] text-foreground hover:bg-accent/70"
         style={{ paddingLeft }}
-        title={compacted.node.path}
-        aria-label={`${expanded ? "Collapse" : "Expand"} ${compacted.node.path}`}
-        onClick={() => onToggle(compacted.node.path)}
+        title={entry.path}
+        aria-label={`${entry.expanded ? "Collapse" : "Expand"} ${entry.path}`}
+        onClick={() => onToggle(entry.path)}
       >
-        {expanded ? (
+        {entry.expanded ? (
           <FolderOpen className="h-4 w-4 flex-shrink-0 text-muted-foreground" />
         ) : (
           <Folder className="h-4 w-4 flex-shrink-0 text-muted-foreground" />
         )}
         <span className="min-w-0 flex-1 truncate font-semibold">
-          {compacted.label}
+          {entry.label}
         </span>
       </button>
-      {expanded && (
-        <div role="group" className="relative">
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute bottom-2 top-0 w-px bg-border"
-            style={{ left: paddingLeft + 7 }}
-          />
-          {compacted.node.children.map((child) => (
-            <TreeRow
-              key={`${child.kind}:${child.path}`}
-              node={child}
-              depth={depth + 1}
-              selectedFile={selectedFileInNode(child, selectedFile)}
-              isExpanded={isExpanded}
-              onToggle={onToggle}
-              onSelect={onSelect}
-            />
-          ))}
-        </div>
-      )}
     </div>
   );
 });
 
-function selectedFileInNode(node: TreeNode, file: DiffFile | null) {
-  if (!file) return null;
-  return (node.kind === "file"
-    ? node.file === file
-    : fileTreePath(file).startsWith(`${node.path}/`)) ? file : null;
+function flattenTreeEntries(
+  root: DirectoryNode,
+  isExpanded: (path: string) => boolean,
+): FlatTreeEntry[] {
+  const entries: FlatTreeEntry[] = [];
+  const visit = (children: TreeNode[], depth: number, guides: number[]) => {
+    const paddingLeft = 10 + depth * 20;
+    for (const node of children) {
+      if (node.kind === "file") {
+        entries.push({
+          kind: "file",
+          key: `file:${node.path}`,
+          name: node.name,
+          file: node.file,
+          depth,
+          guides,
+        });
+        continue;
+      }
+      const compacted = compactDirectory(node);
+      const expanded = isExpanded(compacted.node.path);
+      entries.push({
+        kind: "directory",
+        key: `directory:${compacted.node.path}`,
+        path: compacted.node.path,
+        label: compacted.label,
+        depth,
+        expanded,
+        guides,
+      });
+      if (expanded) {
+        visit(compacted.node.children, depth + 1, [...guides, paddingLeft + 7]);
+      }
+    }
+  };
+  visit(root.children, 0, []);
+  return entries;
+}
+
+function findScrollContainer(element: HTMLElement | null): HTMLElement | null {
+  const parent = element?.parentElement ?? null;
+  let current = parent;
+  while (current) {
+    const overflowY = window.getComputedStyle(current).overflowY;
+    if (overflowY === "auto" || overflowY === "scroll" || current.scrollHeight > current.clientHeight) {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return parent;
 }
 
 function buildFileTree(files: DiffFile[]): DirectoryNode {

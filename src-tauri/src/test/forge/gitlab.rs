@@ -2541,3 +2541,158 @@ fn web_panel_label_parsing_and_hibernation_selection_preserve_active_and_store_o
         ]
     );
 }
+
+#[tokio::test]
+async fn list_commits_coalesces_caches_and_invalidates_on_head_change() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let commit_fetches = Arc::new(AtomicUsize::new(0));
+    let head_phase = Arc::new(AtomicUsize::new(0));
+    let server_fetches = commit_fetches.clone();
+    let server_phase = head_phase.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let fetches = server_fetches.clone();
+            let phase = server_phase.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let current_phase = phase.load(Ordering::SeqCst);
+                let head = if current_phase == 0 {
+                    "1".repeat(40)
+                } else {
+                    "2".repeat(40)
+                };
+                let (status, body) = if request.contains("/commits?per_page=100&page=1") {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    (
+                        "200 OK",
+                        json!([{
+                            "id": head,
+                            "short_id": &head[..8],
+                            "parent_ids": ["0".repeat(40)],
+                            "title": format!("Commit phase {current_phase}"),
+                            "author_name": "test",
+                            "author_email": "test@example.test",
+                            "authored_date": "2026-12-27T00:00:00Z",
+                            "committer_name": "test",
+                            "committer_email": "test@example.test",
+                            "committed_date": "2026-12-27T00:00:00Z"
+                        }])
+                        .to_string(),
+                    )
+                } else if request.contains("/participants") || request.contains("/reviewers") {
+                    ("200 OK", "[]".to_string())
+                } else if request.contains("/merge_requests/1?") {
+                    (
+                        "200 OK",
+                        json!({
+                            "id": 1,
+                            "iid": 1,
+                            "target_project_id": 52,
+                            "title": "MR",
+                            "state": "opened",
+                            "source_branch": "feature",
+                            "target_branch": "main",
+                            "author": {},
+                            "web_url": format!("http://{address}/group/repo/-/merge_requests/1"),
+                            "created_at": "2026-12-27T00:00:00Z",
+                            "updated_at": "2026-12-27T00:00:00Z",
+                            "diff_refs": {
+                                "base_sha": "0".repeat(40),
+                                "start_sha": "0".repeat(40),
+                                "head_sha": head
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_string())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let db = Database::in_memory().unwrap();
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    let cache = tempfile::tempdir().unwrap();
+    let service = GitLabService::new(db, secrets, cache.path()).unwrap();
+    service
+        .db
+        .gitlab_connection_upsert(&Connection {
+            id: "commit-cache".into(),
+            display_name: "Commit cache".into(),
+            base_url: format!("http://{address}/"),
+            api_base_url: format!("http://{address}/api/v4/"),
+            normalized_origin: format!("http://{address}"),
+            remote_user_id: Some("7".into()),
+            remote_username: Some("tester".into()),
+            auth_state: "ready".into(),
+            enabled: true,
+            has_token: true,
+            last_tested_at: None,
+            last_success_at: None,
+            last_error_code: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .unwrap();
+    service
+        .secrets
+        .set(&token_account("commit-cache"), "test-token")
+        .unwrap();
+
+    let (first, second) = tokio::try_join!(
+        service.list_commits("commit-cache", 52, 1),
+        service.list_commits("commit-cache", 52, 1),
+    )
+    .unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].id, "1".repeat(40));
+    assert_eq!(second[0].id, "1".repeat(40));
+    assert_eq!(commit_fetches.load(Ordering::SeqCst), 1);
+
+    let cached = service.list_commits("commit-cache", 52, 1).await.unwrap();
+    assert_eq!(cached[0].id, "1".repeat(40));
+    assert_eq!(commit_fetches.load(Ordering::SeqCst), 1);
+    service
+        .get_merge_request("commit-cache", 52, 1)
+        .await
+        .unwrap();
+    let still_cached = service.list_commits("commit-cache", 52, 1).await.unwrap();
+    assert_eq!(still_cached[0].id, "1".repeat(40));
+    assert_eq!(commit_fetches.load(Ordering::SeqCst), 1);
+
+    head_phase.store(1, Ordering::SeqCst);
+    service
+        .get_merge_request("commit-cache", 52, 1)
+        .await
+        .unwrap();
+    let refreshed = service.list_commits("commit-cache", 52, 1).await.unwrap();
+    assert_eq!(refreshed[0].id, "2".repeat(40));
+    assert_eq!(commit_fetches.load(Ordering::SeqCst), 2);
+
+    service.invalidate_mr_handoff("commit-cache", 52, 1);
+    let after_invalidate = service.list_commits("commit-cache", 52, 1).await.unwrap();
+    assert_eq!(after_invalidate[0].id, "2".repeat(40));
+    assert_eq!(commit_fetches.load(Ordering::SeqCst), 3);
+
+    server.abort();
+}
