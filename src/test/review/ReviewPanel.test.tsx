@@ -3976,4 +3976,259 @@ describe("ReviewPanel", () => {
     expect(resolve.mock.calls.map((call) => call[3])).toEqual(["one", "two"]);
     expect(resolve.mock.calls.every((call) => call[4] === true)).toBe(true);
   });
+
+  it("skips aggregate startup polling and notifications in diff-only mode with a preferred connection", async () => {
+    const client = configuredClient();
+    const listConnections = vi.spyOn(client, "listReviewConnections");
+    const prefs = vi.spyOn(client, "getReviewNotificationPreferences");
+    const unread = vi.spyOn(client, "getReviewUnreadCount");
+    const subscribe = vi.spyOn(client, "onReviewNotification");
+    const request = {
+      requestId: "diff-only-startup",
+      connectionId: connection.id,
+      pageId: "main",
+      url: `${mergeRequest.webUrl}/diffs`,
+    };
+    render(
+      <ReviewPanel
+        preferredConnection={connection}
+        routeRequest={request}
+        webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0, active: true }}
+      />,
+    );
+    expect(
+      await screen.findByRole("region", { name: "Expanded side-by-side diff" }),
+    ).toBeVisible();
+    expect(listConnections).not.toHaveBeenCalled();
+    expect(prefs).not.toHaveBeenCalled();
+    expect(unread).not.toHaveBeenCalled();
+    expect(subscribe).not.toHaveBeenCalled();
+  });
+
+  it("clears the find index on close and batches missing native files when reopening find", async () => {
+    const client = configuredClient();
+    const snapshot = await client.getReviewDiff();
+    snapshot.files = [
+      { ...snapshot.files[0], oldPath: "first.ts", newPath: "first.ts", patch: null },
+      { ...snapshot.files[0], oldPath: "second.ts", newPath: "second.ts", patch: null },
+    ];
+    vi.spyOn(client, "getReviewDiff").mockResolvedValue(snapshot);
+    const batch = vi.spyOn(client, "getReviewDiffFilePatches").mockResolvedValue([
+      { oldPath: "first.ts", newPath: "first.ts", patch: "@@ -1 +1 @@\n-a\n+batch needle one" },
+      { oldPath: "second.ts", newPath: "second.ts", patch: "@@ -1 +1 @@\n-b\n+batch needle two" },
+    ]);
+    render(<ReviewPanel />);
+    await screen.findByRole("heading", { name: mergeRequest.title });
+    await userEvent.click(screen.getByRole("tab", { name: "Changes" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Find in diff" }));
+    await waitFor(() => expect(batch).toHaveBeenCalledTimes(1));
+    const findInput = screen.getByLabelText("Find text in diff");
+    await userEvent.type(findInput, "batch needle");
+    await waitFor(() =>
+      expect(within(findInput.parentElement!).getByRole("status")).toHaveTextContent("1/2"),
+    );
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByLabelText("Find text in diff")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Find in diff" }));
+    await waitFor(() => expect(batch).toHaveBeenCalledTimes(2));
+  });
+
+  it("unloads offscreen continuous files while keeping files with open comment editors mounted", async () => {
+    const observers = new Map<Element, IntersectionObserverCallback>();
+    const visibleSections = new Set<Element>();
+    const deliver = (target: Element, isIntersecting: boolean) => {
+      for (const [element, callback] of [...observers.entries()]) {
+        if (element === target || target.contains(element)) {
+          callback(
+            [{ isIntersecting, target: element } as unknown as IntersectionObserverEntry],
+            {} as IntersectionObserver,
+          );
+        }
+      }
+    };
+    const OriginalObserver = globalThis.IntersectionObserver;
+    globalThis.IntersectionObserver = class {
+      readonly callback: IntersectionObserverCallback;
+      constructor(callback: IntersectionObserverCallback) { this.callback = callback; }
+      observe(element: Element) {
+        observers.set(element, this.callback);
+        for (const section of visibleSections) {
+          if (section !== element && section.contains(element)) {
+            queueMicrotask(() => {
+              if (observers.get(element) === this.callback) {
+                this.callback(
+                  [{ isIntersecting: true, target: element } as unknown as IntersectionObserverEntry],
+                  {} as IntersectionObserver,
+                );
+              }
+            });
+            break;
+          }
+        }
+      }
+      disconnect() {
+        for (const [el, cb] of observers) {
+          if (cb === this.callback) observers.delete(el);
+        }
+      }
+      unobserve(element: Element) { observers.delete(element); }
+    } as unknown as typeof IntersectionObserver;
+    const client = configuredClient();
+    const snapshot = await client.getReviewDiff();
+    snapshot.files = [
+      { ...snapshot.files[0], oldPath: "alpha.ts", newPath: "alpha.ts", patch: null },
+      { ...snapshot.files[0], oldPath: "beta.ts", newPath: "beta.ts", patch: null },
+    ];
+    vi.spyOn(client, "getReviewDiff").mockResolvedValue(snapshot);
+    vi.spyOn(client, "getReviewDiffFilePatch").mockImplementation(async (_c, _p, _i, oldPath) =>
+      oldPath === "alpha.ts" ? "@@ -1 +1 @@\n-oldA\n+newA" : "@@ -1 +1 @@\n-oldB\n+newB",
+    );
+    vi.spyOn(client, "getReviewDiffFilePatches").mockResolvedValue([
+      { oldPath: "alpha.ts", newPath: "alpha.ts", patch: "@@ -1 +1 @@\n-oldA\n+newA" },
+      { oldPath: "beta.ts", newPath: "beta.ts", patch: "@@ -1 +1 @@\n-oldB\n+newB" },
+    ]);
+    const draftChange = vi.fn();
+    try {
+      render(
+        <ReviewPanel
+          preferredConnection={connection}
+          routeRequest={{ requestId: "offscreen-unload", connectionId: connection.id, pageId: "main", url: `${mergeRequest.webUrl}/diffs` }}
+          webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0, active: true }}
+          onDraftChange={draftChange}
+        />,
+      );
+      await screen.findByRole("region", { name: "Expanded side-by-side diff" });
+      const alpha = await screen.findByLabelText("Diff for alpha.ts");
+      const beta = await screen.findByLabelText("Diff for beta.ts");
+      act(() => {
+        visibleSections.add(alpha);
+        visibleSections.add(beta);
+        deliver(alpha, true);
+        deliver(beta, true);
+      });
+      expect(await screen.findByText("newA")).toBeVisible();
+      expect(await screen.findByText("newB")).toBeVisible();
+      await userEvent.click(within(alpha).getByRole("button", { name: "Comment on new line 1" }));
+      const editor = within(alpha).getByRole("textbox", { name: "Inline comment" });
+      await userEvent.type(editor, "Keep alpha draft");
+      await waitFor(() => expect(draftChange).toHaveBeenLastCalledWith(true));
+      act(() => {
+        visibleSections.delete(alpha);
+        visibleSections.delete(beta);
+        deliver(alpha, false);
+        deliver(beta, false);
+      });
+      await waitFor(() => expect(within(beta).getByText("Scroll to load this file…")).toBeVisible());
+      expect(beta.querySelector("header")).not.toHaveClass("sticky");
+      expect(within(alpha).getByRole("textbox", { name: "Inline comment" })).toHaveValue("Keep alpha draft");
+      expect(within(alpha).getByRole("textbox", { name: "Inline comment" })).toHaveFocus();
+      act(() => {
+        visibleSections.add(beta);
+        deliver(beta, true);
+      });
+      expect(await within(beta).findByText("newB")).toBeVisible();
+      expect(beta.querySelector("header")).toHaveClass("sticky");
+    } finally {
+      globalThis.IntersectionObserver = OriginalObserver;
+    }
+  });
+
+  it("virtualizes large continuous diffs, jumps deeply without mounting all files, and pins open inline editors with focus", async () => {
+    const client = configuredClient();
+    const snapshot = await client.getReviewDiff();
+    const template = snapshot.files[0];
+    snapshot.files = Array.from({ length: 120 }, (_, index) => {
+      const dir = String(Math.floor(index / 10)).padStart(2, "0");
+      const num = String(index).padStart(3, "0");
+      const path = `dir${dir}/file_${num}.ts`;
+      return {
+        ...template,
+        oldPath: path,
+        newPath: path,
+        additions: 1,
+        deletions: 1,
+        patch: null,
+      };
+    });
+    vi.spyOn(client, "getReviewDiff").mockResolvedValue(snapshot);
+    vi.spyOn(client, "getReviewDiffFilePatch").mockImplementation(
+      async (_c, _p, _i, oldPath) => `@@ -1 +1 @@\n-removed_placeholder\n+new:${oldPath}`,
+    );
+    vi.spyOn(client, "getReviewDiffFilePatches").mockImplementation(
+      async (_c, _p, _i, files) =>
+        files.map((item) => ({
+          oldPath: item.oldPath,
+          newPath: item.newPath,
+          patch: `@@ -1 +1 @@\n-removed_placeholder\n+new:${item.oldPath}`,
+        })),
+    );
+
+    render(
+      <ReviewPanel
+        preferredConnection={connection}
+        routeRequest={{
+          requestId: "virtual-continuous-large",
+          connectionId: connection.id,
+          pageId: "main",
+          url: `${mergeRequest.webUrl}/diffs`,
+        }}
+        webLayout={{ listVisible: false, localDiffVisible: true, listWidth: 0, active: true }}
+      />,
+    );
+
+    await screen.findByRole("region", { name: "Expanded side-by-side diff" });
+    const continuous = screen.getByLabelText("Continuous file diffs");
+    Object.defineProperty(continuous, "clientHeight", {
+      configurable: true,
+      value: 600,
+    });
+    const mountedSections = () =>
+      continuous.querySelectorAll("section.gitlab-diff-file");
+
+    expect(mountedSections().length).toBeGreaterThan(0);
+    expect(mountedSections().length).toBeLessThan(25);
+    expect(continuous.querySelectorAll("[data-diff-spacer]").length).toBeGreaterThan(0);
+    expect(screen.queryByLabelText("Diff for dir09/file_095.ts")).not.toBeInTheDocument();
+
+    // Open an inline comment composer on file 0 and verify focus + draft survive scrolling far away and back.
+    const firstSection = await screen.findByLabelText("Diff for dir00/file_000.ts");
+    expect(await within(firstSection).findByText("new:dir00/file_000.ts")).toBeVisible();
+    await userEvent.click(
+      within(firstSection).getByRole("button", { name: "Comment on new line 1" }),
+    );
+    const editor = within(firstSection).getByRole("textbox", { name: "Inline comment" });
+    await userEvent.type(editor, "Pinned draft across virtual scroll");
+    expect(editor).toHaveFocus();
+
+    continuous.scrollTop = 12_000;
+    fireEvent.scroll(continuous);
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Diff for dir00/file_001.ts")).not.toBeInTheDocument();
+    });
+    expect(mountedSections().length).toBeLessThan(25);
+    expect(screen.getByLabelText("Diff for dir00/file_000.ts")).toBeInTheDocument();
+    expect(within(firstSection).getByRole("textbox", { name: "Inline comment" })).toHaveValue(
+      "Pinned draft across virtual scroll",
+    );
+    expect(within(firstSection).getByRole("textbox", { name: "Inline comment" })).toHaveFocus();
+
+    continuous.scrollTop = 0;
+    fireEvent.scroll(continuous);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Diff for dir00/file_001.ts")).toBeInTheDocument();
+    });
+    expect(within(firstSection).getByRole("textbox", { name: "Inline comment" })).toHaveValue(
+      "Pinned draft across virtual scroll",
+    );
+    expect(within(firstSection).getByRole("textbox", { name: "Inline comment" })).toHaveFocus();
+
+    // Jump deeply via file search without mounting the whole 120-file list.
+    const searchInput = screen.getByPlaceholderText("Search files");
+    await userEvent.type(searchInput, "file_095");
+    const targetRow = await screen.findByTitle("dir09/file_095.ts");
+    await userEvent.click(targetRow);
+    const targetSection = await screen.findByLabelText("Diff for dir09/file_095.ts");
+    expect(await within(targetSection).findByText("new:dir09/file_095.ts")).toBeVisible();
+    expect(mountedSections().length).toBeLessThan(25);
+  });
 });

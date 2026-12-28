@@ -4,6 +4,7 @@ import "../../styles/gitlab.css";
 import { describe, expect, it, vi } from "vitest";
 import { useRef, useState } from 'react';
 
+import hljs from "highlight.js/lib/core";
 import { ReviewSplitDiff, parseUnifiedDiff } from "../../features/review/ReviewSplitDiff";
 import { UnifiedDiff } from "../../features/review/ReviewPanel";
 import { ReviewCommentTextarea } from "../../features/review/ReviewCommentTextarea";
@@ -597,5 +598,32 @@ describe("wrapped row geometry", () => {
     expect(screen.getByRole("button")).toHaveStyle({ alignItems: "flex-start" });
     expect(document.querySelector(".gitlab-unified-row")).toHaveClass("grid-cols-[3rem_1.25rem_minmax(0,1fr)]");
     expect(document.querySelector("code")).toHaveClass("whitespace-pre-wrap", "break-all");
+  });
+
+  it("shares one row ResizeObserver across many rows and reuses syntax highlight caches", () => {
+    let observerCount = 0;
+    const originalObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor() { observerCount += 1; }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    } as unknown as typeof ResizeObserver;
+    const highlight = vi.spyOn(hljs, "highlight");
+    const uniqueToken = `sharedCacheProbe_${Date.now()}`;
+    const repeatedContext = `const ${uniqueToken} = 1;`;
+    const patch = [
+      "@@ -1,24 +1,24 @@",
+      ...Array.from({ length: 24 }, () => ` ${repeatedContext}`),
+    ].join("\n");
+    try {
+      render(<ReviewSplitDiff path="src/cache-probe.ts" patch={patch} />);
+      expect(observerCount).toBe(2);
+      const hits = highlight.mock.calls.filter(([code]) => code === repeatedContext);
+      expect(hits).toHaveLength(1);
+    } finally {
+      highlight.mockRestore();
+      globalThis.ResizeObserver = originalObserver;
+    }
   });
 });

@@ -55,6 +55,35 @@ const OVERSCAN = 36;
 const GUTTER_WIDTH = 44;
 const MONOSPACE_CHARACTER_WIDTH = 7.56;
 const CODE_HORIZONTAL_PADDING = 37.8;
+const MAX_RENDER_CACHE_ENTRIES = 2000;
+const highlightCache = new Map<string, string>();
+const wordDiffCache = new Map<string, Change[] | null>();
+
+function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
+  const value = cache.get(key);
+  if (value === undefined) return undefined;
+  cache.delete(key);
+  cache.set(key, value);
+  return value;
+}
+
+function lruSet<V>(cache: Map<string, V>, key: string, value: V) {
+  if (cache.has(key)) cache.delete(key);
+  else if (cache.size >= MAX_RENDER_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
+function cachedWordDiff(oldText: string, newText: string): Change[] | undefined {
+  const cacheKey = `${oldText}\0${newText}`;
+  const cached = lruGet(wordDiffCache, cacheKey);
+  if (cached !== undefined) return cached ?? undefined;
+  const parts = diffWordsWithSpace(oldText, newText, { maxEditLength: 128 });
+  lruSet(wordDiffCache, cacheKey, parts ?? null);
+  return parts;
+}
 
 type LineKind = "context" | "removed" | "added" | "empty";
 
@@ -299,22 +328,73 @@ export function ReviewSplitDiff({
   const codeColumnWidth = Math.max(80, (canvasWidth - GUTTER_WIDTH * 2) / 2);
   const columns = `${GUTTER_WIDTH}px ${codeColumnWidth}px ${GUTTER_WIDTH}px ${codeColumnWidth}px`;
   const [measurements, setMeasurements] = useState<{ width: number; source: SplitDiffRow[]; heights: Map<SplitDiffRow, number> }>({ width: 0, source: sourceRows, heights: new Map() });
-  const measureRow = useCallback((row: SplitDiffRow, height: number) => {
-    if (height <= 0) return;
+  const observedRows = useRef(new Map<Element, SplitDiffRow>());
+  const rowObserver = useRef<ResizeObserver | null>(null);
+  const measureScope = useRef({ width, sourceRows });
+  measureScope.current = { width, sourceRows };
+  const applyMeasuredRows = useCallback((updates: Array<[SplitDiffRow, number]>) => {
+    if (!updates.length) return;
+    const { width: currentWidth, sourceRows: currentSource } = measureScope.current;
     setMeasurements(current => {
-      const heights = current.width === width && current.source === sourceRows ? current.heights : new Map<SplitDiffRow, number>();
-      if (heights.get(row) === height) return current;
-      return { width, source: sourceRows, heights: new Map(heights).set(row, height) };
+      const base = current.width === currentWidth && current.source === currentSource
+        ? current.heights
+        : new Map<SplitDiffRow, number>();
+      let next: Map<SplitDiffRow, number> | null = null;
+      for (const [row, measuredHeight] of updates) {
+        if (measuredHeight <= 0) continue;
+        if ((next ?? base).get(row) === measuredHeight) continue;
+        if (!next) next = new Map(base);
+        next.set(row, measuredHeight);
+      }
+      if (!next) return current;
+      return { width: currentWidth, source: currentSource, heights: next };
     });
-  }, [width, sourceRows]);
+  }, []);
+  const ensureRowObserver = useCallback(() => {
+    if (!rowObserver.current && typeof ResizeObserver !== "undefined") {
+      rowObserver.current = new ResizeObserver((entries) => {
+        const updates: Array<[SplitDiffRow, number]> = [];
+        if (entries && entries.length > 0) {
+          for (const entry of entries) {
+            const row = observedRows.current.get(entry.target);
+            if (!row) continue;
+            const measuredHeight = entry.target.getBoundingClientRect().height;
+            if (measuredHeight > 0) updates.push([row, measuredHeight]);
+          }
+        } else {
+          for (const [node, row] of observedRows.current) {
+            const measuredHeight = node.getBoundingClientRect().height;
+            if (measuredHeight > 0) updates.push([row, measuredHeight]);
+          }
+        }
+        applyMeasuredRows(updates);
+      });
+    }
+    return rowObserver.current;
+  }, [applyMeasuredRows]);
+  const observeRow = useCallback((node: Element, row: SplitDiffRow) => {
+    observedRows.current.set(node, row);
+    ensureRowObserver()?.observe(node);
+    return () => {
+      rowObserver.current?.unobserve(node);
+      observedRows.current.delete(node);
+    };
+  }, [ensureRowObserver]);
+  useLayoutEffect(() => () => {
+    rowObserver.current?.disconnect();
+    rowObserver.current = null;
+    observedRows.current.clear();
+  }, []);
   const rowHeights = useMemo(() => rows.map(row => {
     if (row.kind === "hunk") return ROW_HEIGHT;
-    const measured = measurements.width === width ? measurements.heights.get(row) : undefined;
+    const measured = measurements.width === width && measurements.source === sourceRows
+      ? measurements.heights.get(row)
+      : undefined;
     const columns = Math.max(1, Math.floor((codeColumnWidth - CODE_HORIZONTAL_PADDING) / MONOSPACE_CHARACTER_WIDTH));
     return measured ?? ROW_HEIGHT * Math.max(1,
       Math.ceil(displayColumns(row.oldText) / columns),
       Math.ceil(displayColumns(row.newText) / columns));
-  }), [rows, measurements, width, codeColumnWidth]);
+  }), [rows, measurements, width, sourceRows, codeColumnWidth]);
 
   const selectedIndex = useMemo(() => {
     if (!selection) return -1;
@@ -438,6 +518,14 @@ export function ReviewSplitDiff({
       )
     : 0;
   const visible = rows.slice(start, end);
+  useLayoutEffect(() => {
+    const updates: Array<[SplitDiffRow, number]> = [];
+    for (const [node, row] of observedRows.current) {
+      const measuredHeight = node.getBoundingClientRect().height;
+      if (measuredHeight > 0) updates.push([row, measuredHeight]);
+    }
+    applyMeasuredRows(updates);
+  }, [width, rows, start, end, applyMeasuredRows]);
   const editorAttachment = layout.attachments.find(
     (attachment) => attachment.editor,
   );
@@ -556,7 +644,7 @@ export function ReviewSplitDiff({
                 language={language}
                 top={top}
                 columns={columns}
-                onMeasure={measureRow}
+                onObserveRow={observeRow}
                 selected={rowInSelection(row, selection)}
                 onSelectLine={onSelectLine}
                 controls={row.kind === "hunk" ? controls : undefined}
@@ -625,7 +713,7 @@ const SplitRow = memo(function SplitRow({
   language,
   top,
   columns,
-  onMeasure,
+  onObserveRow,
   selected,
   onSelectLine,
   controls,
@@ -636,7 +724,7 @@ const SplitRow = memo(function SplitRow({
   language?: string;
   top: number;
   columns: string;
-  onMeasure: (row: SplitDiffRow, height: number) => void;
+  onObserveRow: (node: Element, row: SplitDiffRow) => () => void;
   selected: boolean;
   onSelectLine?: (point: SplitDiffLinePoint, extend: boolean) => void;
   controls?: ReturnType<typeof useContextControls>;
@@ -647,7 +735,7 @@ const SplitRow = memo(function SplitRow({
     if (row.oldKind !== "removed" || row.newKind !== "added" ||
         row.oldText.length + row.newText.length > 4096) return;
     // Compare a pair once. A wholesale replacement should never block scrolling.
-    return diffWordsWithSpace(row.oldText, row.newText, { maxEditLength: 128 });
+    return cachedWordDiff(row.oldText, row.newText);
   }, [row]);
   const sharedHighlight = useMemo(() => row.oldKind === "context"
     ? highlighted(row.oldText, language) : undefined, [row, language]);
@@ -655,12 +743,8 @@ const SplitRow = memo(function SplitRow({
   useLayoutEffect(() => {
     const node = element.current;
     if (!node || row.kind === "hunk") return;
-    const update = () => onMeasure(row, node.getBoundingClientRect().height);
-    update();
-    const observer = new ResizeObserver(update);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [row, onMeasure]);
+    return onObserveRow(node, row);
+  }, [row, onObserveRow]);
   if (row.kind === "hunk") {
     return (
       <div
@@ -792,7 +876,13 @@ function LineNumber({
 function highlighted(text: string, language?: string) {
   if (!text) return "\u00a0";
   if (!language || text.length > 4096) return text;
-  return <span dangerouslySetInnerHTML={{ __html: hljs.highlight(text, { language, ignoreIllegals: true }).value }} />;
+  const cacheKey = `${language}\0${text}`;
+  let html = lruGet(highlightCache, cacheKey);
+  if (html === undefined) {
+    html = hljs.highlight(text, { language, ignoreIllegals: true }).value;
+    lruSet(highlightCache, cacheKey, html);
+  }
+  return <span dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
 function CodeCell({

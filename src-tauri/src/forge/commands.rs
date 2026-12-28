@@ -157,6 +157,14 @@ pub enum ReviewOperation {
         context_lines: Option<u32>,
         ignore_whitespace: Option<bool>,
     },
+    CommitFilePatches {
+        connection_id: String,
+        project_id: String,
+        commit_sha: String,
+        files: Vec<DiffFilePatchRequest>,
+        context_lines: Option<u32>,
+        ignore_whitespace: Option<bool>,
+    },
     CommitFileBlob {
         connection_id: String,
         project_id: String,
@@ -177,6 +185,15 @@ pub enum ReviewOperation {
         merge_request_iid: String,
         old_path: String,
         new_path: String,
+        context_lines: Option<u32>,
+        selection: Option<ReviewDiffSelection>,
+        refs: Option<DiffRefs>,
+    },
+    DiffFilePatches {
+        connection_id: String,
+        project_id: String,
+        merge_request_iid: String,
+        files: Vec<DiffFilePatchRequest>,
         context_lines: Option<u32>,
         selection: Option<ReviewDiffSelection>,
         refs: Option<DiffRefs>,
@@ -1151,6 +1168,26 @@ async fn review_dispatch(
             .await?,
         )
         .map_err(command_error),
+        CommitFilePatches {
+            connection_id,
+            project_id,
+            commit_sha,
+            files,
+            context_lines,
+            ignore_whitespace,
+        } => encode(
+            forge
+                .gitlab
+                .commit_file_patches(
+                    &connection_id,
+                    super::gitlab_id(&project_id).map_err(command_error)?,
+                    &commit_sha,
+                    &files,
+                    context_lines,
+                    ignore_whitespace.unwrap_or(false),
+                )
+                .await,
+        ),
         CommitFileBlob {
             connection_id,
             project_id,
@@ -1193,6 +1230,28 @@ async fn review_dispatch(
             .await?,
         )
         .map_err(command_error),
+        DiffFilePatches {
+            connection_id,
+            project_id,
+            merge_request_iid,
+            files,
+            context_lines,
+            selection,
+            refs,
+        } => encode(
+            forge
+                .gitlab
+                .file_patches(
+                    &connection_id,
+                    super::gitlab_id(&project_id).map_err(command_error)?,
+                    super::gitlab_id(&merge_request_iid).map_err(command_error)?,
+                    &files,
+                    context_lines,
+                    selection,
+                    refs,
+                )
+                .await,
+        ),
         DiffFileMarkdown {
             connection_id,
             project_id,
@@ -1852,6 +1911,34 @@ async fn shared_diff(
                 Err(e) => Err(command_error(e)),
             }
         }
+        DiffFilePatches {
+            connection_id,
+            project_id,
+            merge_request_iid,
+            files,
+            context_lines,
+            selection,
+            refs,
+        } => {
+            match forge
+                .pinned(
+                    connection_id,
+                    project_id,
+                    merge_request_iid,
+                    selection.clone(),
+                    refs.clone(),
+                )
+                .await
+            {
+                Ok((path, refs, ignore)) => encode(
+                    forge
+                        .git
+                        .patches(&path, &refs, files, *context_lines, ignore)
+                        .await,
+                ),
+                Err(e) => Err(command_error(e)),
+            }
+        }
         DiffFileMarkdown {
             connection_id,
             project_id,
@@ -1956,6 +2043,34 @@ async fn github_dispatch(
                         &refs,
                         old_path,
                         new_path,
+                        *context_lines,
+                        ignore_whitespace.unwrap_or(false),
+                    )
+                    .await,
+            )
+        }
+        CommitFilePatches {
+            project_id,
+            commit_sha,
+            files,
+            context_lines,
+            ignore_whitespace,
+            ..
+        } => {
+            let connection = forge.db.forge_connection(id).map_err(command_error)?;
+            let path = forge.git.path(&connection, project_id);
+            let refs = forge
+                .git
+                .commit_refs(&path, commit_sha)
+                .await
+                .map_err(command_error)?;
+            encode(
+                forge
+                    .git
+                    .patches(
+                        &path,
+                        &refs,
+                        files,
                         *context_lines,
                         ignore_whitespace.unwrap_or(false),
                     )

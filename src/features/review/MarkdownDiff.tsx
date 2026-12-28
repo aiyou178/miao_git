@@ -68,6 +68,28 @@ type MermaidRenderState =
   | { status: "ready"; svg: string }
   | { status: "error"; message: string };
 
+const darkModeListeners = new Set<(dark: boolean) => void>();
+let darkModeObserver: MutationObserver | null = null;
+
+function subscribeDarkMode(listener: (dark: boolean) => void) {
+  darkModeListeners.add(listener);
+  if (!darkModeObserver && typeof MutationObserver !== "undefined") {
+    const root = document.documentElement;
+    darkModeObserver = new MutationObserver(() => {
+      const dark = root.classList.contains("dark");
+      for (const notify of darkModeListeners) notify(dark);
+    });
+    darkModeObserver.observe(root, { attributes: true, attributeFilter: ["class"] });
+  }
+  return () => {
+    darkModeListeners.delete(listener);
+    if (!darkModeListeners.size && darkModeObserver) {
+      darkModeObserver.disconnect();
+      darkModeObserver = null;
+    }
+  };
+}
+
 function MermaidDiagram({ source }: { source: string }) {
   const generatedId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const renderId = `miaogit-mermaid-${generatedId}`;
@@ -81,12 +103,8 @@ function MermaidDiagram({ source }: { source: string }) {
   const [state, setState] = useState<MermaidRenderState>({ status: "loading" });
 
   useEffect(() => {
-    const root = document.documentElement;
-    const observer = new MutationObserver(() =>
-      setDark(root.classList.contains("dark")),
-    );
-    observer.observe(root, { attributes: true, attributeFilter: ["class"] });
-    return () => observer.disconnect();
+    setDark(document.documentElement.classList.contains("dark"));
+    return subscribeDarkMode(setDark);
   }, []);
 
   useEffect(() => {

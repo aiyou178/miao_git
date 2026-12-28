@@ -341,6 +341,53 @@ impl Database {
         tx.commit()?;
         Ok(())
     }
+    pub fn review_snapshots_put_batch(
+        &self,
+        id: &str,
+        repo: &str,
+        n: &str,
+        values: &[ReviewDiffVersionSummary],
+    ) -> AppResult<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.connection.lock();
+        let tx = connection.transaction()?;
+        let current_key = values
+            .iter()
+            .rev()
+            .find(|value| value.current)
+            .map(|value| value.id.as_str());
+        if current_key.is_some() {
+            tx.execute(
+                "UPDATE review_snapshots SET payload=json_set(payload,'$.current',json('false')) WHERE connection_id=?1 AND repository_id=?2 AND number=?3",
+                params![id, repo, n],
+            )?;
+        }
+        {
+            let mut insert = tx
+                .prepare_cached("INSERT OR IGNORE INTO review_snapshots VALUES (?1,?2,?3,?4,?5)")?;
+            for value in values {
+                let mut stored = value.clone();
+                stored.current = current_key == Some(value.id.as_str());
+                insert.execute(params![
+                    id,
+                    repo,
+                    n,
+                    value.id,
+                    serde_json::to_string(&stored)?
+                ])?;
+            }
+        }
+        if let Some(key) = current_key {
+            tx.execute(
+                "UPDATE review_snapshots SET payload=json_set(payload,'$.current',json('true')) WHERE connection_id=?1 AND repository_id=?2 AND number=?3 AND snapshot_id=?4",
+                params![id, repo, n, key],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     pub fn review_snapshots(
         &self,
         id: &str,

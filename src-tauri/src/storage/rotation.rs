@@ -161,7 +161,18 @@ async fn blank(app: &AppHandle, label: &str) -> bool {
     false
 }
 
-async fn evict_memory_cache(app: &AppHandle, label: &str) -> bool {
+pub(super) async fn can_hibernate(app: &AppHandle, label: &str) -> bool {
+    evaluate(
+        app,
+        label,
+        "String(window.__miaogitStorageBudget?.canRotate() === true)",
+    )
+    .await
+    .as_deref()
+        == Some("true")
+}
+
+pub(super) async fn evict_memory_cache(app: &AppHandle, label: &str) -> bool {
     let Some(view) = app.get_webview(label) else {
         return true;
     };

@@ -17,7 +17,7 @@ import { ReviewCommentTextarea } from "./ReviewCommentTextarea";
 import { ViewFileButton } from "./ViewFileButton";
 import { ReviewViewedButton } from "./ReviewViewedButton";
 import { useDiffNavigation } from "./useDiffNavigation";
-import { useDiffPreparation } from "./useDiffPreparation";
+import { diffPreparationFileKey, useDiffPreparation } from "./useDiffPreparation";
 import {
   ContextBar, contextProps, contextRows, useContextControls, useDiffContext,
   type ContextPages, type ContextProps, type ExpandContext,
@@ -265,6 +265,7 @@ export function ReviewPanel({
   webLayout,
   onOverlayChange,
   onExitLocalDiff,
+  onDraftChange,
 }: {
   active?: boolean;
   unreadCount?: number;
@@ -287,7 +288,9 @@ export function ReviewPanel({
   };
   onOverlayChange?: (open: boolean) => void;
   onExitLocalDiff?: () => void;
+  onDraftChange?: (dirty: boolean) => void;
 }) {
+  const diffOnly = Boolean(webLayout && !webLayout.listVisible);
   const restoredWorkspaceLocation = useRef(
     readReviewWorkspaceLocation(),
   ).current;
@@ -300,9 +303,11 @@ export function ReviewPanel({
   routeHandled.current = onRouteHandled;
   const localDiffActive = useRef(Boolean(webLayout?.localDiffVisible));
   localDiffActive.current = Boolean(webLayout?.localDiffVisible);
-  const [connections, setConnections] = useState<Connection[]>([]);
+  const [connections, setConnections] = useState<Connection[]>(() =>
+    preferredConnection ? [preferredConnection] : [],
+  );
   const [connectionId, setConnectionId] = useState(
-    restoredWorkspaceLocation?.connectionId ?? "",
+    () => preferredConnection?.id ?? restoredWorkspaceLocation?.connectionId ?? "",
   );
   const currentConnectionId = useRef(connectionId);
   currentConnectionId.current = connectionId;
@@ -371,6 +376,14 @@ export function ReviewPanel({
   const [tab, setTab] = useState<DetailTab>(
     restoredWorkspaceLocation?.tab ?? "overview",
   );
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
+  useEffect(() => {
+    if (tab !== "changes") onDraftChangeRef.current?.(false);
+  }, [tab]);
+  useEffect(() => () => {
+    onDraftChangeRef.current?.(false);
+  }, []);
   const [busy, setBusy] = useState<string | null>("startup");
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -553,7 +566,7 @@ export function ReviewPanel({
   useEffect(() => {
     const reactivated = active && !previouslyActive.current;
     previouslyActive.current = active;
-    if (!reactivated) return;
+    if (!reactivated || (diffOnly && preferredConnectionRef.current)) return;
     const generation = ++mergeRequestLoadGeneration.current;
     // Updating the catalog reuses the existing list-loading effect with fresh
     // connection metadata while preserving the user's selected connection.
@@ -562,7 +575,7 @@ export function ReviewPanel({
       setError(formatError(reason));
       setBusy(null);
     });
-  }, [active, refreshConnections]);
+  }, [active, diffOnly, refreshConnections]);
 
   const refreshMergeRequests = useCallback(
     async (id: string, requestedPage = 1, requestedGeneration?: number) => {
@@ -750,6 +763,16 @@ export function ReviewPanel({
   );
 
   useEffect(() => {
+    if (diffOnly) {
+      if (preferredConnectionRef.current) {
+        setBusy((current) => (current === "startup" ? null : current));
+        return;
+      }
+      void refreshConnections()
+        .catch((reason) => setError(formatError(reason)))
+        .finally(() => setBusy((current) => (current === "startup" ? null : current)));
+      return;
+    }
     void Promise.all([
       refreshConnections(),
       reviewClient.getReviewNotificationPreferences(),
@@ -761,7 +784,7 @@ export function ReviewPanel({
       })
       .catch((reason) => setError(formatError(reason)))
       .finally(() => setBusy(null));
-  }, [refreshConnections]);
+  }, [diffOnly, refreshConnections]);
 
   useEffect(() => {
     if (webLayout && !webLayout.listVisible) return;
@@ -791,6 +814,7 @@ export function ReviewPanel({
   }, [connectionId, refreshStatusCounts, webLayout?.listVisible]);
 
   useEffect(() => {
+    if (diffOnly) return;
     let stopped = false;
     let unlisten: (() => void) | undefined;
     void reviewClient
@@ -815,7 +839,7 @@ export function ReviewPanel({
       stopped = true;
       unlisten?.();
     };
-  }, [connectionId]);
+  }, [connectionId, diffOnly]);
 
   const filteredMergeRequests = useMemo(() => {
     const filtered = isGitHub && listFreshness === "live"
@@ -1076,11 +1100,11 @@ export function ReviewPanel({
   }, [operationNotice]);
 
   useEffect(() => {
-    if (!detail || tab !== "pipelines") return;
-    const active = pipelines.some((pipeline) =>
+    if (!detail || tab !== "pipelines" || !active || webLayout?.active === false) return;
+    const activePipeline = pipelines.some((pipeline) =>
       pipelineNeedsRefresh(pipeline.status),
     );
-    if (!active) return;
+    if (!activePipeline) return;
     const refreshInterval = pipelines.some(
       (pipeline) => pipeline.status === "canceling",
     )
@@ -1105,7 +1129,7 @@ export function ReviewPanel({
         });
     }, refreshInterval);
     return () => window.clearInterval(interval);
-  }, [detail, pipelines, tab]);
+  }, [active, detail, pipelines, tab, webLayout?.active]);
 
   useEffect(() => {
     if (!detail || tab !== "overview" || !active || webLayout?.active === false) return;
@@ -2744,6 +2768,7 @@ export function ReviewPanel({
                     onSelect={(file) => diff && void loadPatch(diff, file)}
                     onPublished={recordPublishedDiscussion}
                     onOpenFile={url => openReviewUrl(detail.connectionId, url, true)}
+                    onDraftChange={onDraftChange}
                   />
                 ) : (
                   <Discussions
@@ -6142,6 +6167,7 @@ export function Changes({
   onSelect,
   onPublished,
   onOpenFile,
+  onDraftChange,
 }: {
   onExit?: () => void;
   website?: WebsiteDiffSession;
@@ -6166,6 +6192,7 @@ export function Changes({
   onSelect: (file: DiffFile) => void;
   onPublished: (discussion: ReviewThread) => void;
   onOpenFile?: (url: string) => Promise<void> | void;
+  onDraftChange?: (dirty: boolean) => void;
 }) {
   const preparation = useDiffPreparation({
     connectionId: detail.connectionId, projectId: detail.projectId,
@@ -6173,6 +6200,26 @@ export function Changes({
   });
   const diff = useMemo(() => initialDiff ? { ...initialDiff, files: preparation.files } : null,
     [initialDiff, preparation.files]);
+  const preparationRef = useRef(preparation);
+  preparationRef.current = preparation;
+  const diffRef = useRef(diff);
+  diffRef.current = diff;
+  const dirtyFiles = useRef(new Set<string>());
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
+  const handleFileDraftChange = useCallback((key: string, dirty: boolean) => {
+    const before = dirtyFiles.current.size > 0;
+    if (dirty) dirtyFiles.current.add(key);
+    else dirtyFiles.current.delete(key);
+    const after = dirtyFiles.current.size > 0;
+    if (before !== after) onDraftChangeRef.current?.(after);
+  }, []);
+  useEffect(() => () => {
+    if (dirtyFiles.current.size > 0) {
+      dirtyFiles.current.clear();
+      onDraftChangeRef.current?.(false);
+    }
+  }, []);
   const { opened, expand } = useDiffContext(detail.connectionId, detail.projectId, diff, website?.snapshot);
   const selectedFile = initialSelectedFile && (preparation.files.find(file =>
     diffFileKey(file) === diffFileKey(initialSelectedFile)) ?? initialSelectedFile);
@@ -6180,13 +6227,41 @@ export function Changes({
   const [expanded, setExpanded] = useState(true);
   const continuousRoot = useRef<HTMLDivElement>(null);
   const continuousFiles = useRef(new Map<string, HTMLElement>());
+  const continuousSectionObserver = useRef<ResizeObserver | null>(null);
+  const measuredFileHeights = useRef(new Map<string, number>());
+  const heightBumpFrame = useRef<number | null>(null);
+  const [heightVersion, setHeightVersion] = useState(0);
+  const [continuousScroll, setContinuousScroll] = useState({ top: 0, height: 800 });
+  const continuousScrollRef = useRef(continuousScroll);
+  const renderedWindowRef = useRef<{ start: number; end: number }>({ start: 0, end: -1 });
+  const [openEditorFiles, setOpenEditorFiles] = useState<Set<string>>(() => new Set());
+  const handleFileEditorOpenChange = useCallback((key: string, open: boolean) => {
+    setOpenEditorFiles((current) => {
+      if (current.has(key) === open) return current;
+      const next = new Set(current);
+      if (open) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
   const registerContinuousFile = useCallback((file: DiffFile, element: HTMLElement | null) => {
-    if (element) continuousFiles.current.set(diffFileKey(file), element);
-    else continuousFiles.current.delete(diffFileKey(file));
+    const key = diffFileKey(file);
+    const previous = continuousFiles.current.get(key);
+    if (previous && previous !== element) {
+      continuousSectionObserver.current?.unobserve(previous);
+    }
+    if (element) {
+      continuousFiles.current.set(key, element);
+      continuousSectionObserver.current?.observe(element);
+    } else {
+      continuousFiles.current.delete(key);
+    }
   }, []);
   const [fileJump, setFileJump] = useState<{ key: string; request: number } | null>(null);
+  const fileJumpRef = useRef(fileJump);
+  fileJumpRef.current = fileJump;
   useDiffNavigation(continuousRoot, fileJump?.request ?? null, () => {
-    if (fileJump) continuousFiles.current.get(fileJump.key)?.scrollIntoView({ block: "start" });
+    if (fileJump) continuousFiles.current.get(fileJump.key)?.scrollIntoView?.({ block: "start" });
   });
   const continuousScrollFrame = useRef<number | null>(null);
   const [activeContinuousPath, setActiveContinuousPath] = useState<
@@ -6216,7 +6291,23 @@ export function Changes({
   const selectChangedFile = useCallback(
     (file: DiffFile) => {
       if (continuous) {
-        setFileJump(current => ({ key: diffFileKey(file), request: (current?.request ?? 0) + 1 }));
+        const key = diffFileKey(file);
+        const layout = continuousLayoutRef.current;
+        const root = continuousRoot.current;
+        if (layout && root) {
+          const targetIndex = filteredFilesRef.current.findIndex(
+            (candidate) => diffFileKey(candidate) === key,
+          );
+          if (targetIndex >= 0) {
+            const targetTop = layout.tops[targetIndex];
+            const height = root.clientHeight || continuousScrollRef.current.height || 800;
+            root.scrollTop = targetTop;
+            const next = { top: targetTop, height };
+            continuousScrollRef.current = next;
+            setContinuousScroll(next);
+          }
+        }
+        setFileJump((current) => ({ key, request: (current?.request ?? 0) + 1 }));
         setActiveContinuousPath(file.newPath);
       } else onSelect(file);
     },
@@ -6283,14 +6374,24 @@ export function Changes({
     detail.projectId,
     detail.iid,
   ]);
-  const fileKeysJson = JSON.stringify((diff?.files ?? []).map(file => ({
-    path: file.newPath, key: file.reviewKey ?? viewedVersionId,
-  })));
+  const fileKeysJson = useMemo(
+    () =>
+      JSON.stringify(
+        (diff?.files ?? []).map((file) => ({
+          path: file.newPath,
+          key: file.reviewKey ?? viewedVersionId,
+        })),
+      ),
+    [diff?.files, viewedVersionId],
+  );
   const reviewFiles = useMemo<{ path: string; key: string }[]>(
     () => JSON.parse(fileKeysJson), [fileKeysJson],
   );
   const fileKeys = useMemo(() => new Map(reviewFiles.map(file => [file.path, file.key])), [reviewFiles]);
-  const viewedScopeKey = JSON.stringify([reviewScopeKey, viewedVersionId, fileKeysJson]);
+  const viewedScopeKey = useMemo(
+    () => JSON.stringify([reviewScopeKey, viewedVersionId, fileKeysJson]),
+    [reviewScopeKey, viewedVersionId, fileKeysJson],
+  );
   const [fileReview, setFileReview] = useState({
     scope: "",
     reviewScope: "",
@@ -6313,16 +6414,23 @@ export function Changes({
     const root = continuousRoot.current;
     if (!root) return;
     const bounds = root.getBoundingClientRect();
-    const element = Array.from(root.children).find(child => path != null
-      ? (child as HTMLElement).dataset.diffPath === path
-      : child.getBoundingClientRect().bottom > bounds.top);
+    const sections = Array.from(root.children).filter(
+      (child): child is HTMLElement =>
+        child instanceof HTMLElement && child.dataset.diffPath != null,
+    );
+    const index = sections.findIndex((child) =>
+      path != null
+        ? child.dataset.diffPath === path
+        : child.getBoundingClientRect().bottom > bounds.top,
+    );
+    const element = index >= 0 ? sections[index] : undefined;
     const header = element?.querySelector<HTMLElement>("header");
-    if (!(element instanceof HTMLElement) || !header) return;
+    if (!element || !header) return;
     const title = header.getBoundingClientRect();
     if (title.bottom <= bounds.top || title.top >= bounds.bottom) return;
     filePosition.current = {
       scope: viewedScopeKey, element,
-      fallback: element.nextElementSibling ?? element.previousElementSibling,
+      fallback: sections[index + 1] ?? sections[index - 1] ?? null,
       offset: title.top - bounds.top,
     };
   }, [viewedScopeKey]);
@@ -6621,43 +6729,144 @@ export function Changes({
       }),
     [orderedFiles, fileFilter, viewedPaths],
   );
+  const filteredFilesRef = useRef(filteredFiles);
+  filteredFilesRef.current = filteredFiles;
+  const filesByNewPath = useMemo(
+    () => new Map((diff?.files ?? []).map((file) => [file.newPath, file])),
+    [diff?.files],
+  );
+  const continuousSnapshotKey = diff ? diffSnapshotKey(diff) : "";
+  const lastContinuousSnapshotKey = useRef(continuousSnapshotKey);
+  if (lastContinuousSnapshotKey.current !== continuousSnapshotKey) {
+    lastContinuousSnapshotKey.current = continuousSnapshotKey;
+    measuredFileHeights.current.clear();
+  }
+  useEffect(() => {
+    setOpenEditorFiles(new Set());
+    const next = { top: 0, height: continuousRoot.current?.clientHeight || 800 };
+    continuousScrollRef.current = next;
+    setContinuousScroll(next);
+    setHeightVersion(0);
+  }, [continuousSnapshotKey]);
+  const virtualizeContinuous =
+    continuous && filteredFiles.length > VIRTUALIZE_CONTINUOUS_FILES_THRESHOLD;
+  const continuousLayout = useMemo(() => {
+    if (!virtualizeContinuous) return null;
+    const count = filteredFiles.length;
+    const heights = new Float64Array(count);
+    const tops = new Float64Array(count);
+    let cursor = 0;
+    for (let index = 0; index < count; index += 1) {
+      const file = filteredFiles[index];
+      const collapsed = collapsedPaths.has(file.newPath);
+      const measureKey = continuousFileMeasureKey(file, collapsed, viewMode);
+      const measured = measuredFileHeights.current.get(measureKey);
+      const height = measured ?? estimateContinuousFileHeight(file, collapsed);
+      tops[index] = cursor;
+      heights[index] = height;
+      cursor += height + CONTINUOUS_FILE_GAP;
+    }
+    return { tops, heights, totalHeight: cursor };
+  }, [
+    virtualizeContinuous,
+    filteredFiles,
+    collapsedPaths,
+    viewMode,
+    heightVersion,
+    continuousSnapshotKey,
+  ]);
+  const continuousLayoutRef = useRef(continuousLayout);
+  continuousLayoutRef.current = continuousLayout;
   const findDiffKey = useMemo(
     () => (diff ? JSON.stringify([diff.refs, diff.selection]) : ""),
     [diff],
   );
   useEffect(() => {
-    if (!findOpen || !diff || !findDiffKey || findIndexKey === findDiffKey)
+    if (!findOpen) {
+      setFindPatches({});
+      setFindIndexKey("");
+      setFindIndexing(false);
+      setFindIndexError(null);
+      return;
+    }
+    const currentDiff = diffRef.current;
+    if (!currentDiff || !findDiffKey || findIndexKey === findDiffKey)
       return;
     let stopped = false;
-    let nextIndex = 0;
     let failures = 0;
     const patches: Record<string, string> = {};
-    const files = diff.files.filter((file) => !file.binary && !file.tooLarge);
+    const files = currentDiff.files.filter((file) => !file.binary && !file.tooLarge);
+    const prepared = preparationRef.current.patches;
+    const missing: DiffFile[] = [];
+    for (const file of files) {
+      const key = diffFindFileKey(file.oldPath, file.newPath);
+      const cached = file.patch ?? prepared[diffPreparationFileKey(file)];
+      if (cached != null) patches[key] = cached;
+      else missing.push(file);
+    }
+    if (!missing.length) {
+      setFindPatches(patches);
+      setFindIndexKey(findDiffKey);
+      setFindIndexing(false);
+      setFindIndexError(null);
+      return;
+    }
     setFindIndexing(true);
     setFindIndexError(null);
-    const worker = async () => {
-      while (!stopped) {
-        const index = nextIndex++;
-        if (index >= files.length) return;
-        const file = files[index];
-        const key = diffFindFileKey(file.oldPath, file.newPath);
-        try {
-          patches[key] =
-            file.patch ??
-            (website
-              ? await reviewClient.websiteResource(website.snapshot, "context", {
-                  path: file.newPath, lines: DEFAULT_DIFF_CONTEXT_LINES,
-                  ignore: !!diff.selection.ignoreWhitespace,
-                })
-              : await preparation.requestPatch(file));
-        } catch {
-          failures += 1;
+    const loadMissing = async () => {
+      if (website) {
+        let nextIndex = 0;
+        const worker = async () => {
+          while (!stopped) {
+            const index = nextIndex++;
+            if (index >= missing.length) return;
+            const file = missing[index];
+            const key = diffFindFileKey(file.oldPath, file.newPath);
+            try {
+              patches[key] = await reviewClient.websiteResource(website.snapshot, "context", {
+                path: file.newPath, lines: DEFAULT_DIFF_CONTEXT_LINES,
+                ignore: !!currentDiff.selection.ignoreWhitespace,
+              });
+            } catch {
+              failures += 1;
+            }
+          }
+        };
+        await Promise.all(
+          Array.from({ length: Math.min(6, Math.max(1, missing.length)) }, worker),
+        );
+      } else {
+        const chunkSize = 32;
+        for (let offset = 0; offset < missing.length && !stopped; offset += chunkSize) {
+          const chunk = missing.slice(offset, offset + chunkSize);
+          try {
+            const results = await reviewClient.getReviewDiffFilePatches(
+              detail.connectionId,
+              detail.projectId,
+              detail.iid,
+              chunk.map((file) => ({ oldPath: file.oldPath, newPath: file.newPath })),
+              DEFAULT_DIFF_CONTEXT_LINES,
+              currentDiff.selection,
+              currentDiff.refs,
+            );
+            const matched = new Set<string>();
+            for (const result of results) {
+              const key = diffFindFileKey(result.oldPath, result.newPath);
+              matched.add(key);
+              if (result.patch != null) patches[key] = result.patch;
+              else failures += 1;
+            }
+            for (const file of chunk) {
+              const key = diffFindFileKey(file.oldPath, file.newPath);
+              if (!matched.has(key)) failures += 1;
+            }
+          } catch {
+            failures += chunk.length;
+          }
         }
       }
     };
-    void Promise.all(
-      Array.from({ length: Math.min(6, Math.max(1, files.length)) }, worker),
-    ).then(() => {
+    void loadMissing().then(() => {
       if (stopped) return;
       setFindPatches(patches);
       setFindIndexKey(findDiffKey);
@@ -6756,6 +6965,22 @@ export function Changes({
     if (continuous) {
       setFileJump(null);
       setActiveContinuousPath(file.newPath);
+      const layout = continuousLayoutRef.current;
+      const root = continuousRoot.current;
+      const key = diffFileKey(file);
+      if (layout && root && !continuousFiles.current.has(key)) {
+        const targetIndex = filteredFilesRef.current.findIndex(
+          (candidate) => diffFileKey(candidate) === key,
+        );
+        if (targetIndex >= 0) {
+          const targetTop = layout.tops[targetIndex];
+          const height = root.clientHeight || continuousScrollRef.current.height || 800;
+          root.scrollTop = targetTop;
+          const next = { top: targetTop, height };
+          continuousScrollRef.current = next;
+          setContinuousScroll(next);
+        }
+      }
     } else if (
       !selectedFile ||
       diffFileKey(file) !== diffFileKey(selectedFile)
@@ -6772,12 +6997,235 @@ export function Changes({
     selectedFile,
     setFileCollapsed,
   ]);
+  const virtualContinuousSegments = useMemo(() => {
+    if (!virtualizeContinuous || !continuousLayout) return null;
+    const { tops, heights, totalHeight } = continuousLayout;
+    const count = filteredFiles.length;
+    const windowRange = computeContinuousWindow(
+      tops,
+      heights,
+      continuousScroll.top,
+      continuousScroll.height,
+    );
+    renderedWindowRef.current = windowRange;
+    const mounted = new Set<number>();
+    for (let index = windowRange.start; index <= windowRange.end; index += 1) {
+      mounted.add(index);
+    }
+    const pinnedKeys = new Set(openEditorFiles);
+    if (fileJump) pinnedKeys.add(fileJump.key);
+    const findKey = findOpen && currentFindMatch ? currentFindMatch.fileKey : null;
+    if (pinnedKeys.size > 0 || findKey != null) {
+      for (let index = 0; index < count; index += 1) {
+        const file = filteredFiles[index];
+        if (
+          pinnedKeys.has(diffFileKey(file)) ||
+          (findKey != null &&
+            diffFindFileKey(file.oldPath, file.newPath) === findKey)
+        ) {
+          mounted.add(index);
+        }
+      }
+    }
+    const indices = Array.from(mounted).sort((left, right) => left - right);
+    const segments: Array<
+      | { kind: "spacer"; key: string; height: number }
+      | { kind: "file"; index: number; file: DiffFile }
+    > = [];
+    let cursor = 0;
+    for (const index of indices) {
+      if (index > cursor) {
+        const height = Math.round(tops[index] - tops[cursor]);
+        if (height > 0) {
+          segments.push({
+            kind: "spacer",
+            key: cursor === 0 ? "spacer-top" : `spacer-gap:${cursor}:${index}`,
+            height,
+          });
+        }
+      }
+      segments.push({ kind: "file", index, file: filteredFiles[index] });
+      cursor = index + 1;
+    }
+    if (cursor < count) {
+      const height = Math.round(totalHeight - tops[cursor]);
+      if (height > 0) {
+        segments.push({ kind: "spacer", key: "spacer-bottom", height });
+      }
+    }
+    return segments;
+  }, [
+    virtualizeContinuous,
+    continuousLayout,
+    filteredFiles,
+    continuousScroll,
+    openEditorFiles,
+    fileJump,
+    findOpen,
+    currentFindMatch,
+  ]);
+  useEffect(() => {
+    if (!virtualizeContinuous) return;
+    const root = continuousRoot.current;
+    if (!root) return;
+    const syncViewport = () => {
+      const nextHeight = root.clientHeight || 800;
+      const nextTop = root.scrollTop;
+      if (
+        Math.abs(nextHeight - continuousScrollRef.current.height) >= 1 ||
+        Math.abs(nextTop - continuousScrollRef.current.top) >= 1
+      ) {
+        const next = { top: nextTop, height: nextHeight };
+        continuousScrollRef.current = next;
+        setContinuousScroll(next);
+      }
+    };
+    syncViewport();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const currentRoot = continuousRoot.current;
+      if (!currentRoot || currentRoot.closest("[hidden]")) return;
+      const rootBounds = currentRoot.getBoundingClientRect();
+      if (rootBounds.height <= 0) return;
+      let rootResized = false;
+      const layout = continuousLayoutRef.current;
+      const resized: Array<{
+        index: number;
+        delta: number;
+        bottom: number;
+      }> = [];
+      for (const entry of entries) {
+        if (entry.target === currentRoot) {
+          rootResized = true;
+          continue;
+        }
+        if (!(entry.target instanceof HTMLElement)) continue;
+        const measureKey = entry.target.dataset.diffMeasureKey;
+        const indexText = entry.target.dataset.diffIndex;
+        if (!measureKey || indexText == null) continue;
+        const index = Number(indexText);
+        if (!Number.isInteger(index) || index < 0) continue;
+        const rect = entry.target.getBoundingClientRect();
+        const nextHeight = Math.round(rect.height);
+        if (nextHeight <= 0) continue;
+        const prevHeight =
+          measuredFileHeights.current.get(measureKey) ??
+          layout?.heights[index] ??
+          nextHeight;
+        const delta = nextHeight - prevHeight;
+        if (Math.abs(delta) > 1) {
+          measuredFileHeights.current.set(measureKey, nextHeight);
+          resized.push({ index, delta, bottom: rect.bottom });
+        }
+      }
+      if (resized.length > 0) {
+        resized.sort((left, right) => left.index - right.index);
+        let deltaAbove = 0;
+        for (const item of resized) {
+          const oldBottom = item.bottom - deltaAbove - item.delta;
+          if (oldBottom <= rootBounds.top + 4) {
+            deltaAbove += item.delta;
+          }
+        }
+        if (deltaAbove !== 0 && !fileJumpRef.current) {
+          currentRoot.scrollTop += deltaAbove;
+        }
+        if (heightBumpFrame.current == null) {
+          heightBumpFrame.current = window.requestAnimationFrame(() => {
+            heightBumpFrame.current = null;
+            const liveRoot = continuousRoot.current;
+            if (liveRoot) {
+              const next = {
+                top: liveRoot.scrollTop,
+                height: liveRoot.clientHeight || 800,
+              };
+              continuousScrollRef.current = next;
+              setContinuousScroll(next);
+            }
+            setHeightVersion((value) => value + 1);
+          });
+        }
+      } else if (rootResized) {
+        const nextHeight = currentRoot.clientHeight || 800;
+        if (Math.abs(nextHeight - continuousScrollRef.current.height) >= 1) {
+          const next = { top: currentRoot.scrollTop, height: nextHeight };
+          continuousScrollRef.current = next;
+          setContinuousScroll(next);
+        }
+      }
+    });
+    continuousSectionObserver.current = observer;
+    observer.observe(root);
+    for (const element of continuousFiles.current.values()) {
+      observer.observe(element);
+    }
+    return () => {
+      observer.disconnect();
+      if (continuousSectionObserver.current === observer) {
+        continuousSectionObserver.current = null;
+      }
+      if (heightBumpFrame.current != null) {
+        window.cancelAnimationFrame(heightBumpFrame.current);
+        heightBumpFrame.current = null;
+      }
+    };
+  }, [virtualizeContinuous, continuousSnapshotKey]);
   const trackActiveContinuousFile = useCallback(() => {
     if (continuousScrollFrame.current != null) return;
     continuousScrollFrame.current = window.requestAnimationFrame(() => {
       continuousScrollFrame.current = null;
       const root = continuousRoot.current;
       if (!root || !root.children.length) return;
+      const layout = continuousLayoutRef.current;
+      if (layout) {
+        const nextTop = root.scrollTop;
+        const nextHeight = root.clientHeight || 800;
+        const nextWindow = computeContinuousWindow(
+          layout.tops,
+          layout.heights,
+          nextTop,
+          nextHeight,
+        );
+        if (
+          nextWindow.start !== renderedWindowRef.current.start ||
+          nextWindow.end !== renderedWindowRef.current.end
+        ) {
+          const next = { top: nextTop, height: nextHeight };
+          continuousScrollRef.current = next;
+          setContinuousScroll(next);
+        }
+        const bounds = root.getBoundingClientRect();
+        const threshold = bounds.top + 48;
+        let path: string | undefined;
+        for (let i = 0; i < root.children.length; i += 1) {
+          const child = root.children.item(i);
+          if (!(child instanceof HTMLElement) || child.dataset.diffPath == null) {
+            continue;
+          }
+          const rect = child.getBoundingClientRect();
+          if (rect.bottom > threshold && rect.top < bounds.bottom) {
+            path = child.dataset.diffPath;
+            break;
+          }
+        }
+        if (!path) {
+          const files = filteredFilesRef.current;
+          if (files.length > 0) {
+            const idx = findContinuousIndexAtOffset(
+              layout.tops,
+              layout.heights,
+              nextTop + 48,
+            );
+            path = files[idx]?.newPath;
+          }
+        }
+        if (path) {
+          setActiveContinuousPath((current) =>
+            current === path ? current : path,
+          );
+        }
+        return;
+      }
       const threshold = root.getBoundingClientRect().top + 48;
       let low = 0;
       let high = root.children.length - 1;
@@ -7223,9 +7671,9 @@ export function Changes({
                   statsPending={preparation.statsPending}
                   selectedFile={
                     continuous
-                      ? (diff.files.find(
-                          (file) => file.newPath === activeContinuousPath,
-                        ) ?? selectedFile)
+                      ? ((activeContinuousPath != null
+                          ? filesByNewPath.get(activeContinuousPath)
+                          : undefined) ?? selectedFile)
                       : selectedFile
                   }
                   query={query}
@@ -7317,39 +7765,100 @@ export function Changes({
               }}
               onScroll={trackActiveContinuousFile}
             >
-              {filteredFiles.map((file, index) => (
-                <ContinuousDiffFile
-                  key={`${diffSnapshotKey(diff)}:${diffFileKey(file)}`}
-                  website={website}
-                  detail={detail}
-                  diff={diff}
-                  file={file}
-                  discussions={discussions}
-                  root={continuousRoot}
-                  initial={index === 0}
-                  register={registerContinuousFile}
-                  loadInitialPatch={website ? undefined : preparation.requestPatch}
-                  indexedPatch={findIndexKey === findDiffKey ? findPatches[diffFileKey(file)] : undefined}
-                  expand={expand}
-                  contextPages={opened[diffFileKey(file)]}
-                  findQuery={findOpen ? findQuery : ""}
-                  findMatch={
-                    findOpen &&
-                    currentFindMatch?.fileKey ===
-                      diffFindFileKey(file.oldPath, file.newPath)
-                      ? currentFindMatch
-                      : null
-                  }
-                  viewMode={viewMode}
-                  onPublished={onPublished}
-                  viewed={viewedPaths.has(file.newPath)}
-                  viewedReady={viewedReady}
-                  onViewed={setFileViewed}
-                  collapsed={collapsedPaths.has(file.newPath)}
-                  onCollapsed={setFileCollapsed}
-                  onOpenFile={openDiffFile}
-                />
-              ))}
+              {virtualContinuousSegments
+                ? virtualContinuousSegments.map((segment) => {
+                    if (segment.kind === "spacer") {
+                      return (
+                        <div
+                          key={segment.key}
+                          data-diff-spacer=""
+                          aria-hidden="true"
+                          style={{ height: segment.height }}
+                        />
+                      );
+                    }
+                    const { file, index } = segment;
+                    const fileKey = diffFileKey(file);
+                    const collapsed = collapsedPaths.has(file.newPath);
+                    return (
+                      <ContinuousDiffFile
+                        key={`${continuousSnapshotKey}:${fileKey}`}
+                        website={website}
+                        detail={detail}
+                        diff={diff}
+                        file={file}
+                        fileIndex={index}
+                        measureKey={continuousFileMeasureKey(file, collapsed, viewMode)}
+                        discussions={discussions}
+                        root={continuousRoot}
+                        initial={index === 0 || (fileJump != null && fileKey === fileJump.key)}
+                        register={registerContinuousFile}
+                        loadInitialPatch={website ? undefined : preparation.requestPatch}
+                        indexedPatch={findIndexKey === findDiffKey ? findPatches[fileKey] : undefined}
+                        expand={expand}
+                        contextPages={opened[fileKey]}
+                        findQuery={findOpen ? findQuery : ""}
+                        findMatch={
+                          findOpen &&
+                          currentFindMatch?.fileKey ===
+                            diffFindFileKey(file.oldPath, file.newPath)
+                            ? currentFindMatch
+                            : null
+                        }
+                        viewMode={viewMode}
+                        onPublished={onPublished}
+                        viewed={viewedPaths.has(file.newPath)}
+                        viewedReady={viewedReady}
+                        onViewed={setFileViewed}
+                        collapsed={collapsed}
+                        onCollapsed={setFileCollapsed}
+                        onOpenFile={openDiffFile}
+                        onDraftChange={handleFileDraftChange}
+                        onEditorOpenChange={handleFileEditorOpenChange}
+                      />
+                    );
+                  })
+                : filteredFiles.map((file, index) => {
+                    const fileKey = diffFileKey(file);
+                    const collapsed = collapsedPaths.has(file.newPath);
+                    return (
+                      <ContinuousDiffFile
+                        key={`${continuousSnapshotKey}:${fileKey}`}
+                        website={website}
+                        detail={detail}
+                        diff={diff}
+                        file={file}
+                        fileIndex={index}
+                        measureKey={continuousFileMeasureKey(file, collapsed, viewMode)}
+                        discussions={discussions}
+                        root={continuousRoot}
+                        initial={index === 0}
+                        register={registerContinuousFile}
+                        loadInitialPatch={website ? undefined : preparation.requestPatch}
+                        indexedPatch={findIndexKey === findDiffKey ? findPatches[fileKey] : undefined}
+                        expand={expand}
+                        contextPages={opened[fileKey]}
+                        findQuery={findOpen ? findQuery : ""}
+                        findMatch={
+                          findOpen &&
+                          currentFindMatch?.fileKey ===
+                            diffFindFileKey(file.oldPath, file.newPath)
+                            ? currentFindMatch
+                            : null
+                        }
+                        viewMode={viewMode}
+                        onPublished={onPublished}
+                        viewed={viewedPaths.has(file.newPath)}
+                        viewedReady={viewedReady}
+                        onViewed={setFileViewed}
+                        collapsed={collapsed}
+                        onCollapsed={setFileCollapsed}
+                        onOpenFile={openDiffFile}
+                        onDraftChange={handleFileDraftChange}
+                        onEditorOpenChange={handleFileEditorOpenChange}
+                      />
+                    );
+                  })}
               {!filteredFiles.length && (
                 <p className="p-6 text-sm">
                   No changed files match this filter.
@@ -7516,6 +8025,7 @@ export function Changes({
                               selection={commentPosition}
                               onPublished={onPublished}
                               onCancel={() => setCommentPosition(null)}
+                              onDraftChange={(dirty) => handleFileDraftChange(diffFileKey(selectedFile), dirty)}
                             />
                           ) : undefined
                         }
@@ -7558,6 +8068,7 @@ export function Changes({
                             selection={commentPosition}
                             onPublished={onPublished}
                             onCancel={() => setCommentPosition(null)}
+                            onDraftChange={(dirty) => handleFileDraftChange(diffFileKey(selectedFile), dirty)}
                           />
                         ) : undefined
                       }
@@ -7601,11 +8112,152 @@ export function Changes({
   );
 }
 
+interface SharedFileObserver {
+  observer: IntersectionObserver;
+  callbacks: Map<Element, (intersecting: boolean) => void>;
+}
+const VIRTUALIZE_CONTINUOUS_FILES_THRESHOLD = 24;
+const CONTINUOUS_FILE_GAP = 16;
+const CONTINUOUS_OVERSCAN_PX = 900;
+const CONTINUOUS_OVERSCAN_BEFORE = 4;
+const CONTINUOUS_OVERSCAN_AFTER = 5;
+
+function continuousFileMeasureKey(
+  file: DiffFile,
+  collapsed: boolean,
+  viewMode: "side-by-side" | "unified",
+): string {
+  return `${diffFileKey(file)}:${collapsed ? "c" : viewMode}`;
+}
+
+function estimateContinuousFileHeight(file: DiffFile, collapsed: boolean): number {
+  if (collapsed) return 44;
+  if (isUnchangedRename(file)) return 84;
+  if (file.binary || file.tooLarge) return 160;
+  if (file.additions == null && file.deletions == null) return 240;
+  return Math.min(
+    960,
+    Math.max(120, Math.round(44 + ((file.additions ?? 0) + (file.deletions ?? 0)) * 20.16)),
+  );
+}
+
+function findContinuousIndexAtOffset(
+  tops: Float64Array,
+  heights: Float64Array,
+  offset: number,
+): number {
+  const count = tops.length;
+  if (count === 0) return 0;
+  let low = 0;
+  let high = count - 1;
+  let found = count - 1;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (tops[mid] + CONTINUOUS_FILE_GAP + heights[mid] > offset) {
+      found = mid;
+      high = mid - 1;
+    } else {
+      low = mid + 1;
+    }
+  }
+  return found;
+}
+
+function computeContinuousWindow(
+  tops: Float64Array,
+  heights: Float64Array,
+  scrollTop: number,
+  viewportHeight: number,
+): { start: number; end: number } {
+  const count = tops.length;
+  if (count === 0) return { start: 0, end: -1 };
+  const firstVisible = findContinuousIndexAtOffset(tops, heights, scrollTop);
+  const bottom = scrollTop + Math.max(viewportHeight, 1);
+  let low = firstVisible;
+  let high = count - 1;
+  let lastVisible = firstVisible;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (tops[mid] < bottom) {
+      lastVisible = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  let start = firstVisible;
+  while (
+    start > 0 &&
+    firstVisible - start < CONTINUOUS_OVERSCAN_BEFORE &&
+    scrollTop - (tops[start - 1] + CONTINUOUS_FILE_GAP + heights[start - 1]) <
+      CONTINUOUS_OVERSCAN_PX
+  ) {
+    start -= 1;
+  }
+  let end = lastVisible;
+  while (
+    end + 1 < count &&
+    end - lastVisible < CONTINUOUS_OVERSCAN_AFTER &&
+    tops[end + 1] - bottom < CONTINUOUS_OVERSCAN_PX
+  ) {
+    end += 1;
+  }
+  return { start, end };
+}
+
+const continuousFileObservers = new WeakMap<Element, SharedFileObserver>();
+function observeContinuousFile(
+  root: Element | null,
+  element: Element,
+  onChange: (intersecting: boolean) => void,
+): () => void {
+  if (typeof IntersectionObserver === "undefined") {
+    onChange(true);
+    return () => {};
+  }
+  if (!root) {
+    const observer = new IntersectionObserver(
+      (entries) => onChange(entries.some((entry) => entry.isIntersecting)),
+      { root: null, rootMargin: "1200px 0px" },
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }
+  let entry = continuousFileObservers.get(root);
+  if (!entry) {
+    const callbacks = new Map<Element, (intersecting: boolean) => void>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const item of entries) {
+          callbacks.get(item.target)?.(item.isIntersecting);
+        }
+      },
+      { root, rootMargin: "1200px 0px" },
+    );
+    entry = { observer, callbacks };
+    continuousFileObservers.set(root, entry);
+  }
+  entry.callbacks.set(element, onChange);
+  entry.observer.observe(element);
+  return () => {
+    const current = continuousFileObservers.get(root);
+    if (!current) return;
+    current.callbacks.delete(element);
+    current.observer.unobserve(element);
+    if (!current.callbacks.size) {
+      current.observer.disconnect();
+      continuousFileObservers.delete(root);
+    }
+  };
+}
+
 const ContinuousDiffFile = memo(function ContinuousDiffFile({
   website,
   detail,
   diff,
   file,
+  fileIndex,
+  measureKey,
   discussions,
   root,
   initial,
@@ -7624,11 +8276,15 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   collapsed,
   onCollapsed,
   onOpenFile,
+  onDraftChange,
+  onEditorOpenChange,
 }: {
   website?: WebsiteDiffSession;
   detail: ReviewRequest;
   diff: DiffSnapshot;
   file: DiffFile;
+  fileIndex: number;
+  measureKey: string;
   discussions: ReviewThread[];
   root: React.RefObject<HTMLDivElement>;
   initial: boolean;
@@ -7647,9 +8303,16 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   collapsed: boolean;
   onCollapsed: (path: string, collapsed: boolean) => void;
   onOpenFile?: (url: string) => Promise<void> | void;
+  onDraftChange?: (fileKey: string, dirty: boolean) => void;
+  onEditorOpenChange?: (fileKey: string, open: boolean) => void;
 }) {
   const host = useRef<HTMLElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const savedHeight = useRef(0);
   const [visible, setVisible] = useState(initial);
+  useEffect(() => {
+    if (initial) setVisible(true);
+  }, [initial]);
   const [patch, setPatch] = useState<string | null>(
     file.patch ?? indexedPatch ?? null,
   );
@@ -7667,6 +8330,24 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
     new?: ReviewDiffBlob;
   }>({});
   const [position, setPosition] = useState<SplitDiffLineSelection | null>(null);
+  const keepMounted = visible || position != null || findMatch != null;
+  const draftFileKey = diffFileKey(file);
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
+  const reportDraft = useCallback(
+    (dirty: boolean) => onDraftChangeRef.current?.(draftFileKey, dirty),
+    [draftFileKey],
+  );
+  const onEditorOpenChangeRef = useRef(onEditorOpenChange);
+  onEditorOpenChangeRef.current = onEditorOpenChange;
+  const editorOpen = position != null;
+  useEffect(() => {
+    onEditorOpenChangeRef.current?.(draftFileKey, editorOpen);
+  }, [draftFileKey, editorOpen]);
+  useEffect(() => () => {
+    onDraftChangeRef.current?.(draftFileKey, false);
+    onEditorOpenChangeRef.current?.(draftFileKey, false);
+  }, [draftFileKey]);
   useEffect(() => {
     if (!findMatch) return;
     setVisible(true);
@@ -7684,24 +8365,21 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   useEffect(() => {
     const element = host.current;
     if (!element) return;
-    if (typeof IntersectionObserver === "undefined") {
-      setVisible(true);
-      return;
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setVisible(true);
-          observer.disconnect();
-        }
-      },
-      { root: root.current, rootMargin: "600px" },
-    );
-    observer.observe(element);
-    return () => observer.disconnect();
+    return observeContinuousFile(root.current, element, (intersecting) => {
+      if (!intersecting && bodyRef.current) {
+        const height = bodyRef.current.getBoundingClientRect().height;
+        if (height > 0) savedHeight.current = height;
+      }
+      setVisible(intersecting);
+    });
   }, [root]);
   useEffect(() => {
-    if (!visible || collapsed || file.tooLarge) return;
+    if (keepMounted || busy || collapsed || indexedPatch != null) return;
+    if (file.patch == null && patch != null) setPatch(null);
+    if (blobs.old || blobs.new) setBlobs({});
+  }, [keepMounted, busy, collapsed, indexedPatch, file.patch, patch, blobs.old, blobs.new]);
+  useEffect(() => {
+    if (!keepMounted || collapsed || file.tooLarge) return;
     if (
       !file.binary && !(renderedImage && isImageDiffFile(file)) &&
       (file.patch != null || indexedPatch != null) &&
@@ -7765,7 +8443,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
       stopped = true;
     };
   }, [
-    visible,
+    keepMounted,
     renderedImage,
     collapsed,
     revision,
@@ -7799,7 +8477,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
   );
   const selectLine = useCallback((point: SplitDiffLinePoint, extend: boolean) => setPosition(current =>
     extend && current?.start.side === point.side ? {start: current.start, end: point} : {start:point,end:point}), []);
-  const webEditor = website && position && !website.historical && (diff.commentable ? <InlineCommentComposer website={website} detail={detail} diff={diff} file={file} selection={position} onPublished={onPublished} onCancel={() => setPosition(null)} /> : <button className="secondary-button m-2 text-xs" onClick={async () => {
+  const webEditor = website && position && !website.historical && (diff.commentable ? <InlineCommentComposer website={website} detail={detail} diff={diff} file={file} selection={position} onPublished={onPublished} onCancel={() => setPosition(null)} onDraftChange={reportDraft} /> : <button className="secondary-button m-2 text-xs" onClick={async () => {
     const [start,end] = orderedDiffSelection(position);
     try { website.open(await reviewClient.websiteResource(website.snapshot, "location", {path:file.newPath, side:start.side, start:diffPointCoordinate(start), end:diffPointCoordinate(end)})); }
     catch (reason) { setError(formatError(reason)); }
@@ -7813,11 +8491,16 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
       data-diff-path={file.newPath}
       data-diff-old-path={file.oldPath}
       data-diff-new-path={file.newPath}
+      data-diff-index={fileIndex}
+      data-diff-measure-key={measureKey}
       data-collapsed={collapsed}
+      data-mounted={keepMounted ? "true" : "false"}
       className="gitlab-diff-file"
       aria-label={`Diff for ${file.newPath}`}
     >
-      <header className="gitlab-diff-file-header sticky top-0 z-20 flex items-center gap-2 px-3 py-1.5">
+      <header
+        className={`gitlab-diff-file-header flex items-center gap-2 px-3 py-1.5 ${keepMounted && !collapsed ? "sticky top-0 z-20" : ""}`}
+      >
         <button
           className="flex h-7 w-7 shrink-0 select-none items-center justify-center rounded text-[color:var(--diff-strong)] hover:bg-[color:var(--diff-hover)]"
           aria-label={`${collapsed ? "Expand" : "Collapse"} diff for ${file.newPath}`}
@@ -7873,7 +8556,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
         )}
       </header>
       {viewedError && <div role="alert" className="p-3 text-sm text-[color:var(--diff-removed)]">{viewedError}</div>}
-      <div hidden={collapsed}>
+      <div ref={bodyRef} hidden={collapsed}>
         {error && (
           <div
             role="alert"
@@ -7890,8 +8573,11 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
         )}
         {isUnchangedRename(file) && !(renderedImage && isImageDiffFile(file)) ? (
           <RenameNotice file={file} />
-        ) : !visible ? (
-          <div className="h-48 p-4 text-xs text-[color:var(--diff-muted)]">
+        ) : !keepMounted ? (
+          <div
+            className="min-h-48 p-4 text-xs text-[color:var(--diff-muted)]"
+            style={savedHeight.current ? { minHeight: savedHeight.current } : undefined}
+          >
             Scroll to load this file…
           </div>
         ) : file.tooLarge ? (
@@ -7923,6 +8609,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
                   selection={position}
                   onPublished={onPublished}
                   onCancel={() => setPosition(null)}
+                  onDraftChange={reportDraft}
                 />
               ) : undefined
             }
@@ -7962,6 +8649,7 @@ const ContinuousDiffFile = memo(function ContinuousDiffFile({
                   selection={position}
                   onPublished={onPublished}
                   onCancel={() => setPosition(null)}
+                  onDraftChange={reportDraft}
                 />
               ) : webEditor
             }
@@ -8875,6 +9563,7 @@ function InlineCommentComposer({
   onPublished,
   onCancel,
   website,
+  onDraftChange,
 }: {
   detail: ReviewRequest;
   diff: DiffSnapshot;
@@ -8883,10 +9572,20 @@ function InlineCommentComposer({
   onPublished: (discussion: ReviewThread) => void;
   onCancel?: () => void;
   website?: WebsiteDiffSession;
+  onDraftChange?: (dirty: boolean) => void;
 }) {
   const draftKey = JSON.stringify([detail.connectionId, detail.projectId, detail.iid, file.newPath]);
   const [body, setBody] = useState(() => website?.drafts.get(draftKey) ?? "");
   const request = useRef({ key:"", id:"" });
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
+  const dirty = body.length > 0;
+  useEffect(() => {
+    onDraftChangeRef.current?.(dirty);
+  }, [dirty]);
+  useEffect(() => () => {
+    onDraftChangeRef.current?.(false);
+  }, []);
   useEffect(() => {
     if (website) {
       if (body) website.drafts.set(draftKey, body);

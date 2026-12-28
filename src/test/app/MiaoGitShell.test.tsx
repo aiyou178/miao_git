@@ -1,6 +1,6 @@
 import { githubRequest } from "../fixtures/github";
 import type { WebsiteReview } from "../../features/review/types";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -25,7 +25,7 @@ const connection: Connection = {
 vi.mock("../../features/review/ReviewPanel", async importOriginal => ({
   ...await importOriginal<typeof import("../../features/review/ReviewPanel")>(),
   ReviewPanel: ({
-    active = true, onConnectionChange, routeRequest, onOpenWebUrl,
+    active = true, onConnectionChange, routeRequest, onOpenWebUrl, onDraftChange,
   }: {
     active?: boolean;
     onConnectionChange?: (
@@ -34,12 +34,19 @@ vi.mock("../../features/review/ReviewPanel", async importOriginal => ({
     ) => void;
     routeRequest?: { pageId: string };
     onOpenWebUrl?: (connectionId: string, url: string, newTab?: boolean) => void;
+    onDraftChange?: (dirty: boolean) => void;
   }) => {
     const [draft, setDraft] = useState("");
+    const onDraftChangeRef = useRef(onDraftChange);
+    onDraftChangeRef.current = onDraftChange;
     useEffect(
       () => onConnectionChange?.(connection, [connection]),
       [onConnectionChange],
     );
+    useEffect(() => {
+      onDraftChangeRef.current?.(draft.length > 0);
+    }, [draft]);
+    useEffect(() => () => { onDraftChangeRef.current?.(false); }, []);
     const viewFile = <button onClick={() => onOpenWebUrl?.("site", `https://gitlab.example.test/team/repo/-/blob/${"b".repeat(40)}/src/main.ts`, true)}>View native file</button>;
     if (routeRequest) return <section aria-label={`Native diff for ${routeRequest.pageId}`}><input aria-label="Native draft" value={draft} onChange={event => setDraft(event.target.value)} />{viewFile}</section>;
     return <div data-active={active}>Native reviews{viewFile}</div>;
@@ -662,5 +669,54 @@ describe("MiaoGit shell", () => {
       "https://unknown.example.test/a/b/pull/1",
       "site",
     );
+  });
+
+  it("evicts clean inactive diff tabs beyond the warm limit while preserving dirty drafts and remounting on return", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const show = vi.spyOn(client, "showReviewWebPanel");
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    localStorage.setItem("miaogit.web-pages", JSON.stringify({
+      site: {
+        pages: [
+          { id: "p1", title: "Tab 1" },
+          { id: "p2", title: "Tab 2" },
+          { id: "p3", title: "Tab 3" },
+          { id: "p4", title: "Tab 4" },
+          { id: "p5", title: "Tab 5" },
+        ],
+        activePageId: "p1",
+      },
+    }));
+    const openDiff = async (tabNumber: number, pageId: string) => {
+      act(() => client.webTabShortcutListeners.forEach(report => report(tabNumber)));
+      await waitFor(() => expect(restoreTabs("site").activePageId).toBe(pageId));
+      act(() => client.gitlabLocalDiffListeners.forEach(report => report({
+        requestId: `req-${pageId}`,
+        connectionId: "site",
+        pageId,
+        url: `${connection.baseUrl}/team/repo/-/merge_requests/${tabNumber}/diffs`,
+      })));
+      return screen.findByRole("region", { name: `Native diff for ${pageId}` });
+    };
+    try {
+      render(<MiaoGitShell />);
+      await waitFor(() => expect(show).toHaveBeenCalled());
+      await openDiff(1, "p1");
+      const p2 = await openDiff(2, "p2");
+      await userEvent.type(within(p2).getByRole("textbox", { name: "Native draft" }), "Keep unsaved draft");
+      await openDiff(3, "p3");
+      await openDiff(4, "p4");
+      await openDiff(5, "p5");
+      await waitFor(() => expect(screen.queryByRole("region", { name: "Native diff for p1" })).not.toBeInTheDocument());
+      expect(within(screen.getByRole("region", { name: "Native diff for p2", hidden: true })).getByRole("textbox", { name: "Native draft", hidden: true })).toHaveValue("Keep unsaved draft");
+      act(() => client.webTabShortcutListeners.forEach(report => report(1)));
+      expect(await screen.findByRole("region", { name: "Native diff for p1" })).toBeVisible();
+      act(() => client.webTabShortcutListeners.forEach(report => report(2)));
+      expect(within(await screen.findByRole("region", { name: "Native diff for p2" })).getByRole("textbox", { name: "Native draft" })).toHaveValue("Keep unsaved draft");
+    } finally {
+      rect.mockRestore();
+      localStorage.clear();
+    }
   });
 });

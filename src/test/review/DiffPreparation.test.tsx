@@ -130,4 +130,57 @@ describe("progressive native diff preparation", () => {
     await act(async () => { await result.current.requestPatch(diff.files[2]); });
     expect(load).toHaveBeenCalledTimes(4);
   });
+
+  it("batches background prefetch patches after the first file becomes ready", async () => {
+    const { client, diff, props } = await fixture(20);
+    diff.statsPending = false;
+    const single = vi.spyOn(client, "getReviewDiffFilePatch").mockResolvedValue("first patch");
+    const batch = vi.spyOn(client, "getReviewDiffFilePatches").mockImplementation(
+      async (_site, _repo, _iid, files) =>
+        files.map(file => ({
+          oldPath: file.oldPath,
+          newPath: file.newPath,
+          patch: `batched:${file.newPath}`,
+        })),
+    );
+    const { result } = renderHook(() => useDiffPreparation(props));
+    await waitFor(() => expect(Object.keys(result.current.patches)).toHaveLength(20));
+    expect(single).toHaveBeenCalledTimes(1);
+    expect(single.mock.calls[0][3]).toBe("file-0.ts");
+    expect(batch).toHaveBeenCalledTimes(2);
+    expect(batch.mock.calls[0][3]).toHaveLength(16);
+    expect(batch.mock.calls[1][3]).toHaveLength(3);
+    expect(result.current.patches[diffPreparationFileKey(diff.files[0])]).toBe("first patch");
+    expect(result.current.patches[diffPreparationFileKey(diff.files[19])]).toBe("batched:file-19.ts");
+    await act(async () => {
+      expect(await result.current.requestPatch(diff.files[19])).toBe("batched:file-19.ts");
+    });
+    expect(single).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops background prefetch batches once the 8 MiB frontend budget is reached while still loading visible files on demand", async () => {
+    const { client, diff, props } = await fixture(40);
+    diff.statsPending = false;
+    const large = "x".repeat(1_100_000);
+    const single = vi.spyOn(client, "getReviewDiffFilePatch").mockResolvedValue(large);
+    const batch = vi.spyOn(client, "getReviewDiffFilePatches").mockImplementation(
+      async (_site, _repo, _iid, files) =>
+        files.map(file => ({
+          oldPath: file.oldPath,
+          newPath: file.newPath,
+          patch: large,
+        })),
+    );
+    const { result } = renderHook(() => useDiffPreparation(props));
+    await waitFor(() => expect(batch).toHaveBeenCalledTimes(1));
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(single).toHaveBeenCalledTimes(1);
+    expect(batch).toHaveBeenCalledTimes(1);
+    expect(Object.keys(result.current.patches).length).toBeLessThanOrEqual(4);
+    await act(async () => {
+      expect(await result.current.requestPatch(diff.files[39])).toBe(large);
+    });
+    expect(single).toHaveBeenCalledTimes(2);
+    expect(single.mock.calls[1][3]).toBe("file-39.ts");
+  });
 });

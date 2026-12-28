@@ -14,10 +14,16 @@ use diff_cache::DiffCache;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
 use url::Url;
+
+pub(crate) const MAX_PATCH_BATCH_REQUEST: usize = 128;
+pub(crate) const MAX_PATCH_BATCH_FILES: usize = 32;
+pub(crate) const MAX_BATCH_DIFF_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_SINGLE_PATCH_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct GitEngine {
@@ -66,6 +72,8 @@ impl GitEngine {
             ));
         }
         let path = self.root.join(connection.forge.as_str()).join(id);
+        process::invalidate_known_commits(&path);
+        self.cache.invalidate_prefix(&path);
         if path.exists() {
             std::fs::remove_dir_all(path)?;
         }
@@ -89,20 +97,7 @@ impl GitEngine {
         Ok((catalog::files(&self.cache, path, refs, ignore).await?, true))
     }
     pub async fn contains(&self, path: &Path, refs: &DiffRefs) -> bool {
-        for sha in [&refs.base_sha, &refs.head_sha] {
-            if self
-                .output(
-                    path,
-                    &["cat-file", "-e", &format!("{sha}^{{commit}}")],
-                    None,
-                )
-                .await
-                .is_err()
-            {
-                return false;
-            }
-        }
-        true
+        process::contains_commits(path, &[refs.base_sha.as_str(), refs.head_sha.as_str()]).await
     }
     pub async fn ensure(
         &self,
@@ -304,7 +299,7 @@ impl GitEngine {
                         &new,
                     ]);
                     let bytes = self.output(path, &args, None).await?;
-                    if bytes.len() > 2 * 1024 * 1024 {
+                    if bytes.len() > MAX_SINGLE_PATCH_BYTES {
                         return Err(AppError::InvalidInput(
                             "Patch exceeds the 2 MiB preview limit".into(),
                         ));
@@ -314,6 +309,140 @@ impl GitEngine {
                 },
             )
             .await
+    }
+    pub async fn patches(
+        &self,
+        path: &Path,
+        refs: &DiffRefs,
+        files: &[DiffFilePatchRequest],
+        context: Option<u32>,
+        ignore: bool,
+    ) -> AppResult<Vec<ReviewFilePatchResult>> {
+        if files.len() > MAX_PATCH_BATCH_REQUEST {
+            return Err(AppError::InvalidInput(
+                "Too many diff files requested".into(),
+            ));
+        }
+        validate_sha(&refs.base_sha)?;
+        validate_sha(&refs.head_sha)?;
+        let context = context.unwrap_or(3);
+        if context > 10000 {
+            return Err(AppError::InvalidInput(
+                "Context cannot exceed 10000 lines".into(),
+            ));
+        }
+        for file in files {
+            validate_path(&file.old_path)?;
+            validate_path(&file.new_path)?;
+        }
+        let mut results: Vec<Option<ReviewFilePatchResult>> = vec![None; files.len()];
+        let mut batch_positions: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut batch_order: Vec<String> = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            let key = json!([
+                "patch",
+                refs.base_sha,
+                refs.head_sha,
+                file.old_path,
+                file.new_path,
+                context,
+                ignore
+            ]);
+            if let Some(cached) = self.cache.get::<String>(path, key) {
+                results[index] = Some(ReviewFilePatchResult {
+                    old_path: file.old_path.clone(),
+                    new_path: file.new_path.clone(),
+                    patch: Some(cached),
+                    error: None,
+                });
+            } else if file.old_path == file.new_path {
+                let entry = batch_positions
+                    .entry(file.new_path.clone())
+                    .or_insert_with(|| {
+                        batch_order.push(file.new_path.clone());
+                        Vec::new()
+                    });
+                entry.push(index);
+            }
+        }
+        let unified = format!("--unified={context}");
+        for chunk in batch_order.chunks(MAX_PATCH_BATCH_FILES) {
+            let literals: Vec<String> = chunk
+                .iter()
+                .map(|file_path| format!(":(literal){file_path}"))
+                .collect();
+            let mut args = vec![
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                unified.as_str(),
+            ];
+            if ignore {
+                args.push("--ignore-all-space");
+            }
+            args.extend([refs.base_sha.as_str(), refs.head_sha.as_str(), "--"]);
+            args.extend(literals.iter().map(String::as_str));
+            if let Ok(bytes) =
+                process::output_with_limit(path, &args, None, MAX_BATCH_DIFF_BYTES).await
+            {
+                let sections = split_multi_file_patch(&bytes, MAX_SINGLE_PATCH_BYTES);
+                for (file_path, section) in sections {
+                    let key = json!([
+                        "patch",
+                        refs.base_sha,
+                        refs.head_sha,
+                        file_path,
+                        file_path,
+                        context,
+                        ignore
+                    ]);
+                    self.cache.put(path, key, &section);
+                    if let Some(indices) = batch_positions.get(&file_path) {
+                        for &index in indices {
+                            results[index] = Some(ReviewFilePatchResult {
+                                old_path: file_path.clone(),
+                                new_path: file_path.clone(),
+                                patch: Some(section.clone()),
+                                error: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut output = Vec::with_capacity(files.len());
+        for (index, file) in files.iter().enumerate() {
+            if let Some(result) = results[index].take() {
+                output.push(result);
+                continue;
+            }
+            match self
+                .patch(
+                    path,
+                    refs,
+                    &file.old_path,
+                    &file.new_path,
+                    Some(context),
+                    ignore,
+                )
+                .await
+            {
+                Ok(patch) => output.push(ReviewFilePatchResult {
+                    old_path: file.old_path.clone(),
+                    new_path: file.new_path.clone(),
+                    patch: Some(patch),
+                    error: None,
+                }),
+                Err(error) => output.push(ReviewFilePatchResult {
+                    old_path: file.old_path.clone(),
+                    new_path: file.new_path.clone(),
+                    patch: None,
+                    error: Some(error.to_string()),
+                }),
+            }
+        }
+        Ok(output)
     }
     pub(crate) async fn context(
         &self,
@@ -535,12 +664,201 @@ impl GitEngine {
             if total <= 5 * 1024 * 1024 * 1024 {
                 break;
             }
-            if path != keep && !self.cache.busy(&path) && std::fs::remove_dir_all(path).is_ok() {
+            if path != keep && !self.cache.busy(&path) && std::fs::remove_dir_all(&path).is_ok() {
+                process::invalidate_known_commits(&path);
+                self.cache.invalidate_prefix(&path);
                 total = total.saturating_sub(bytes);
             }
         }
         Ok(())
     }
+}
+
+pub(crate) fn split_multi_file_patch(
+    bytes: &[u8],
+    max_section_bytes: usize,
+) -> HashMap<String, String> {
+    const PREFIX: &[u8] = b"diff --git ";
+    let mut starts = Vec::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let line_end = bytes[pos..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(bytes.len(), |offset| pos + offset + 1);
+        if bytes[pos..].starts_with(PREFIX) {
+            starts.push(pos);
+        }
+        pos = line_end;
+    }
+    let mut sections = HashMap::with_capacity(starts.len());
+    for (index, &start) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(bytes.len());
+        let slice = &bytes[start..end];
+        if slice.len() > max_section_bytes {
+            continue;
+        }
+        let header_end = slice
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .unwrap_or(slice.len());
+        let mut header = &slice[..header_end];
+        if header.ends_with(b"\r") {
+            header = &header[..header.len() - 1];
+        }
+        let Some(rest) = header.strip_prefix(PREFIX) else {
+            continue;
+        };
+        let Some((old_raw, new_raw)) = parse_diff_git_paths(rest) else {
+            continue;
+        };
+        let Some(old_path) = old_raw.strip_prefix(b"a/") else {
+            continue;
+        };
+        let Some(new_path) = new_raw.strip_prefix(b"b/") else {
+            continue;
+        };
+        if old_path != new_path {
+            continue;
+        }
+        let Ok(path) = std::str::from_utf8(new_path) else {
+            continue;
+        };
+        if section_has_rename_or_copy_header(&slice[header_end..]) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(slice) else {
+            continue;
+        };
+        sections.insert(path.to_owned(), text.to_owned());
+    }
+    sections
+}
+
+fn parse_diff_git_paths(rest: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if rest.starts_with(b"\"") {
+        let (first, tail) = parse_git_c_quoted(rest)?;
+        let tail = tail.strip_prefix(b" ")?;
+        let second = if tail.starts_with(b"\"") {
+            let (parsed, remaining) = parse_git_c_quoted(tail)?;
+            if !remaining.is_empty() {
+                return None;
+            }
+            parsed
+        } else {
+            tail.to_vec()
+        };
+        return Some((first, second));
+    }
+    if rest.len() < 5 || rest.len() % 2 == 0 {
+        return None;
+    }
+    let mid = rest.len() / 2;
+    if rest[mid] != b' ' {
+        return None;
+    }
+    Some((rest[..mid].to_vec(), rest[mid + 1..].to_vec()))
+}
+
+fn parse_git_c_quoted(bytes: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => return Some((out, &bytes[index + 1..])),
+            b'\\' => {
+                let next = *bytes.get(index + 1)?;
+                match next {
+                    b'\\' => {
+                        out.push(b'\\');
+                        index += 2;
+                    }
+                    b'"' => {
+                        out.push(b'"');
+                        index += 2;
+                    }
+                    b'a' => {
+                        out.push(0x07);
+                        index += 2;
+                    }
+                    b'b' => {
+                        out.push(0x08);
+                        index += 2;
+                    }
+                    b't' => {
+                        out.push(b'\t');
+                        index += 2;
+                    }
+                    b'n' => {
+                        out.push(b'\n');
+                        index += 2;
+                    }
+                    b'v' => {
+                        out.push(0x0b);
+                        index += 2;
+                    }
+                    b'f' => {
+                        out.push(0x0c);
+                        index += 2;
+                    }
+                    b'r' => {
+                        out.push(b'\r');
+                        index += 2;
+                    }
+                    b'0'..=b'3' => {
+                        let d1 = *bytes.get(index + 2)?;
+                        let d2 = *bytes.get(index + 3)?;
+                        if !(b'0'..=b'7').contains(&d1) || !(b'0'..=b'7').contains(&d2) {
+                            return None;
+                        }
+                        let value = ((next - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                        out.push(value);
+                        index += 4;
+                    }
+                    _ => return None,
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    None
+}
+
+fn section_has_rename_or_copy_header(tail: &[u8]) -> bool {
+    let mut pos = 0;
+    while pos < tail.len() {
+        if tail[pos] == b'\n' {
+            pos += 1;
+            continue;
+        }
+        let line_end = tail[pos..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(tail.len(), |offset| pos + offset);
+        let line = &tail[pos..line_end];
+        if line.starts_with(b"@@ ")
+            || line.starts_with(b"--- ")
+            || line.starts_with(b"+++ ")
+            || line.starts_with(b"Binary files ")
+        {
+            return false;
+        }
+        if line.starts_with(b"rename from ")
+            || line.starts_with(b"rename to ")
+            || line.starts_with(b"copy from ")
+            || line.starts_with(b"copy to ")
+        {
+            return true;
+        }
+        pos = line_end;
+    }
+    false
 }
 pub fn validate_sha(sha: &str) -> AppResult<()> {
     if !(40..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {

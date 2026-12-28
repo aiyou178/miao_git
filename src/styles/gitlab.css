@@ -86,10 +86,6 @@
   padding: 0 16px 16px;
 }
 
-.gitlab-diff-files > .gitlab-diff-file:first-child {
-  margin-top: 16px;
-}
-
 .gitlab-diff-file {
   overflow: clip;
   border: 1px solid var(--diff-border);
@@ -97,7 +93,11 @@
   background: var(--diff-background);
 }
 
-.gitlab-diff-files > .gitlab-diff-file + .gitlab-diff-file {
+.gitlab-diff-file[data-mounted="false"] {
+  contain: layout style;
+}
+
+.gitlab-diff-files > .gitlab-diff-file {
   margin-top: 16px;
 }
 
