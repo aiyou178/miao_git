@@ -30,6 +30,7 @@ cookie = "0.18.2"
 futures-util = "0.3.31"
 keyring = { version = "4.1.5", features = ["apple-native-keyring-store", "windows-native-keyring-store", "linux-keyutils-keyring-store"] }
 parking_lot = "0.12.3"
+percent-encoding = "2.3.2"
 pulldown-cmark = { version = "0.13.4", default-features = false }
 reqwest = { version = "0.12.12", default-features = false, features = ["json", "multipart", "rustls-tls-native-roots", "stream"] }
 quick-xml = "0.42.0"
@@ -52,6 +53,9 @@ tokio-util = { version = "0.7.13", features = ["io"] }
 url = "2.5.4"
 uuid = { version = "1.11.0", features = ["serde", "v4", "v5", "v7"] }
 zeroize = "1.8.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"

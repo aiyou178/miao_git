@@ -22,6 +22,11 @@ MiaoGit keeps two workspaces: Web tabs for the real GitLab/GitHub websites and A
 
 On macOS, signing in to the GitHub tab is enough to use the same local diff workspace as GitLab: browse the file tree, search, expand context, compare rendered Markdown and mark files viewed. Select lines to write inline comments or add them to a review using the website login. If GitHub cannot provide the full comparison, the tab stays on Files changed. Full native review management still uses OAuth.
 
+## DSH desktop plugin
+
+`npm run pack:dsh` builds the publishable `@aiyou178/dsh-miaogit` Host bundle. For the native companion, first build the production desktop binary, then run
+`npm run pack:dsh -- --target macos-arm64 --native /path/to/release/miaogit` (or the matching macOS/Linux x64 or arm64 target). Both artifacts are written under `artifacts/dsh/`. Packaging does not upload them. See the [integration contract](dsh-plugin/README.md) and [website handoff](docs/website-review.md#dsh-handoff).
+
 ## Contributing
 
 Install Node.js and Rust, then run:

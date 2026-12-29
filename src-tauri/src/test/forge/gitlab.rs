@@ -778,6 +778,40 @@ fn web_panel_accepts_saved_connections_without_exporting_api_tokens() {
     );
 }
 
+#[tokio::test]
+async fn browser_navigation_does_not_require_the_api_keychain() {
+    struct NoKeychain;
+    impl SecretStore for NoKeychain {
+        fn get(&self, _: &str) -> AppResult<Option<zeroize::Zeroizing<String>>> {
+            Err(AppError::Keyring(keyring::Error::NoStorageAccess(
+                Box::new(std::io::Error::other("no keychain")),
+            )))
+        }
+        fn set(&self, _: &str, _: &str) -> AppResult<()> {
+            panic!("website navigation must not write credentials")
+        }
+        fn delete(&self, _: &str) -> AppResult<()> {
+            panic!("website navigation must not delete credentials")
+        }
+    }
+    let (mut service, _directory, saved) = repository_commit_fixture();
+    service.secrets = Arc::new(NoKeychain);
+    let browser = service.web_panel_connection(&saved.id).unwrap();
+    assert_eq!(browser.base_url, saved.base_url);
+    assert!(matches!(
+        service.web_panel_connection("missing"),
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        service.get_connection(&saved.id),
+        Err(AppError::Keyring(_))
+    ));
+    assert!(matches!(
+        service.start_web_login(&saved.id).await,
+        Err(AppError::Keyring(_))
+    ));
+}
+
 #[test]
 fn switching_to_web_login_removes_the_access_token() {
     let db = Database::in_memory().unwrap();

@@ -3,6 +3,7 @@ name: Check
 on:
   pull_request:
   workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -27,6 +28,7 @@ jobs:
       - run: npm ci
       - run: npm run check:layout
       - run: npm run check:storage
+      - run: npm run check:dsh
       - run: npm run typecheck:test
       - run: npm run build
       - run: npm run check:package
@@ -43,9 +45,19 @@ jobs:
           - arch: intel
             runner: macos-15-intel
             target: x86_64-apple-darwin
+            plugin: macos-x64
           - arch: apple-silicon
             runner: macos-15
             target: aarch64-apple-darwin
+            plugin: macos-arm64
+          - arch: linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            plugin: linux-x64
+          - arch: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            plugin: linux-arm64
     steps:
       - uses: actions/checkout@v7
         with:
@@ -54,16 +66,36 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Linux webview and isolated display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libkeyutils-dev libssl-dev dbus-x11 xvfb xauth
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          shared-key: macos-${{ matrix.target }}
+          shared-key: native-${{ matrix.target }}
       - run: npm ci
       - run: npm run build
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-      - run: npm run test:backend -- --locked
-      - run: npm exec -- tauri build --target ${{ matrix.target }} --bundles app --ci
-      - run: node scripts/check-package.mjs dist "src-tauri/target/${{ matrix.target }}/release/bundle/macos/MiaoGit.app"
+      - if: runner.os == 'macOS'
+        run: npm run test:backend -- --locked
+      - if: runner.os == 'macOS'
+        run: npm exec -- tauri build --target ${{ matrix.target }} --bundles app --ci
+      - if: runner.os == 'macOS'
+        run: node scripts/check-package.mjs dist "src-tauri/target/${{ matrix.target }}/release/bundle/macos/MiaoGit.app"
+      - name: Linux desktop and native DSH handoff
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked --release --manifest-path src-tauri/Cargo.toml --target "${{ matrix.target }}" --features tauri/custom-protocol
+          dbus-run-session -- xvfb-run -a node src/test/dsh/linux-entry.mjs "src-tauri/target/${{ matrix.target }}/release/miaogit"
+      - run: npm run pack:dsh -- --target "${{ matrix.plugin }}" --native "src-tauri/target/${{ matrix.target }}/release/miaogit"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: miaogit-dsh-${{ matrix.plugin }}
+          path: artifacts/dsh/
+          if-no-files-found: error
+          retention-days: 7

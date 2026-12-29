@@ -61,6 +61,48 @@ function storedPages() {
 }
 
 describe("MiaoGit shell", () => {
+  it("hands off only live origins, activates a website tab and keeps native review edits", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection, {...connection, id:"unused", baseUrl:"https://unused.example.test"}];
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    const navigate = vi.spyOn(client, "navigateReviewWebPanel");
+    const external = vi.spyOn(client, "openReviewExternal");
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    try {
+      const {unmount} = render(<MiaoGitShell />);
+      await waitFor(() => expect(client.dshScope?.origins).toEqual([connection.baseUrl]));
+      const generation = client.dshScope!.generation;
+      const diff = connection.baseUrl + "/team/repo/-/merge_requests/4/diffs";
+      const issue = connection.baseUrl + "/team/repo/-/issues/2";
+      const deliver = (ticket:string, url:string, revision=generation) => {
+        act(() => client.dshOpen!({ticket, generation:revision,url}));
+      };
+      act(() => client.gitlabLocalDiffListeners.forEach(report => report({
+        requestId:"native-main", connectionId:"site", pageId:"main", url:diff
+      })));
+      await userEvent.type(await screen.findByRole("textbox", { name: "Native draft" }), "Do not lose");
+      await userEvent.click(screen.getByRole("button", { name: "Aggregated reviews" }));
+      deliver("other", "https://unused.example.test/repo");
+      deliver("expired", issue, "a-different-window");
+      expect(client.dshReplies).toEqual([["other",false],["expired",false]]);
+      deliver("new", issue);
+      deliver("existing", issue);
+      const tab = restoreTabs("site").activePageId;
+      await waitFor(() => expect(navigate).toHaveBeenCalledWith("site",tab,issue,false));
+      expect(restoreTabs("site").pages).toHaveLength(2);
+      expect(client.dshReplies.slice(-2)).toEqual([["new",true],["existing",true]]);
+      deliver("review", diff);
+      expect(await screen.findByRole("textbox", { name: "Native draft" })).toHaveValue("Do not lose");
+      expect(external).not.toHaveBeenCalled();
+      unmount();
+      await waitFor(() => expect(client.dshScope?.origins).toEqual([]));
+      expect(client.dshOpen).toBeUndefined();
+    } finally {
+      rect.mockRestore();
+      vi.unstubAllGlobals();
+      localStorage.clear();
+    }
+  });
   it("selects the website address on entry and leaves caret placement and dragging native", async () => {
     const client = new FakeReviewClient();
     client.gitlabConnections = [connection];

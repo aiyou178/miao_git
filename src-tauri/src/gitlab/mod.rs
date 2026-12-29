@@ -1650,7 +1650,14 @@ impl GitLabService {
         // sign-in page even before API authentication succeeds, and API tokens
         // remain in the native secret store rather than entering the webview.
         let mut connection = self.db.browser_connection(id)?;
-        connection.has_token = self.secrets.get(&token_account(id))?.is_some();
+        // Only a display hint for website tabs. A locked/unavailable keychain must
+        // not block loading a website, history or restoration. API requests and
+        // login changes still use get_connection(), which requires a real read.
+        match self.secrets.get(&token_account(id)) {
+            Ok(token) => connection.has_token = token.is_some(),
+            Err(AppError::Keyring(_)) => {}
+            Err(error) => return Err(error),
+        }
         Ok(connection)
     }
 
@@ -6063,7 +6070,7 @@ impl GitLabService {
                 let was_focused = login.is_focused().unwrap_or(false);
                 let _ = login.hide();
                 if was_focused {
-                    if let Some(main) = app.get_webview_window("main") {
+                    if let Some(main) = app.get_window("main") {
                         let _ = main.show();
                         let _ = main.set_focus();
                     }

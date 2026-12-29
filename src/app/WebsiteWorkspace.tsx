@@ -7,6 +7,7 @@ import { reviewClient } from "../features/review/client";
 import type { Connection, ReviewLocalDiffRequest, ReviewWebPanelBounds, ReviewWebPanelEvent, WebsiteReview } from "../features/review/types";
 import { emptyTabs, persistTabs, restoreTabs, webAddress } from "./browserTabs";
 import { ShellHeader } from "./ShellHeader";
+import { useDshLinks } from "./dshLinks";
 
 const WebsitePatch = lazy(() => import("../features/review/WebsitePatch").then(m => ({ default: m.WebsitePatch })));
 const ReviewPanel = lazy(() => import("../features/review/ReviewPanel").then(m => ({ default: m.ReviewPanel })));
@@ -198,6 +199,18 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     setTabs(session => ({ pages: [...session.pages, { id }], activePageId: id }));
     setDraft(null); setError("");
   };
+  useDshLinks({
+    enabled: Boolean(owner?.enabled && subscribed && ready),
+    busy: modalOpen || Boolean(target || editingTab || draft !== null),
+    pages: tabs.pages.map(item => ({
+      id: item.id,
+      url: routes[item.id]?.url || matchingPatch(patchViews[item.id], item.initialUrl)?.url ||
+        pending.current.get(item.id)?.url || item.initialUrl || owner?.baseUrl || "",
+    })),
+    select,
+    create: newTab,
+    activate: onActivate,
+  });
   const navigate = useCallback((address: string, useWebsite = false, returnFromDiff = false, selected = current.current.page) => {
     const destination = webAddress(address);
     if (!destination) { setError("Invalid website URL"); return; }
