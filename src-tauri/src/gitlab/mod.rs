@@ -100,6 +100,7 @@ const MAX_GITLAB_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_GITLAB_CSRF_PAGE_BYTES: usize = 2 * 1024 * 1024;
 const GITLAB_WEB_PANEL_LABEL_PREFIX: &str = "gitlab-panel-";
 const GITLAB_WEB_PANEL_INTERCEPTION_DURATION: Duration = Duration::from_secs(3);
+const WEB_PANEL_INITIAL_NAV_DEDUP_WINDOW: Duration = Duration::from_secs(5);
 const GITLAB_DIFF_NAVIGATION_SCRIPT: &str = include_str!("webview/review_navigation.js");
 const MAX_WARM_BACKGROUND_WEB_PANELS: usize = 2;
 const IDLE_WEB_PANEL_HIBERNATE_AFTER: Duration = Duration::from_secs(600);
@@ -143,6 +144,7 @@ pub struct GitLabService {
     web_panel_store_owners: Arc<Mutex<HashMap<String, String>>>,
     web_panel_last_used: Arc<Mutex<HashMap<String, Instant>>>,
     web_panel_last_cache_evict: Arc<Mutex<HashMap<String, Instant>>>,
+    web_panel_just_created_url: Arc<Mutex<HashMap<String, (Url, Instant)>>>,
     recent_projects: Arc<Mutex<HashMap<(String, i64), (Instant, RemoteProject)>>>,
     recent_project_summaries:
         Arc<Mutex<HashMap<(String, String), (Instant, RemoteProjectSummary)>>>,
@@ -350,6 +352,7 @@ impl GitLabService {
             web_panel_store_owners: Arc::new(Mutex::new(HashMap::new())),
             web_panel_last_used: Arc::new(Mutex::new(HashMap::new())),
             web_panel_last_cache_evict: Arc::new(Mutex::new(HashMap::new())),
+            web_panel_just_created_url: Arc::new(Mutex::new(HashMap::new())),
             recent_projects: Arc::new(Mutex::new(HashMap::new())),
             recent_project_summaries: Arc::new(Mutex::new(HashMap::new())),
             resolved_mr_handoff: Arc::new(Mutex::new(HashMap::new())),
@@ -665,6 +668,13 @@ impl GitLabService {
         self.web_panel_last_cache_evict
             .lock()
             .retain(|label, _| live_labels.contains(label));
+        self.web_panel_just_created_url
+            .lock()
+            .retain(|label, (_, created_at)| {
+                live_labels.contains(label)
+                    && now.saturating_duration_since(*created_at)
+                        <= WEB_PANEL_INITIAL_NAV_DEDUP_WINDOW
+            });
 
         let stores_with_login_host: HashSet<String> = webviews
             .keys()
@@ -781,6 +791,7 @@ impl GitLabService {
             self.web_panel_store_owners.lock().remove(&label);
             self.web_panel_last_used.lock().remove(&label);
             self.web_panel_last_cache_evict.lock().remove(&label);
+            self.web_panel_just_created_url.lock().remove(&label);
             crate::storage::unregister_webview(app, &label);
             if let Some(webview) = app.get_webview(&label) {
                 let _ = webview.close();
@@ -805,6 +816,7 @@ impl GitLabService {
                 self.web_panel_store_owners.lock().remove(&label);
                 self.web_panel_last_used.lock().remove(&label);
                 self.web_panel_last_cache_evict.lock().remove(&label);
+                self.web_panel_just_created_url.lock().remove(&label);
                 crate::storage::unregister_webview(app, &label);
                 let _ = webview.close();
             }
@@ -827,6 +839,7 @@ impl GitLabService {
         self.web_panel_diff_interceptions.lock().remove(&label);
         self.web_panel_last_used.lock().remove(&label);
         self.web_panel_last_cache_evict.lock().remove(&label);
+        self.web_panel_just_created_url.lock().remove(&label);
         if let Some(store_id) = store_id {
             self.spawn_persist_web_session_cookies(&store_id);
         }
@@ -1019,6 +1032,7 @@ impl GitLabService {
             let page_load_service = self.clone();
             let navigation_store_id = store_id.clone();
             let page_load_store_id = store_id.clone();
+            let created_initial_url = initial_url.clone();
             let builder = WebviewBuilder::new(&label, WebviewUrl::External(initial_url))
                 .data_store_identifier(web_data_store_identifier(&store_id))
                 .initialization_script_for_all_frames(crate::storage::guard_script(app, &store_id))
@@ -1315,6 +1329,9 @@ impl GitLabService {
             let webview = window
                 .add_child(builder, panel_position, panel_size)
                 .map_err(|error| AppError::Runtime(error.to_string()))?;
+            self.web_panel_just_created_url
+                .lock()
+                .insert(label.clone(), (created_initial_url, Instant::now()));
             crate::storage::register_webview(app, &label, &store_id);
             if !github {
                 self.web_panel_store_owners
@@ -1366,6 +1383,7 @@ impl GitLabService {
             if let Some(page_id) = page_id {
                 validate_web_page_id(page_id)?;
                 let label = web_panel_label(id, page_id);
+                self.web_panel_just_created_url.lock().remove(&label);
                 if let Some(webview) = app.get_webview(&label) {
                     self.persist_web_panel_url(id, page_id, &webview);
                     prepare_panel_host(&webview, false)?;
@@ -1378,6 +1396,7 @@ impl GitLabService {
                 let prefix = web_panel_connection_prefix(id);
                 for (label, webview) in app.webviews() {
                     if label.starts_with(&prefix) {
+                        self.web_panel_just_created_url.lock().remove(&label);
                         if let Some(sibling_page_id) = label.strip_prefix(&prefix) {
                             self.persist_web_panel_url(id, sibling_page_id, &webview);
                         }
@@ -1424,6 +1443,7 @@ impl GitLabService {
         }
         for (label, webview) in app.webviews() {
             if label.starts_with(GITLAB_WEB_PANEL_LABEL_PREFIX) {
+                self.web_panel_just_created_url.lock().remove(&label);
                 prepare_panel_host(&webview, false)?;
             }
         }
@@ -1503,6 +1523,16 @@ impl GitLabService {
         let webview = app.get_webview(&label).ok_or_else(|| {
             AppError::Runtime("Open the GitLab web panel before navigating it".into())
         })?;
+        let just_created = self.web_panel_just_created_url.lock().remove(&label);
+        if should_skip_redundant_initial_navigation(
+            just_created.as_ref(),
+            &target,
+            allow_diff_navigation,
+            return_from_diff,
+            Instant::now(),
+        ) {
+            return Ok(());
+        }
         self.web_panel_diff_interceptions.lock().remove(&label);
         self.web_panel_navigation_bypass.lock().remove(&label);
         self.web_panel_diff_navigation_requests
@@ -8364,6 +8394,22 @@ fn valid_web_panel_location(target: &Url) -> bool {
         && !target
             .fragment()
             .is_some_and(|fragment| fragment.starts_with(website::LINK_MARKER))
+}
+
+fn should_skip_redundant_initial_navigation(
+    just_created: Option<&(Url, Instant)>,
+    target: &Url,
+    allow_diff_navigation: bool,
+    return_from_diff: bool,
+    now: Instant,
+) -> bool {
+    if allow_diff_navigation || return_from_diff {
+        return false;
+    }
+    just_created.is_some_and(|(created_url, created_at)| {
+        created_url == target
+            && now.saturating_duration_since(*created_at) <= WEB_PANEL_INITIAL_NAV_DEDUP_WINDOW
+    })
 }
 
 fn restorable_panel_url(target: &Url) -> bool {

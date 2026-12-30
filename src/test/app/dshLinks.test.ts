@@ -16,4 +16,41 @@ describe("MiaoGit desktop handoff", () => {
     expect(options.select).toHaveBeenCalledWith("0");
     expect(options.create).not.toHaveBeenCalled();
   });
+
+  it("matches canonical homepages and excludes auth paths, backslashes and secrets", () => {
+    const pages = [
+      { id: "home", url: "https://git.test" },
+      { id: "search", url: "https://search.test/issues?q=hello world" },
+      { id: "oauth", url: "https://auth.test/oauth2/authorize" },
+      { id: "saml", url: "https://saml.test/saml/callback" },
+      { id: "logout", url: "https://out.test/logout" },
+      { id: "escaped", url: "https://esc.test/a%5Clogin" },
+      { id: "apikey", url: "https://key.test/repo?api_key=1" },
+      { id: "hashSecret", url: "https://hash.test/repo#x?private_token=1" },
+    ];
+    expect(liveSites(pages)).toEqual(["https://git.test", "https://search.test"]);
+    expect(liveSites(pages)).toEqual(["https://git.test", "https://search.test"]);
+
+    const options = {
+      pages,
+      select: vi.fn(),
+      create: vi.fn(),
+      activate: vi.fn(),
+      busy: false,
+      enabled: true,
+    };
+    expect(routeToTab("https://git.test/", options)).toBe(true);
+    expect(options.select).toHaveBeenCalledWith("home");
+    expect(options.create).not.toHaveBeenCalled();
+    for (const blocked of [
+      "https://git.test/oauth2/authorize",
+      "https://git.test/saml/callback",
+      "https://git.test/a%5Clogin",
+      "https://git.test/logout",
+      "https://git.test/?api_key=1",
+      "https://git.test/#a?private_token=1",
+    ]) {
+      expect(routeToTab(blocked, options)).toBe(false);
+    }
+  });
 });

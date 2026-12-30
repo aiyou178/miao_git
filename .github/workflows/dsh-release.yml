@@ -1,0 +1,210 @@
+name: DSH Release
+
+on:
+  push:
+    tags:
+      - 'dsh-v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional DSH tag to validate (for example dsh-v0.1.0)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dsh-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify and pack npm bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Validate DSH tag and repository versions
+        id: meta
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_PATH: ${{ github.ref }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "$REF_PATH" == refs/tags/dsh-v* ]]; then
+            TAG="$REF_NAME"
+          elif [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="dsh-v$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json","utf8")).version')"
+          fi
+          META="$(node scripts/package-dsh.mjs --check-tag "$TAG")"
+          node -e '
+            const meta = JSON.parse(process.argv[1]);
+            const fs = require("node:fs");
+            fs.appendFileSync(
+              process.env.GITHUB_OUTPUT,
+              `tag=${meta.tag}\nversion=${meta.version}\nprerelease=${meta.prerelease}\n`,
+            );
+          ' "$META"
+      - run: npm run check:layout
+      - run: npm run check:storage
+      - run: npm run check:dsh
+      - run: npm run typecheck:test
+      - run: npm run build
+      - run: npm run check:package -- dist "artifacts/dsh/aiyou178-dsh-miaogit-${{ steps.meta.outputs.version }}.tgz"
+      - run: npm test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dsh-npm-bundle
+          path: artifacts/dsh/aiyou178-dsh-miaogit-${{ steps.meta.outputs.version }}.tgz
+          if-no-files-found: error
+          retention-days: 14
+
+  build:
+    name: Build native (${{ matrix.plugin }})
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            plugin: macos-x64
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            plugin: macos-arm64
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            plugin: linux-x64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            plugin: linux-arm64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - name: Linux webview and isolated display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libkeyutils-dev libssl-dev dbus-x11 xvfb xauth
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          shared-key: dsh-release-${{ matrix.target }}
+      - run: npm ci
+      - run: npm run build
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+      - if: runner.os == 'macOS'
+        run: npm run test:backend -- --locked
+      - if: runner.os == 'macOS'
+        run: npm exec -- tauri build --target ${{ matrix.target }} --bundles app --ci
+      - if: runner.os == 'macOS'
+        run: node scripts/check-package.mjs dist "src-tauri/target/${{ matrix.target }}/release/bundle/macos/MiaoGit.app"
+      - name: Linux desktop and native DSH handoff
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked --release --manifest-path src-tauri/Cargo.toml --target "${{ matrix.target }}" --features tauri/custom-protocol
+          dbus-run-session -- xvfb-run -a node src/test/dsh/linux-entry.mjs "src-tauri/target/${{ matrix.target }}/release/miaogit"
+      - name: Verify binary version probe
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          EXPECTED_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          ACTUAL="$("src-tauri/target/${TARGET_TRIPLE}/release/miaogit" --version)"
+          test "$ACTUAL" = "MiaoGit ${EXPECTED_VERSION} dsh/1"
+      - name: Pack and check native DSH archive
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          PLUGIN_TARGET: ${{ matrix.plugin }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          node scripts/package-dsh.mjs --native-only --tag "$RELEASE_TAG" --target "$PLUGIN_TARGET" --native "src-tauri/target/${TARGET_TRIPLE}/release/miaogit" --out artifacts/dsh
+          node scripts/check-package.mjs "artifacts/dsh/miaogit-dsh-${RELEASE_VERSION}-${PLUGIN_TARGET}.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dsh-native-${{ matrix.plugin }}
+          path: artifacts/dsh/miaogit-dsh-${{ needs.verify.outputs.version }}-${{ matrix.plugin }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Finalize and publish DSH release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dsh-*
+          path: artifacts/dsh
+          merge-multiple: true
+      - name: Generate checksums and asset manifest
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          node scripts/package-dsh.mjs --finalize artifacts/dsh --tag "$RELEASE_TAG"
+          (cd artifacts/dsh && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: miaogit-dsh-release-${{ needs.verify.outputs.version }}
+          path: artifacts/dsh/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish GitHub release for dsh-v* tag
+        if: startsWith(github.ref, 'refs/tags/dsh-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          FILES=(
+            "artifacts/dsh/aiyou178-dsh-miaogit-${RELEASE_VERSION}.tgz"
+            "artifacts/dsh/miaogit-dsh-${RELEASE_VERSION}-macos-arm64.tar.gz"
+            "artifacts/dsh/miaogit-dsh-${RELEASE_VERSION}-macos-x64.tar.gz"
+            "artifacts/dsh/miaogit-dsh-${RELEASE_VERSION}-linux-arm64.tar.gz"
+            "artifacts/dsh/miaogit-dsh-${RELEASE_VERSION}-linux-x64.tar.gz"
+            "artifacts/dsh/SHA256SUMS.txt"
+            "artifacts/dsh/miaogit-dsh-${RELEASE_VERSION}-assets.json"
+          )
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${FILES[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            ARGS=(release create "$RELEASE_TAG" "${FILES[@]}" --repo "$GITHUB_REPOSITORY" --title "MiaoGit DSH Plugin v${RELEASE_VERSION}" --generate-notes)
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              ARGS+=(--prerelease)
+            fi
+            gh "${ARGS[@]}"
+          fi

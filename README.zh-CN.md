@@ -26,6 +26,8 @@
 
 运行 `npm run pack:dsh` 生成可发布的 `@aiyou178/dsh-miaogit` Host 包。先构建正式桌面二进制，再用 `npm run pack:dsh -- --target macos-arm64 --native /path/to/release/miaogit` 生成配套原生归档，目标按实际构建选择 macOS 或 Linux 的 arm64、x64。产物写入 `artifacts/dsh/`，命令不上传。参见[插件契约](dsh-plugin/README.md)及[网站转交](docs/website-review.md#dsh-handoff)。
 
+推送 `dsh-vX.Y.Z` 标签（需与 `package.json`、`dsh-plugin/package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 版本一致）会触发 `.github/workflows/dsh-release.yml`，自动构建 npm 包、四平台原生归档、`SHA256SUMS.txt` 与 `miaogit-dsh-<version>-assets.json`，并发布到对应标签的 GitHub Release。
+
 ## 参与开发
 
 请先安装 Node.js 和 Rust，然后运行：

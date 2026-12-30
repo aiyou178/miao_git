@@ -202,7 +202,10 @@ pub fn run() {
             tauri::RunEvent::ExitRequested { api, code, .. } => {
                 storage::exit_requested(app, api, code)
             }
-            tauri::RunEvent::Exit => storage::final_exit(app),
+            tauri::RunEvent::Exit => {
+                dsh::shutdown(app);
+                storage::final_exit(app);
+            }
             _ => {}
         });
 }

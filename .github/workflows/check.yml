@@ -37,7 +37,7 @@ jobs:
   native:
     name: Native (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -93,7 +93,8 @@ jobs:
           cargo build --locked --release --manifest-path src-tauri/Cargo.toml --target "${{ matrix.target }}" --features tauri/custom-protocol
           dbus-run-session -- xvfb-run -a node src/test/dsh/linux-entry.mjs "src-tauri/target/${{ matrix.target }}/release/miaogit"
       - run: npm run pack:dsh -- --target "${{ matrix.plugin }}" --native "src-tauri/target/${{ matrix.target }}/release/miaogit"
-      - uses: actions/upload-artifact@v4
+      - run: node scripts/check-package.mjs artifacts/dsh/aiyou178-dsh-miaogit-*.tgz artifacts/dsh/miaogit-dsh-*.tar.gz
+      - uses: actions/upload-artifact@v7
         with:
           name: miaogit-dsh-${{ matrix.plugin }}
           path: artifacts/dsh/

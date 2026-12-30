@@ -67,16 +67,23 @@ describe("MiaoGit shell", () => {
     const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
     const navigate = vi.spyOn(client, "navigateReviewWebPanel");
     const external = vi.spyOn(client, "openReviewExternal");
+    const publishSites = vi.spyOn(client, "dshSites");
     vi.stubGlobal("__TAURI_INTERNALS__", {});
     try {
       const {unmount} = render(<MiaoGitShell />);
       await waitFor(() => expect(client.dshScope?.origins).toEqual([connection.baseUrl]));
+      expect(publishSites).toHaveBeenCalledTimes(1);
       const generation = client.dshScope!.generation;
       const diff = connection.baseUrl + "/team/repo/-/merge_requests/4/diffs";
       const issue = connection.baseUrl + "/team/repo/-/issues/2";
       const deliver = (ticket:string, url:string, revision=generation) => {
         act(() => client.dshOpen!({ticket, generation:revision,url}));
       };
+      // Canonical root URL reuses the initial homepage tab even when baseUrl lacks a trailing slash.
+      deliver("home-reuse", connection.baseUrl + "/");
+      expect(restoreTabs("site").pages).toHaveLength(1);
+      expect(restoreTabs("site").activePageId).toBe("main");
+      expect(client.dshReplies.slice(-1)).toEqual([["home-reuse",true]]);
       act(() => client.gitlabLocalDiffListeners.forEach(report => report({
         requestId:"native-main", connectionId:"site", pageId:"main", url:diff
       })));
@@ -84,13 +91,18 @@ describe("MiaoGit shell", () => {
       await userEvent.click(screen.getByRole("button", { name: "Aggregated reviews" }));
       deliver("other", "https://unused.example.test/repo");
       deliver("expired", issue, "a-different-window");
-      expect(client.dshReplies).toEqual([["other",false],["expired",false]]);
+      expect(client.dshReplies.slice(-2)).toEqual([["other",false],["expired",false]]);
       deliver("new", issue);
       deliver("existing", issue);
       const tab = restoreTabs("site").activePageId;
       await waitFor(() => expect(navigate).toHaveBeenCalledWith("site",tab,issue,false));
       expect(restoreTabs("site").pages).toHaveLength(2);
       expect(client.dshReplies.slice(-2)).toEqual([["new",true],["existing",true]]);
+      // Even after pending navigation finishes before a location event arrives, a repeat
+      // handoff reuses the new tab instead of opening a duplicate.
+      deliver("repeat-after-nav", issue);
+      expect(restoreTabs("site").pages).toHaveLength(2);
+      expect(client.dshReplies.slice(-1)).toEqual([["repeat-after-nav",true]]);
       deliver("review", diff);
       expect(await screen.findByRole("textbox", { name: "Native draft" })).toHaveValue("Do not lose");
       expect(external).not.toHaveBeenCalled();

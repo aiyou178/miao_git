@@ -2730,3 +2730,57 @@ async fn list_commits_coalesces_caches_and_invalidates_on_head_change() {
 
     server.abort();
 }
+
+#[test]
+fn skips_redundant_initial_navigation_only_for_matching_fresh_panel() {
+    let created_at = Instant::now();
+    let target = Url::parse("https://gitlab.example.test/team/repo/-/issues/17").unwrap();
+    let other = Url::parse("https://gitlab.example.test/team/repo/-/issues/18").unwrap();
+    let entry = (target.clone(), created_at);
+
+    assert!(should_skip_redundant_initial_navigation(
+        Some(&entry),
+        &target,
+        false,
+        false,
+        created_at + Duration::from_secs(1),
+    ));
+    assert!(should_skip_redundant_initial_navigation(
+        Some(&entry),
+        &target,
+        false,
+        false,
+        created_at + WEB_PANEL_INITIAL_NAV_DEDUP_WINDOW,
+    ));
+    assert!(!should_skip_redundant_initial_navigation(
+        Some(&entry),
+        &target,
+        false,
+        false,
+        created_at + WEB_PANEL_INITIAL_NAV_DEDUP_WINDOW + Duration::from_millis(1),
+    ));
+    assert!(!should_skip_redundant_initial_navigation(
+        Some(&entry),
+        &other,
+        false,
+        false,
+        created_at + Duration::from_millis(100),
+    ));
+    assert!(!should_skip_redundant_initial_navigation(
+        Some(&entry),
+        &target,
+        true,
+        false,
+        created_at + Duration::from_millis(100),
+    ));
+    assert!(!should_skip_redundant_initial_navigation(
+        Some(&entry),
+        &target,
+        false,
+        true,
+        created_at + Duration::from_millis(100),
+    ));
+    assert!(!should_skip_redundant_initial_navigation(
+        None, &target, false, false, created_at,
+    ));
+}
