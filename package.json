@@ -7,6 +7,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "pack:dsh": "node scripts/package-dsh.mjs",
+    "check:dsh": "node --test src/test/dsh/package.test.mjs && npm run pack:dsh",
     "build": "tsc -b && vite build",
     "test": "vitest run --config src/test/vitest.config.ts",
     "typecheck": "tsc -b --pretty false",

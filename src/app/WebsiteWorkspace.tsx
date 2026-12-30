@@ -1,12 +1,13 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowLeft, ArrowRight, Check, Copy, ExternalLink, Globe, Loader2, Pencil, Plus, RotateCw, X } from "lucide-react";
 import { ConnectionDialog } from "../features/review/ConnectionDialog";
 import { ChromeSessionImportDialog, useChromeSessionImportSupported } from "../features/review/ChromeSessionImportDialog";
 import { reviewClient } from "../features/review/client";
 import type { Connection, ReviewLocalDiffRequest, ReviewWebPanelBounds, ReviewWebPanelEvent, WebsiteReview } from "../features/review/types";
-import { emptyTabs, persistTabs, restoreTabs, webAddress } from "./browserTabs";
+import { emptyTabs, persistTabs, restorableAddress, restoreTabs, webAddress } from "./browserTabs";
 import { ShellHeader } from "./ShellHeader";
+import { useDshLinks } from "./dshLinks";
 
 const WebsitePatch = lazy(() => import("../features/review/WebsitePatch").then(m => ({ default: m.WebsitePatch })));
 const ReviewPanel = lazy(() => import("../features/review/ReviewPanel").then(m => ({ default: m.ReviewPanel })));
@@ -194,10 +195,24 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   };
   const newTab = (initialUrl?: string, id = `page-${crypto.randomUUID()}`) => {
     if (current.current.tabs.pages.length >= 32) return;
+    const restorable = initialUrl ? restorableAddress(initialUrl) : undefined;
     if (initialUrl) pending.current.set(id, { url: initialUrl, bypass: false });
-    setTabs(session => ({ pages: [...session.pages, { id }], activePageId: id }));
+    setTabs(session => ({ pages: [...session.pages, restorable ? { id, initialUrl: restorable } : { id }], activePageId: id }));
     setDraft(null); setError("");
   };
+  const dshPages = useMemo(() => tabs.pages.map(item => ({
+    id: item.id,
+    url: routes[item.id]?.url || matchingPatch(patchViews[item.id], item.initialUrl)?.url ||
+      pending.current.get(item.id)?.url || item.initialUrl || owner?.baseUrl || "",
+  })), [tabs.pages, routes, patchViews, owner?.baseUrl, navigation]);
+  useDshLinks({
+    enabled: Boolean(owner?.enabled && subscribed && ready),
+    busy: modalOpen || Boolean(target || editingTab || draft !== null),
+    pages: dshPages,
+    select,
+    create: newTab,
+    activate: onActivate,
+  });
   const navigate = useCallback((address: string, useWebsite = false, returnFromDiff = false, selected = current.current.page) => {
     const destination = webAddress(address);
     if (!destination) { setError("Invalid website URL"); return; }

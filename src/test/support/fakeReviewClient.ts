@@ -36,6 +36,19 @@ export class FakeReviewClient implements ReviewClient {
   constructor() {
     useFakeReviewClient(this);
   }
+  dshOpen?: Parameters<ReviewClient["onDshOpen"]>[0];
+  dshScope?: { generation: string; origins: string[] };
+  dshReplies: [string, boolean][] = [];
+  async onDshOpen(listener: Parameters<ReviewClient["onDshOpen"]>[0]) {
+    this.dshOpen = listener;
+    return () => { this.dshOpen = undefined; };
+  }
+  async dshSites(generation: string, origins: string[]) {
+    this.dshScope = { generation, origins };
+  }
+  async acknowledgeDsh(ticket: string, opened: boolean) {
+    this.dshReplies.push([ticket, opened]);
+  }
   oauthState: "waiting" | "ready" | "error" = "ready";
   oauthConnectionId = "";
   async startOAuth(connectionId: string) {

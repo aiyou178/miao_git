@@ -1,0 +1,42 @@
+{
+  "name": "@aiyou178/dsh-miaogit",
+  "version": "0.1.0",
+  "description": "MiaoGit desktop handoff for DSH: live site scope, focus and tab navigation",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aiyou178/miao_git.git",
+    "directory": "dsh-plugin"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22.14.0",
+    "dsh": "^0.3.0-rc.2"
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./links": "./links.mjs",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "index.mjs",
+    "links.mjs",
+    "index.d.mts",
+    "links.d.mts",
+    "cordis.patch.yml",
+    "icon.png",
+    "LICENSE",
+    "README.md"
+  ],
+  "types": "./index.d.mts",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "platforms": ["darwin", "linux"]
+    }
+  }
+}

@@ -1,5 +1,19 @@
 # MiaoGit (喵叽) architecture
 
+## Optional DSH companion
+
+- `dsh-plugin/` is the only npm distribution. It provides a Cordis Host service, not a web app or a background installer. `scripts/package-dsh.mjs` checks its inventory and stages a separate per-architecture companion with the reviewed adapter bytes, license and notice.
+- `src-tauri/src/dsh.rs` serves a same-user, bounded Unix socket in the existing application data directory (macOS/Linux). Only the main UI publishes current origins and acknowledges a one-use event. A lost reply closes the connection. The server has no command to run code, query credentials, export page contents or control an external webview. `dsh_bridge` startup diagnostics contain no browsing data. The socket does not isolate mutually untrusted processes running under one OS account.
+- `src/app/dshLinks.ts` keeps the current owner and website tabs authoritative. Native diff routing and account data remain in MiaoGit. The standalone application does not need DSH. Windows needs a same-user named-pipe implementation before enabling this integration.
+
+The Check workflow builds and verifies the npm tarball and a target-specific native archive for each macOS and Linux architecture. Pushing a `dsh-vX.Y.Z` tag (whose version matches `package.json`, `dsh-plugin/package.json`, `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`) runs `.github/workflows/dsh-release.yml` to build all four native archives plus the npm tarball, generate `SHA256SUMS.txt` and `miaogit-dsh-<version>-assets.json`, and publish a GitHub Release; `workflow_dispatch` runs the same build and finalization without publishing a release. Consumers still verify the pinned archive and sign their distribution. On Linux, the native smoke check runs as an unprivileged user in an isolated session:
+
+```sh
+dbus-run-session -- xvfb-run -a node src/test/dsh/linux-entry.mjs /path/to/release/miaogit
+```
+
+## Workspaces
+
 MiaoGit is a Tauri desktop app for GitLab and GitHub.com. Its [navigation specification](website-review.md) preserves two workspaces: persistent tabs showing the real websites, and a native aggregate review workspace. The native viewer takes over supported diff and commit routes from either workspace. System-browser OAuth authorizes native API access independently of website sign-in.
 
 **Implementation status:** the dual-forge shell now has separate Web tabs and Aggregated reviews surfaces. The GitLab embedded navigation handler and session stores are retained, and the same tab/diff interception contract is shared with GitHub. Native aggregation remains available rather than being folded into the website surface.

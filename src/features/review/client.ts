@@ -78,7 +78,20 @@ function invoke<T>(
     },
   });
 }
+export interface DshOpenRequest {
+  ticket: string;
+  generation: string;
+  url: string;
+}
+
 export const reviewClient = {
+  onDshOpen: (listener: (request: DshOpenRequest) => void): Promise<Unlisten> =>
+    listen<DshOpenRequest>("miaogit://dsh-open", event => listener(event.payload),
+      { target: { kind: "Webview", label: "main" } }),
+  dshSites: (generation: string, origins: string[]) =>
+    nativeInvoke<void>("dsh_sites", { generation, origins }),
+  acknowledgeDsh: (ticket: string, opened: boolean) =>
+    nativeInvoke<void>("dsh_ack", { ticket, opened }),
   getFileLinks: (
     connectionId: string,
     projectId: string,

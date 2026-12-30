@@ -22,6 +22,12 @@
 
 在 macOS 上，登录 GitHub 网页标签后即可使用与 GitLab 相同的本地 Diff 工作区：浏览文件树、搜索、展开上下文、比较渲染后的 Markdown、标记已读，也可选中行范围，使用现有网页登录态内联评论或加入待提交 Review。若无法取得完整差异，标签会保留在 GitHub 的 Files changed 页面；完整的原生审查管理仍使用 OAuth。
 
+## DSH 桌面插件
+
+运行 `npm run pack:dsh` 生成可发布的 `@aiyou178/dsh-miaogit` Host 包。先构建正式桌面二进制，再用 `npm run pack:dsh -- --target macos-arm64 --native /path/to/release/miaogit` 生成配套原生归档，目标按实际构建选择 macOS 或 Linux 的 arm64、x64。产物写入 `artifacts/dsh/`，命令不上传。参见[插件契约](dsh-plugin/README.md)及[网站转交](docs/website-review.md#dsh-handoff)。
+
+推送 `dsh-vX.Y.Z` 标签（需与 `package.json`、`dsh-plugin/package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 版本一致）会触发 `.github/workflows/dsh-release.yml`，自动构建 npm 包、四平台原生归档、`SHA256SUMS.txt` 与 `miaogit-dsh-<version>-assets.json`，并发布到对应标签的 GitHub Release。
+
 ## 参与开发
 
 请先安装 Node.js 和 Rust，然后运行：

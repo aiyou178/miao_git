@@ -3,6 +3,7 @@ mod crypto;
 mod db;
 mod debug_tools;
 mod diagnostics;
+mod dsh;
 mod error;
 mod forge;
 mod git;
@@ -23,7 +24,8 @@ use tauri_plugin_notification::NotificationExt;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = app.get_window("main") {
+                let _ = window.show();
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
@@ -79,6 +81,7 @@ pub fn run() {
                     }
                 }
                 app.manage(state.clone());
+                dsh::install(app.handle(), &data);
                 #[cfg(target_os = "macos")]
                 storage::install_quit_menu(app.handle())?;
                 debug_tools::install(app.handle())?;
@@ -100,6 +103,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             forge::commands::review_invoke,
+            dsh::dsh_sites,
+            dsh::dsh_ack,
             commands::gitlab_connection_list,
             commands::gitlab_connection_save,
             commands::gitlab_web_login_start,
@@ -197,7 +202,10 @@ pub fn run() {
             tauri::RunEvent::ExitRequested { api, code, .. } => {
                 storage::exit_requested(app, api, code)
             }
-            tauri::RunEvent::Exit => storage::final_exit(app),
+            tauri::RunEvent::Exit => {
+                dsh::shutdown(app);
+                storage::final_exit(app);
+            }
             _ => {}
         });
 }
@@ -235,7 +243,7 @@ async fn run_gitlab_poll(state: Arc<AppState>, app: tauri::AppHandle) {
             continue;
         };
         let focused = app
-            .get_webview_window("main")
+            .get_window("main")
             .and_then(|window| window.is_focused().ok())
             .unwrap_or(false);
         if preferences.suppress_while_focused && focused {

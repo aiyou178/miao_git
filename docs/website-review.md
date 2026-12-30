@@ -2,6 +2,12 @@
 
 This is the navigation specification for MiaoGit on GitLab.com, self-managed GitLab and GitHub.com. MiaoGit keeps **both** of its original workspaces: a website workspace with the real site in persistent tabs, and a native aggregate workspace for cross-site review data. GitHub support extends the same two-mode behavior; it does not replace the earlier GitLab website path.
 
+## DSH handoff
+
+In Miaoness, install and enable MiaoGit in Settings → Plugins. Its rail button activates the full desktop application. A normal click on an HTTP(S) link for a current MiaoGit website origin selects the exact tab or opens a new one in the website workspace. A different scheme, subdomain or non-default port does not match. Login callbacks, token-bearing URLs, downloads and modifier clicks keep their original handling. Account switches and closed tabs invalidate the old site set. If a modal, edit or tab limit prevents routing, the shell can use its ordinary link target. A lost acknowledgement is not retried.
+
+Only origins and an opaque generation are published. A clicked URL is delivered transiently to the selected app, where normal tab persistence rules apply. This is not an embedded copy of the review UI: DSH has no general-purpose slot for Tauri child webviews and no authority over MiaoGit OAuth.
+
 ## The reviewer's path
 
 1. On launch, restore the active website tab and its browser profile. For a new connection, open the site's own page. Browsing, signing in on the site and using its features require no OAuth client ID or successful native API check.

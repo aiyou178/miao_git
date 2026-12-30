@@ -778,6 +778,40 @@ fn web_panel_accepts_saved_connections_without_exporting_api_tokens() {
     );
 }
 
+#[tokio::test]
+async fn browser_navigation_does_not_require_the_api_keychain() {
+    struct NoKeychain;
+    impl SecretStore for NoKeychain {
+        fn get(&self, _: &str) -> AppResult<Option<zeroize::Zeroizing<String>>> {
+            Err(AppError::Keyring(keyring::Error::NoStorageAccess(
+                Box::new(std::io::Error::other("no keychain")),
+            )))
+        }
+        fn set(&self, _: &str, _: &str) -> AppResult<()> {
+            panic!("website navigation must not write credentials")
+        }
+        fn delete(&self, _: &str) -> AppResult<()> {
+            panic!("website navigation must not delete credentials")
+        }
+    }
+    let (mut service, _directory, saved) = repository_commit_fixture();
+    service.secrets = Arc::new(NoKeychain);
+    let browser = service.web_panel_connection(&saved.id).unwrap();
+    assert_eq!(browser.base_url, saved.base_url);
+    assert!(matches!(
+        service.web_panel_connection("missing"),
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        service.get_connection(&saved.id),
+        Err(AppError::Keyring(_))
+    ));
+    assert!(matches!(
+        service.start_web_login(&saved.id).await,
+        Err(AppError::Keyring(_))
+    ));
+}
+
 #[test]
 fn switching_to_web_login_removes_the_access_token() {
     let db = Database::in_memory().unwrap();
@@ -2695,4 +2729,58 @@ async fn list_commits_coalesces_caches_and_invalidates_on_head_change() {
     assert_eq!(commit_fetches.load(Ordering::SeqCst), 3);
 
     server.abort();
+}
+
+#[test]
+fn skips_redundant_initial_navigation_only_for_matching_fresh_panel() {
+    let created_at = Instant::now();
+    let target = Url::parse("https://gitlab.example.test/team/repo/-/issues/17").unwrap();
+    let other = Url::parse("https://gitlab.example.test/team/repo/-/issues/18").unwrap();
+    let entry = (target.clone(), created_at);
+
+    assert!(should_skip_redundant_initial_navigation(
+        Some(&entry),
+        &target,
+        false,
+        false,
+        created_at + Duration::from_secs(1),
+    ));
+    assert!(should_skip_redundant_initial_navigation(
+        Some(&entry),
+        &target,
+        false,
+        false,
+        created_at + WEB_PANEL_INITIAL_NAV_DEDUP_WINDOW,
+    ));
+    assert!(!should_skip_redundant_initial_navigation(
+        Some(&entry),
+        &target,
+        false,
+        false,
+        created_at + WEB_PANEL_INITIAL_NAV_DEDUP_WINDOW + Duration::from_millis(1),
+    ));
+    assert!(!should_skip_redundant_initial_navigation(
+        Some(&entry),
+        &other,
+        false,
+        false,
+        created_at + Duration::from_millis(100),
+    ));
+    assert!(!should_skip_redundant_initial_navigation(
+        Some(&entry),
+        &target,
+        true,
+        false,
+        created_at + Duration::from_millis(100),
+    ));
+    assert!(!should_skip_redundant_initial_navigation(
+        Some(&entry),
+        &target,
+        false,
+        true,
+        created_at + Duration::from_millis(100),
+    ));
+    assert!(!should_skip_redundant_initial_navigation(
+        None, &target, false, false, created_at,
+    ));
 }
