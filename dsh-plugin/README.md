@@ -7,7 +7,7 @@ the plugin-specific portion of the profile manifest is:
 
 ```json
 {
-  "dependencies": { "@aiyou178/dsh-miaogit": "0.1.0" },
+  "dependencies": { "@aiyou178/dsh-miaogit": "0.2.0" },
   "dsh": { "profile": { "bundles": ["@aiyou178/dsh-miaogit"] } }
 }
 ```

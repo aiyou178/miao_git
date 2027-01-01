@@ -1,6 +1,6 @@
 [package]
 name = "miaogit"
-version = "0.1.0"
+version = "0.2.0"
 description = "MiaoGit (喵叽) — native GitLab and GitHub code review"
 authors = ["MiaoGit contributors"]
 license = "MIT"

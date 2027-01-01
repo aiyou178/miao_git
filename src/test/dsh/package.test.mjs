@@ -176,7 +176,7 @@ test("package-dsh validates dsh-vX.Y.Z tags, native binary architectures, and re
   ], { encoding: "utf8" }));
   assert.deepEqual(checked, { tag, version, prerelease: version.includes("-") });
 
-  for (const bad of ["v" + version, "dsh-v99.99.99", "dsh-v0.1", "dsh-v0.1.0+build"]) {
+  for (const bad of ["v" + version, "dsh-v99.99.99", "dsh-v0.1", `dsh-v${version}+build`]) {
     assert.throws(() => execFileSync(process.execPath, [
       "scripts/package-dsh.mjs", "--check-tag", bad,
     ], { stdio: "pipe" }));

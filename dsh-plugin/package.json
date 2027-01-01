@@ -1,6 +1,6 @@
 {
   "name": "@aiyou178/dsh-miaogit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MiaoGit desktop handoff for DSH: live site scope, focus and tab navigation",
   "license": "MIT",
   "type": "module",
