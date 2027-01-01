@@ -1,12 +1,12 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { ArrowLeft, ArrowRight, Check, Copy, ExternalLink, Globe, Loader2, Pencil, Plus, RotateCw, X } from "lucide-react";
 import { ConnectionDialog } from "../features/review/ConnectionDialog";
 import { ChromeSessionImportDialog, useChromeSessionImportSupported } from "../features/review/ChromeSessionImportDialog";
 import { reviewClient } from "../features/review/client";
 import type { Connection, ReviewLocalDiffRequest, ReviewWebPanelBounds, ReviewWebPanelEvent, WebsiteReview } from "../features/review/types";
 import { emptyTabs, persistTabs, restorableAddress, restoreTabs, webAddress } from "./browserTabs";
-import { ShellHeader } from "./ShellHeader";
+import { ShellHeader, type ShellNavigationProps } from "./ShellHeader";
+import type { WebTabLayout } from "./ShellSettings";
 import { useDshLinks } from "./dshLinks";
 
 const WebsitePatch = lazy(() => import("../features/review/WebsitePatch").then(m => ({ default: m.WebsitePatch })));
@@ -108,9 +108,24 @@ function CopyUrlButton({ url, onError }: { url: string; onError: (reason: unknow
   </button>;
 }
 
-export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail, onActivate, ready, catalogError, onOwner, onRefresh, target, onTargetHandled }: {
+export function WebsiteWorkspace({
+  active,
+  owner,
+  connections,
+  tabsOpen,
+  tabLayout = "horizontal",
+  settingsOpen = false,
+  shellNavigation,
+  onActivate,
+  ready,
+  catalogError,
+  onOwner,
+  onRefresh,
+  target,
+  onTargetHandled,
+}: {
   active: boolean; owner?: Connection; connections: Connection[]; tabsOpen: boolean; ready: boolean; catalogError: string;
-  tabRail: HTMLElement | null; onActivate: () => void;
+  tabLayout?: WebTabLayout; settingsOpen?: boolean; shellNavigation?: ShellNavigationProps; onActivate: () => void;
   onOwner: (id: string) => void; onRefresh: () => Promise<void>; target: WebsiteTarget | null; onTargetHandled: (id: string) => void;
 }) {
   const ownerId = owner?.id;
@@ -123,7 +138,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   const [error, setError] = useState("");
   const [dialog, setDialog] = useState(false);
   const [chromeImport, setChromeImport] = useState<{ connection: Connection; ownerId: string; pageId: string } | null>(null);
-  const modalOpen = dialog || Boolean(chromeImport);
+  const modalOpen = dialog || Boolean(chromeImport) || settingsOpen;
   const [routes, setRoutes] = useState<Record<string, ReviewLocalDiffRequest | undefined>>({});
   const [patchViews, setPatchViews] = useState<Record<string, PatchView | undefined>>({});
   const [diffTabOrder, setDiffTabOrder] = useState<string[]>([]);
@@ -139,6 +154,8 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   const pending = useRef(new Map<string, { url: string; bypass: boolean; returnFromDiff?: boolean }>());
   const retryWebsite = useRef<{ page: string; run: () => void } | null>(null);
   const content = useRef<HTMLElement>(null);
+  const syncPanel = useRef<(() => void) | null>(null);
+  const activeTabRef = useRef<HTMLDivElement | null>(null);
   const alive = useRef(true);
   const [panelHidden, setPanelHidden] = useState(true);
   const panelGeneration = useRef(0);
@@ -311,22 +328,51 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     setHideFailure(null);
     let stopped = false;
     let shown = false;
+    let needsInitialShow = false;
+    let lastRect: ReviewWebPanelBounds | null = null;
     let attempted: typeof observed.current | undefined;
     const element = content.current;
     const bounds = (): ReviewWebPanelBounds | null => {
       const { x, y, width, height } = element.getBoundingClientRect();
       return width >= 1 && height >= 1 ? { x, y, width, height } : null;
     };
-    const sync = () => {
+    const sameBounds = (a: ReviewWebPanelBounds | null, b: ReviewWebPanelBounds) =>
+      Boolean(a && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height);
+    const resizeOnly = () => {
       void enqueue(async () => {
         const rect = bounds();
         if (stopped || !rect) return;
+        if (!shown) {
+          if (needsInitialShow && !retryWebsite.current) sync();
+          return;
+        }
+        if (sameBounds(lastRect, rect)) return;
+        await reviewClient.resizeReviewWebPanel(ownerId, page, rect);
+        if (!stopped) lastRect = rect;
+      }).catch(report);
+    };
+    const sync = () => {
+      void enqueue(async () => {
+        const rect = bounds();
+        if (stopped) return;
+        if (!rect) {
+          needsInitialShow = true;
+          return;
+        }
+        needsInitialShow = false;
         if (shown) {
+          if (!pending.current.has(page) && sameBounds(lastRect, rect)) {
+            return;
+          }
           await reviewClient.resizeReviewWebPanel(ownerId, page, rect);
+          if (!stopped) lastRect = rect;
         } else {
           const initial = current.current.tabs.pages.find(item => item.id === page)?.initialUrl;
           await reviewClient.showReviewWebPanel(ownerId, page, rect, initial);
-          if (!stopped) shown = true;
+          if (!stopped) {
+            shown = true;
+            lastRect = rect;
+          }
         }
         if (stopped) return;
         const command = pending.current.get(page);
@@ -348,10 +394,11 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
         report(reason);
       });
     };
+    syncPanel.current = resizeOnly;
     sync();
-    const resize = new ResizeObserver(sync);
+    const resize = new ResizeObserver(resizeOnly);
     resize.observe(element);
-    window.addEventListener("resize", sync);
+    window.addEventListener("resize", resizeOnly);
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       if (stopped) return;
@@ -373,7 +420,8 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     };
     void poll();
     return () => {
-      stopped = true; clearTimeout(timer); resize.disconnect(); window.removeEventListener("resize", sync);
+      stopped = true; clearTimeout(timer); resize.disconnect(); window.removeEventListener("resize", resizeOnly);
+      if (syncPanel.current === resizeOnly) syncPanel.current = null;
       if (retryWebsite.current?.run === sync) retryWebsite.current = null;
       // A pending show can still take native keyboard focus. Expose the editor
       // only after this page's hide has finished behind it in the same queue.
@@ -390,6 +438,13 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
       void hide();
     };
   }, [ownerId, page, visible, navigation[page]]);
+  const hasAlert = Boolean(hideFailure || error || catalogError);
+  useLayoutEffect(() => {
+    syncPanel.current?.();
+  }, [tabsOpen, tabLayout, hasAlert]);
+  useEffect(() => {
+    activeTabRef.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [page, tabLayout, tabsOpen]);
 
   const exit = (selected = page) => {
     const selectedPatch = patchViews[selected];
@@ -440,6 +495,33 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
   };
   const saved = async (connection: Connection) => { await onRefresh(); onOwner(connection.id); setDialog(false); };
   const tabLabel = (item: typeof tab, index: number) => item.title || (item.id === "main" ? owner?.displayName || "Page 1" : item.initialUrl ? new URL(item.initialUrl).pathname.split("/").filter(Boolean).slice(-2).join(" / ") || `Page ${index + 1}` : `Page ${index + 1}`);
+  const commitRename = (id: string, raw: string) => {
+    if (!renameCancelled.current) {
+      const title = raw.trim().slice(0, 120);
+      setTabs(session => ({ ...session, pages: session.pages.map(p => p.id === id ? { ...p, title } : p) }));
+    }
+    setEditingTab("");
+  };
+  const handleRenameKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      event.stopPropagation();
+      event.currentTarget.blur();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      renameCancelled.current = true;
+      setEditingTab("");
+    }
+  };
+  const headerNavigation: ShellNavigationProps = shellNavigation ?? {
+    mode: "website",
+    tabsOpen,
+    settingsOpen,
+    onWebTabsClick: onActivate,
+    onSelectReviews: () => {},
+    onOpenSettings: () => {},
+  };
   const mountedDiffTabs = new Set<string>();
   if (route || patch) mountedDiffTabs.add(page);
   for (const item of tabs.pages) {
@@ -459,29 +541,7 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
     }
   }
   return <div className="flex h-full min-h-0 flex-col">
-    {active && !tabsOpen && owner && tabRail && createPortal(<>
-      <div role="tablist" aria-label="Web pages" aria-orientation="vertical" className="scrollbar-thin flex min-h-0 flex-1 flex-col items-center gap-1 overflow-auto px-1">
-        {tabs.pages.map((item, index) => {
-          const label = tabLabel(item, index);
-          return <div key={item.id} className="relative h-10 w-10 shrink-0">
-            <button role="tab" aria-label={label} aria-selected={page === item.id}
-            title={`${label}${index < 9 ? ` (⌘${index + 1})` : ""}`}
-            className={`flex h-full w-full flex-col items-center justify-center rounded border text-[10px] leading-3 ${page === item.id ? "border-primary/50 bg-accent text-foreground" : "border-transparent text-muted-foreground hover:bg-accent"}`}
-            onClick={() => select(item.id)}
-            onAuxClick={event => { if (event.button === 1) { event.preventDefault(); closeTab(item.id); } }}>
-            <span className="self-start pl-1.5 text-[9px] tabular-nums opacity-70">{index + 1}</span>
-            <span className="max-w-full truncate px-0.5">{label.slice(0, 3)}</span>
-            </button>
-            {tabs.pages.length > 1 && <button
-              className="absolute right-0 top-0 flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-              aria-label={`Close tab ${index + 1}`} title={`Close ${label}`}
-              onClick={() => closeTab(item.id)}><X className="h-3 w-3" /></button>}
-          </div>;
-        })}
-      </div>
-      <button className="icon-button mx-auto mt-1 h-7 w-7 shrink-0" aria-label="New tab" title="New tab" disabled={tabs.pages.length >= 32} onClick={() => newTab()}><Plus className="h-3 w-3" /></button>
-    </>, tabRail)}
-    <ShellHeader>
+    <ShellHeader {...headerNavigation}>
       {owner && <>
         <button className="icon-button" aria-label={(route || patch) ? "Back to website" : "Go back"} title={(route || patch) ? "Back to website" : "Go back"} disabled={!patch && !route && (history.page !== page || !history.back)}
           onClick={() => (route || patch) ? exit() : void reviewClient.reviewWebPanelHistory(owner.id, page, true).catch(report)}><ArrowLeft className="h-4 w-4" /></button>
@@ -500,17 +560,60 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
       </>}
       {!owner && <span className="flex-1" />}
     </ShellHeader>
-    {(hideFailure || error || catalogError) && <div role="alert" className="ml-12 px-3 py-1 text-sm text-destructive">
+    {tabsOpen && owner && tabLayout === "horizontal" && <div role="region" aria-label="Website tabs" className="flex h-10 shrink-0 items-center gap-1.5 border-b bg-card px-2">
+      <div className="flex min-w-0 flex-1 items-center gap-1">
+        <div role="tablist" aria-label="Web pages" aria-orientation="horizontal"
+          className="scrollbar-thin flex min-w-0 items-center gap-1 overflow-x-auto py-1"
+          onWheel={event => {
+            const list = event.currentTarget;
+            if (list.scrollWidth > list.clientWidth && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+              list.scrollLeft += event.deltaY;
+            }
+          }}>
+          {tabs.pages.map((item, index) => {
+            const label = tabLabel(item, index);
+            const selected = page === item.id;
+            return <div key={item.id} ref={selected ? activeTabRef : undefined}
+              className={`group flex h-7 max-w-[14rem] shrink-0 items-center gap-0.5 rounded-md border px-1 text-xs transition-colors ${selected ? "border-border bg-accent text-foreground" : "border-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground"}`}>
+              {editingTab === item.id ? <input
+                className="field h-6 w-32 min-w-0 px-1.5 text-xs"
+                aria-label="Tab name"
+                autoFocus
+                maxLength={120}
+                defaultValue={label.slice(0, 120)}
+                onFocus={event => event.currentTarget.select()}
+                onBlur={event => commitRename(item.id, event.currentTarget.value)}
+                onKeyDown={handleRenameKeyDown}
+              /> : <>
+                <button type="button" className="min-w-0 flex-1 truncate px-1.5 py-0.5 text-left" role="tab" aria-selected={selected}
+                  title={item.initialUrl ?? owner.baseUrl} onClick={() => select(item.id)}
+                  onAuxClick={event => { if (event.button === 1) { event.preventDefault(); closeTab(item.id); } }}
+                  onDoubleClick={() => renameTab(item.id)}>{label}</button>
+                <button type="button" className="icon-button h-5 w-5 shrink-0 opacity-70 hover:opacity-100"
+                  aria-label={`Rename ${label}`} title={`Rename ${label}`} onClick={() => renameTab(item.id)}><Pencil className="h-3 w-3" /></button>
+              </>}
+              {tabs.pages.length > 1 && <button type="button" className="icon-button h-5 w-5 shrink-0 opacity-70 hover:opacity-100"
+                aria-label={`Close tab ${index + 1}`} title={`Close ${label}`} onClick={() => closeTab(item.id)}><X className="h-3 w-3" /></button>}
+            </div>;
+          })}
+        </div>
+        <button type="button" className="icon-button h-7 w-7 shrink-0" aria-label="New tab" title="New tab" disabled={tabs.pages.length >= 32} onClick={() => newTab()}><Plus className="h-3.5 w-3.5" /></button>
+      </div>
+      <span className="h-4 w-px shrink-0 bg-border" aria-hidden="true" />
+      <button type="button" className="secondary-button h-7 shrink-0 gap-1 px-2 text-xs" aria-label="Add connection" title="Add connection" onClick={() => setDialog(true)}><Plus className="h-3.5 w-3.5" />Add connection</button>
+    </div>}
+    {hasAlert && <div role="alert" className="px-3 py-1 text-sm text-destructive">
       {hideFailure?.message || error || catalogError}
       {hideFailure && <button className="ml-2 underline" onClick={hideFailure.retry}>Retry</button>}
     </div>}
-    <div className="ml-12 flex min-h-0 flex-1">
-      {tabsOpen && owner && <aside className="flex w-56 flex-none flex-col gap-2 border-r bg-card p-2" aria-label="Website tabs">
+    <div className="flex min-h-0 flex-1">
+      {tabsOpen && owner && tabLayout === "vertical" && <aside className="flex w-56 flex-none flex-col gap-2 border-r bg-card p-2" aria-label="Website tabs">
         <div className="flex items-center gap-1"><span className="min-w-0 flex-1 px-2 text-xs font-medium">Web tabs</span>
-          <button className="icon-button" aria-label="Add connection" title="Add connection" onClick={() => setDialog(true)}><Plus className="h-4 w-4" /></button></div>
-        <div role="tablist" aria-label="Web pages" className="min-h-0 overflow-auto">{tabs.pages.map((item, index) => {
+          <button type="button" className="icon-button" aria-label="Add connection" title="Add connection" onClick={() => setDialog(true)}><Plus className="h-4 w-4" /></button></div>
+        <div role="tablist" aria-label="Web pages" aria-orientation="vertical" className="min-h-0 overflow-auto">{tabs.pages.map((item, index) => {
           const label = tabLabel(item, index);
-          return <div key={item.id} className="flex min-h-8 items-center gap-1">
+          const selected = page === item.id;
+          return <div key={item.id} ref={selected ? activeTabRef : undefined} className="flex min-h-8 items-center gap-1">
             {editingTab === item.id ? <input
               className="field h-8 min-w-0 flex-1 text-sm"
               aria-label="Tab name"
@@ -518,33 +621,16 @@ export function WebsiteWorkspace({ active, owner, connections, tabsOpen, tabRail
               maxLength={120}
               defaultValue={label.slice(0, 120)}
               onFocus={event => event.currentTarget.select()}
-              onBlur={event => {
-                if (!renameCancelled.current) {
-                  const title = event.currentTarget.value.trim().slice(0, 120);
-                  setTabs(session => ({ ...session, pages: session.pages.map(p => p.id === item.id ? { ...p, title } : p) }));
-                }
-                setEditingTab("");
-              }}
-              onKeyDown={event => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  event.currentTarget.blur();
-                } else if (event.key === "Escape") {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  renameCancelled.current = true;
-                  setEditingTab("");
-                }
-              }}
+              onBlur={event => commitRename(item.id, event.currentTarget.value)}
+              onKeyDown={handleRenameKeyDown}
             /> : <>
-              <button className={`min-w-0 flex-1 truncate rounded px-2 py-1.5 text-left text-sm ${page === item.id ? "bg-accent" : ""}`} role="tab" aria-selected={page === item.id} title={item.initialUrl ?? owner.baseUrl} onClick={() => select(item.id)} onAuxClick={event => { if (event.button === 1) { event.preventDefault(); closeTab(item.id); } }} onDoubleClick={() => renameTab(item.id)}>{label}</button>
-              <button className="icon-button h-6 w-6 shrink-0" aria-label={`Rename ${label}`} title={`Rename ${label}`} onClick={() => renameTab(item.id)}><Pencil className="h-3 w-3" /></button>
+              <button type="button" className={`min-w-0 flex-1 truncate rounded px-2 py-1.5 text-left text-sm ${selected ? "bg-accent" : ""}`} role="tab" aria-selected={selected} title={item.initialUrl ?? owner.baseUrl} onClick={() => select(item.id)} onAuxClick={event => { if (event.button === 1) { event.preventDefault(); closeTab(item.id); } }} onDoubleClick={() => renameTab(item.id)}>{label}</button>
+              <button type="button" className="icon-button h-6 w-6 shrink-0" aria-label={`Rename ${label}`} title={`Rename ${label}`} onClick={() => renameTab(item.id)}><Pencil className="h-3 w-3" /></button>
             </>}
-            {tabs.pages.length > 1 && <button className="icon-button h-6 w-6 shrink-0" aria-label={`Close tab ${index + 1}`} onClick={() => closeTab(item.id)}><X className="h-3 w-3" /></button>}
+            {tabs.pages.length > 1 && <button type="button" className="icon-button h-6 w-6 shrink-0" aria-label={`Close tab ${index + 1}`} onClick={() => closeTab(item.id)}><X className="h-3 w-3" /></button>}
           </div>;
         })}</div>
-        <button className="secondary-button text-xs" disabled={tabs.pages.length >= 32} onClick={() => newTab()}><Plus className="h-3.5 w-3.5" />New tab</button>
+        <button type="button" className="secondary-button text-xs" disabled={tabs.pages.length >= 32} onClick={() => newTab()}><Plus className="h-3.5 w-3.5" />New tab</button>
       </aside>}
       <section ref={content} className="relative min-h-0 min-w-0 flex-1" aria-label="Website workspace">
         {!owner && ready && <div className="grid h-full place-items-center"><button className="primary-button" onClick={() => setDialog(true)}>Add connection</button></div>}

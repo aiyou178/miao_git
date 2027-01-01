@@ -3,11 +3,12 @@ import type { WebsiteReview } from "../../features/review/types";
 import { useEffect, useRef, useState } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { FakeReviewClient } from "../support/fakeReviewClient";
 import type { Connection } from "../../features/review/types";
 import { MiaoGitShell } from "../../app/MiaoGitShell";
 import { restoreTabs } from "../../app/browserTabs";
+import { TAB_LAYOUT_KEY, TABS_OPEN_KEY } from "../../app/ShellSettings";
 
 const connection: Connection = {
   id: "site",
@@ -61,6 +62,10 @@ function storedPages() {
 }
 
 describe("MiaoGit shell", () => {
+  afterEach(() => {
+    localStorage.clear();
+  });
+
   it("hands off only live origins, activates a website tab and keeps native review edits", async () => {
     const client = new FakeReviewClient();
     client.gitlabConnections = [connection, {...connection, id:"unused", baseUrl:"https://unused.example.test"}];
@@ -210,72 +215,151 @@ describe("MiaoGit shell", () => {
     }
   });
 
-  it("keeps compact tabs clickable and handles numbered shortcuts from native UI and websites", async () => {
+  it("defaults to horizontal tabs below the header, collapses via the top-left icon and handles numbered shortcuts", async () => {
     const client = new FakeReviewClient();
     client.gitlabConnections = [connection];
     const show = vi.spyOn(client, "showReviewWebPanel");
+    const resize = vi.spyOn(client, "resizeReviewWebPanel");
     const navigate = vi.spyOn(client, "navigateReviewWebPanel");
-    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    let contentTop = 96;
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, contentTop, 1024, 800 - contentTop));
     storedPages();
     try {
       render(<MiaoGitShell />);
       await waitFor(() => expect(show).toHaveBeenCalled());
-      const rail = screen.getByRole("navigation", { name: "Workspaces" });
-      expect(within(rail).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.queryByRole("navigation", { name: "Workspaces" })).not.toBeInTheDocument();
+      const header = screen.getByRole("banner");
+      expect(within(header).queryByText("MiaoGit")).not.toBeInTheDocument();
+      const logoToggle = within(header).getByRole("button", { name: "Web tabs" });
+      expect(logoToggle).toHaveAttribute("aria-expanded", "true");
+      const tabBar = screen.getByRole("region", { name: "Website tabs" });
+      expect(within(tabBar).getByRole("tablist", { name: "Web pages" })).toHaveAttribute("aria-orientation", "horizontal");
+      expect(header.compareDocumentPosition(tabBar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(within(tabBar).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
       expect(screen.queryByRole("complementary", { name: "Website tabs" })).not.toBeInTheDocument();
-      await userEvent.click(within(rail).getByRole("tab", { name: "Work" }));
-      expect(within(rail).getByRole("tab", { name: "Work" })).toHaveAttribute("aria-selected", "true");
+      await userEvent.click(within(tabBar).getByRole("tab", { name: "Work" }));
+      expect(within(tabBar).getByRole("tab", { name: "Work" })).toHaveAttribute("aria-selected", "true");
       fireEvent.keyDown(screen.getByLabelText("Website address"), { key: "2", metaKey: true });
-      expect(within(rail).getByRole("tab", { name: "GitHub" })).toHaveAttribute("aria-selected", "true");
+      expect(within(tabBar).getByRole("tab", { name: "GitHub" })).toHaveAttribute("aria-selected", "true");
       act(() => client.webTabShortcutListeners.forEach(report => report(1)));
-      expect(within(rail).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
+      expect(within(tabBar).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
       act(() => client.gitlabWebPageShortcutListeners.forEach(report => report({ connectionId: "site", sourcePageId: "main", shortcutNumber: 3 })));
-      expect(within(rail).getByRole("tab", { name: "Work" })).toHaveAttribute("aria-selected", "true");
+      expect(within(tabBar).getByRole("tab", { name: "Work" })).toHaveAttribute("aria-selected", "true");
       fireEvent.keyDown(window, { key: "1", metaKey: true, altKey: true });
       fireEvent.keyDown(window, { key: "1", metaKey: true, shiftKey: true });
       fireEvent.keyDown(window, { key: "1", metaKey: true, repeat: true });
       act(() => client.webTabShortcutListeners.forEach(report => report(9)));
-      expect(within(rail).getByRole("tab", { name: "Work" })).toHaveAttribute("aria-selected", "true");
+      expect(within(tabBar).getByRole("tab", { name: "Work" })).toHaveAttribute("aria-selected", "true");
       fireEvent.keyDown(window, { key: "1", ctrlKey: true });
-      expect(within(rail).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
-      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
-      expect(within(rail).queryByRole("tab")).not.toBeInTheDocument();
+      expect(within(tabBar).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
+      await waitFor(() => expect(show).toHaveBeenLastCalledWith("site", "main", { x: 0, y: 96, width: 1024, height: 704 }, undefined));
+      contentTop = 56;
+      await userEvent.click(logoToggle);
+      expect(logoToggle).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByRole("region", { name: "Website tabs" })).not.toBeInTheDocument();
+      expect(localStorage.getItem(TABS_OPEN_KEY)).toBe("false");
+      await waitFor(() => expect(resize).toHaveBeenLastCalledWith("site", "main", { x: 0, y: 56, width: 1024, height: 744 }));
+      // Shortcuts still switch tabs while collapsed.
+      act(() => client.webTabShortcutListeners.forEach(report => report(2)));
+      expect(restoreTabs("site").activePageId).toBe("github");
+      contentTop = 96;
+      await userEvent.click(logoToggle);
+      expect(logoToggle).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByRole("region", { name: "Website tabs" })).toBeVisible();
+      expect(screen.getByRole("tab", { name: "GitHub" })).toHaveAttribute("aria-selected", "true");
       expect(screen.getByRole("button", { name: "Rename GitHub" })).toBeVisible();
-      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
-      expect(within(rail).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
       expect(navigate).not.toHaveBeenCalled();
     } finally {
       rect.mockRestore();
-      localStorage.removeItem("miaogit.web-pages");
     }
   });
 
-  it.each(["button", "middle click"])("closes compact tabs directly with %s and preserves the remaining page", async (method) => {
+  it("switches between horizontal and vertical web tabs in Settings, suspends the website and persists the layout", async () => {
+    const client = new FakeReviewClient();
+    client.gitlabConnections = [connection];
+    const show = vi.spyOn(client, "showReviewWebPanel");
+    const hide = vi.spyOn(client, "hideReviewWebPanel");
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 96, 1024, 704));
+    storedPages();
+    try {
+      const view = render(<MiaoGitShell />);
+      await waitFor(() => expect(show).toHaveBeenCalledTimes(1));
+      expect(screen.getByRole("region", { name: "Website tabs" })).toBeVisible();
+
+      // Collapse first, then switch to Vertical in Settings; layout change re-expands tabs.
+      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
+      expect(screen.queryByRole("region", { name: "Website tabs" })).not.toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+      const dialog = screen.getByRole("dialog", { name: "Settings" });
+      expect(dialog).toBeVisible();
+      await waitFor(() => expect(hide).toHaveBeenCalledWith("site", "main"));
+      expect(within(dialog).getByRole("radio", { name: "Horizontal" })).toBeChecked();
+      // Tab shortcuts are ignored while the modal dialog is open.
+      act(() => client.webTabShortcutListeners.forEach(report => report(2)));
+      expect(restoreTabs("site").activePageId).toBe("main");
+
+      await userEvent.click(within(dialog).getByRole("radio", { name: "Vertical" }));
+      expect(localStorage.getItem(TAB_LAYOUT_KEY)).toBe("vertical");
+      expect(within(dialog).getByRole("radio", { name: "Vertical" })).toBeChecked();
+
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
+      const sidebar = screen.getByRole("complementary", { name: "Website tabs" });
+      expect(sidebar).toBeVisible();
+      expect(within(sidebar).getByRole("tablist", { name: "Web pages" })).toHaveAttribute("aria-orientation", "vertical");
+      expect(screen.queryByRole("region", { name: "Website tabs" })).not.toBeInTheDocument();
+      await waitFor(() => expect(show).toHaveBeenCalledTimes(2));
+
+      // Top-left icon collapses and expands the vertical sidebar too.
+      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
+      expect(screen.queryByRole("complementary", { name: "Website tabs" })).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
+      expect(screen.getByRole("complementary", { name: "Website tabs" })).toBeVisible();
+
+      // Remounting preserves the vertical layout preference.
+      view.unmount();
+      render(<MiaoGitShell />);
+      expect(await screen.findByRole("complementary", { name: "Website tabs" })).toBeVisible();
+
+      // Switch back to Horizontal in Settings.
+      await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+      const reopen = screen.getByRole("dialog", { name: "Settings" });
+      await userEvent.click(within(reopen).getByRole("radio", { name: "Horizontal" }));
+      await userEvent.click(within(reopen).getByRole("button", { name: "Close settings" }));
+      expect(screen.getByRole("region", { name: "Website tabs" })).toBeVisible();
+      expect(screen.queryByRole("complementary", { name: "Website tabs" })).not.toBeInTheDocument();
+      expect(localStorage.getItem(TAB_LAYOUT_KEY)).toBe("horizontal");
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it.each(["button", "middle click"])("closes horizontal tabs directly with %s and preserves the remaining page", async (method) => {
     const client = new FakeReviewClient();
     client.gitlabConnections = [connection];
     const show = vi.spyOn(client, "showReviewWebPanel");
     const close = vi.spyOn(client, "closeReviewWebPanel");
-    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 96, 1024, 704));
     storedPages();
     try {
       render(<MiaoGitShell />);
       await waitFor(() => expect(show).toHaveBeenCalled());
-      const rail = screen.getByRole("navigation", { name: "Workspaces" });
-      await userEvent.click(within(rail).getByRole("tab", { name: "Work" }));
+      const tabBar = screen.getByRole("region", { name: "Website tabs" });
+      await userEvent.click(within(tabBar).getByRole("tab", { name: "Work" }));
       fireEvent.change(screen.getByLabelText("Website address"), { target: { value: "https://draft.example.test" } });
-      if (method === "button") await userEvent.click(within(rail).getByRole("button", { name: "Close tab 2" }));
-      else fireEvent(within(rail).getByRole("tab", { name: "GitHub" }), new MouseEvent("auxclick", { button: 1, bubbles: true }));
-      expect(within(rail).getByRole("tab", { name: "Work" })).toHaveAttribute("aria-selected", "true");
+      if (method === "button") await userEvent.click(within(tabBar).getByRole("button", { name: "Close tab 2" }));
+      else fireEvent(within(tabBar).getByRole("tab", { name: "GitHub" }), new MouseEvent("auxclick", { button: 1, bubbles: true }));
+      expect(within(tabBar).getByRole("tab", { name: "Work" })).toHaveAttribute("aria-selected", "true");
       expect(screen.getByLabelText("Website address")).toHaveValue("https://draft.example.test");
-      expect(within(rail).queryByRole("tab", { name: "GitHub" })).not.toBeInTheDocument();
-      await userEvent.click(within(rail).getByRole("button", { name: "Close tab 2" }));
-      expect(within(rail).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
-      expect(within(rail).queryByRole("button", { name: /Close tab/ })).not.toBeInTheDocument();
+      expect(within(tabBar).queryByRole("tab", { name: "GitHub" })).not.toBeInTheDocument();
+      await userEvent.click(within(tabBar).getByRole("button", { name: "Close tab 2" }));
+      expect(within(tabBar).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
+      expect(within(tabBar).queryByRole("button", { name: /Close tab/ })).not.toBeInTheDocument();
       await waitFor(() => expect(close).toHaveBeenCalledTimes(2));
       await waitFor(() => expect(restoreTabs("site").pages).toHaveLength(1));
     } finally {
       rect.mockRestore();
-      localStorage.clear();
     }
   });
 
@@ -413,17 +497,16 @@ describe("MiaoGit shell", () => {
     } finally { rect.mockRestore(); localStorage.clear(); }
   });
 
-  it("retains the native diff and its draft while switching website tabs with the panel open or collapsed", async () => {
+  it("retains the native diff and its draft while switching website tabs with the tab bar open or collapsed", async () => {
     const client = new FakeReviewClient();
     client.gitlabConnections = [connection];
     const show = vi.spyOn(client, "showReviewWebPanel");
     const hide = vi.spyOn(client, "hideReviewWebPanel");
-    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(48, 56, 1024, 740));
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 96, 1024, 704));
     storedPages();
     try {
       render(<MiaoGitShell />);
       await waitFor(() => expect(show).toHaveBeenCalled());
-      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
       act(() => client.gitlabLocalDiffListeners.forEach(report => report({ requestId: "native-main", connectionId: "site", pageId: "main", url: connection.baseUrl + "/team/repo/-/merge_requests/4/diffs" })));
       const editor = await screen.findByRole("textbox", { name: "Native draft" });
       await userEvent.type(editor, "Preserve my review");
@@ -432,23 +515,25 @@ describe("MiaoGit shell", () => {
       expect(editor).toHaveValue("Preserve my review");
       expect(editor).toHaveFocus();
       await waitFor(() => expect(hide).toHaveBeenCalledWith("site", "main"));
-      expect(screen.getByRole("complementary", { name: "Website tabs" })).toBeVisible();
+      expect(screen.getByRole("region", { name: "Website tabs" })).toBeVisible();
       fireEvent.keyDown(editor, { key: "2", metaKey: true });
       expect(screen.queryByRole("textbox", { name: "Native draft" })).not.toBeInTheDocument();
       act(() => client.webTabShortcutListeners.forEach(report => report(1)));
       expect(await screen.findByRole("textbox", { name: "Native draft" })).toBe(editor);
       expect(editor).toHaveValue("Preserve my review");
       await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
-      const rail = screen.getByRole("navigation", { name: "Workspaces" });
-      expect(within(rail).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
-      await userEvent.click(within(rail).getByRole("tab", { name: "Work" }));
-      await userEvent.click(within(rail).getByRole("tab", { name: "GitLab" }));
-      expect(screen.getByRole("textbox", { name: "Native draft" })).toBe(editor);
+      expect(screen.queryByRole("region", { name: "Website tabs" })).not.toBeInTheDocument();
+      act(() => client.webTabShortcutListeners.forEach(report => report(3)));
+      expect(screen.queryByRole("textbox", { name: "Native draft" })).not.toBeInTheDocument();
+      act(() => client.webTabShortcutListeners.forEach(report => report(1)));
+      expect(await screen.findByRole("textbox", { name: "Native draft" })).toBe(editor);
       expect(editor).toHaveValue("Preserve my review");
       expect(restoreTabs("site").activePageId).toBe("main");
+      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
+      const tabBar = screen.getByRole("region", { name: "Website tabs" });
+      expect(within(tabBar).getByRole("tab", { name: "GitLab" })).toHaveAttribute("aria-selected", "true");
     } finally {
       rect.mockRestore();
-      localStorage.removeItem("miaogit.web-pages");
     }
   });
 
@@ -520,7 +605,6 @@ describe("MiaoGit shell", () => {
     try {
       const view = render(<MiaoGitShell />);
       await waitFor(() => expect(show).toHaveBeenCalled());
-      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
       expect(screen.queryByRole("combobox", { name: "Website account" })).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Add connection" })).toBeVisible();
       await userEvent.click(screen.getByRole("button", { name: "New tab" }));
@@ -539,11 +623,9 @@ describe("MiaoGit shell", () => {
       expect(navigate).not.toHaveBeenCalled();
       view.unmount();
       render(<MiaoGitShell />);
-      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
       expect(await screen.findByRole("tab", { name: "GitHub work" })).toHaveAttribute("aria-selected", "true");
     } finally {
       rect.mockRestore();
-      localStorage.removeItem("miaogit.web-pages");
     }
   });
 
@@ -555,7 +637,6 @@ describe("MiaoGit shell", () => {
     try {
       render(<MiaoGitShell />);
       await screen.findByRole("button", { name: "Copy URL" });
-      await userEvent.click(screen.getByRole("button", { name: "Web tabs" }));
       await userEvent.dblClick(screen.getByRole("tab", { name: "Code" }));
       await userEvent.clear(screen.getByRole("textbox", { name: "Tab name" }));
       await userEvent.type(screen.getByRole("textbox", { name: "Tab name" }), "Cancelled{Escape}");
