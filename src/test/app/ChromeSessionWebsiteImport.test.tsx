@@ -15,7 +15,7 @@ const target = { ...owner, id: "target-site", displayName: "Target GitLab", base
 const destination = target.baseUrl + "/group/repo/-/merge_requests/7?view=parallel";
 const profiles = { supported: true, profiles: [{ id: "Default", name: "Personal" }] };
 function workspace(connections: Connection[], onRefresh = vi.fn(async () => {})) {
-  return <WebsiteWorkspace active owner={owner} connections={connections} ready catalogError="" onRefresh={onRefresh} tabsOpen tabRail={null} onActivate={() => {}} onOwner={() => {}} target={null} onTargetHandled={() => {}} />;
+  return <WebsiteWorkspace active owner={owner} connections={connections} ready catalogError="" onRefresh={onRefresh} tabsOpen onActivate={() => {}} onOwner={() => {}} target={null} onTargetHandled={() => {}} />;
 }
 function storedPages(url: string | undefined = destination) {
   localStorage.setItem("miaogit.web-pages", JSON.stringify({ [owner.id]: {

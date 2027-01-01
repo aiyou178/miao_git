@@ -5,7 +5,7 @@ import type {
   Connection,
   ReviewLocalDiffRequest,
 } from "../features/review/types";
-import { ShellHeader } from "./ShellHeader";
+import { ShellHeader, type ShellNavigationProps } from "./ShellHeader";
 const ReviewPanel = lazy(() =>
   import("../features/review/ReviewPanel").then((m) => ({
     default: m.ReviewPanel,
@@ -16,8 +16,9 @@ const CommitDiff = lazy(() =>
     default: m.ReviewCommitDiffPanel,
   })),
 );
-export function AggregateWorkspace({ active, onOpenWebsite, onCatalogChange }: {
+export function AggregateWorkspace({ active, shellNavigation, onOpenWebsite, onCatalogChange }: {
   active: boolean;
+  shellNavigation: ShellNavigationProps;
   onOpenWebsite: (id: string, url: string, newTab?: boolean) => void;
   onCatalogChange: (connections: Connection[]) => void;
 }) {
@@ -64,7 +65,7 @@ export function AggregateWorkspace({ active, onOpenWebsite, onCatalogChange }: {
   }, [address, connection?.id]);
   return (
     <div className="flex h-full min-h-0 flex-col bg-background text-foreground">
-      <ShellHeader>
+      <ShellHeader {...shellNavigation}>
         {route && (
           <button
             className="icon-button"
@@ -122,7 +123,7 @@ export function AggregateWorkspace({ active, onOpenWebsite, onCatalogChange }: {
           {error}
         </div>
       )}
-      <div className="relative ml-12 min-h-0 flex-1">
+      <div className="relative min-h-0 flex-1">
         <Suspense
           fallback={
             <div className="grid h-full place-items-center">
